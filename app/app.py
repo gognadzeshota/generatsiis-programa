@@ -49,7 +49,7 @@ import render  # noqa: E402
 import userdata as ud  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "46"
+VERSION = "47"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -2454,37 +2454,19 @@ class App(BaseTk):
             screen._restore_case(snap)
             screen.status.configure(text="ქეისი დაბრუნდა — ფაილები ხელახლა მუშავდება…")
 
-        # ღილაკი რბილად ჩნდება (ზოლის ფერიდან) და ვადის გასვლისას ასევე რბილად ქრება
-        btn = self._btn(bot, f"დაბრუნება ({left[0]})", restore, bg=CARD, active="#D5DCE6", fg=CARD,
-                        padx=12, pady=6, icon="undo")
-        btn.pack(side="right", padx=(0, 4), pady=10)
+        # v46: „დაბრუნება“ — პროგრამის ერთიანი სტანდარტი: ხატულა წარწერის გარეშე, გარშემო რგოლი-უკუთვლა
+        btn = UndoRing(bot, self.UNDO_SEC, restore, lambda: kill(), size=34, tip="ქეისის დაბრუნება")
+        btn.pack(side="right", padx=(0, 6), pady=10)
         screen._undo_btn = btn
-        animate(btn, {"bg": "#E6EBF2", "fg": NAVY}, 360)
 
-        def kill(soft=False):
+        def kill():
             if getattr(screen, "_undo_btn", None) is btn:
                 screen._undo_btn = None
-
-            def gone():
-                try:
-                    btn.destroy()
-                except tk.TclError:
-                    pass
-            if soft:
-                animate(btn, {"bg": CARD, "fg": CARD}, 300, done=gone)
-            else:
-                gone()
-
-        def tick():
-            if getattr(screen, "_undo_btn", None) is not btn:
-                return
-            if left[0] <= 0:
-                kill(soft=True)
-                return
-            btn.configure(text=f"დაბრუნება ({left[0]})")
-            left[0] -= 1
-            self.after(1000, tick)
-        tick()
+            try:
+                btn.tip.hide()
+                btn.destroy()
+            except tk.TclError:
+                pass
 
     def _banner(self, parent, before):
         """გაფრთხილებების ყვითელი ზოლი — სამივე ეკრანზე ერთნაირი (ფერი, შრიფტი, ადგილი: სამუშაო არის
@@ -2717,83 +2699,85 @@ class App(BaseTk):
 
     # ------------------------------------------------------------ მთავარი ეკრანი
     def _build_home(self):
-        """მთავარი ეკრანი (v46). ზემოთ — მუქი ზოლი: სათაური და ხელსაწყოები (ბრუნვების ლექსიკონი, მართვის
-        პანელი, შეხსენება — ზარი წითელი რიცხვით). ქვემოთ — ცენტრში ერთი ბლოკი:
-          • მარცხნივ „დღეს“: თარიღი და უახლოესი ვადები (შეხსენებებიდან);
-          • მარჯვნივ სექცია „კონფიგურაციის მოხსნა“ — სამი ეტაპის ფილა (ადრე მთელ ეკრანს იკავებდა) ისრებით;
-          • ქვემოთ, ცალკე სექცია — სხვა დოკუმენტებისთვის (ახალი ფილები აქ დაემატება: HOME_SECTIONS).
-        ვიწრო ფანჯარაში „დღეს“ იმალება — ფილები ყოველთვის ეტევა."""
+        """მთავარი ეკრანი (v46). ზემოთ — მუქი ზოლი: სათაური (მარცხნივ) და „მართვის პანელი“ (მარჯვნივ, სიმეტრიულად).
+        ქვემოთ — ცენტრში ბადე: მარცხნივ, მთელ სიმაღლეზე, „დღეს“ (თარიღი, ვადების მთვლელები, უახლოესი ვადები,
+        „შეხსენებები“ წითელი რიცხვით); მარჯვნივ ზემოთ სექცია „კონფიგურაციის მოხსნა“ (სამი ფილა), ქვემოთ — „სხვა
+        დოკუმენტები“ (ახალი ფილები აქ დაემატება: HOME_MORE). ვიწრო ფანჯარაში „დღეს“ იმალება."""
         self.home = h = tk.Frame(self, bg=BG)
         f = self.f
         head = tk.Frame(h, bg=NAVY); head.pack(fill="x")
         logo = tk.Label(head, image=icons.icon(self, "doc", 22, "#FFFFFF"), bg=BLUE, padx=8, pady=8)
         logo._round_r = 8
-        logo.pack(side="left", padx=(18, 10), pady=10)
-        tk.Label(head, text="გენერაცია", bg=NAVY, fg="white", font=f["h1"]).pack(side="left", padx=(0, 12))
-        # ხელსაწყოები (მარჯვნიდან): შეხსენება | მართვის პანელი | ბრუნვების ლექსიკონი
-        self.bell_btn = BellButton(head, text="შეხსენება", command=self.open_reminders, bg="#2C4D78",
-                                   activebackground="#36598A", fg="white", font=f["base"], padx=12, pady=6, icon="bell")
-        self.bell_btn.pack(side="right", padx=(0, 18 - BellButton.M), pady=(12 - BellButton.M, 12))
-        self.bell_tip = Tooltip(self.bell_btn)
+        logo.pack(side="left", padx=(18, 10), pady=11)
+        tk.Label(head, text="გენერაცია", bg=NAVY, fg="white", font=f["h1"]).pack(side="left")
+        # მართვის პანელი — მარჯვენა კიდიდან ისევე დაშორებული, როგორც სათაურის ხატულა მარცხენიდან (18px);
+        # სიმაღლე ხატულისას უდრის (38px), ამიტომ ზოლში ორივე ერთ ხაზზე ზის
         self.panel_btn = self._btn(head, "მართვის პანელი", self.open_panel, bg="#2C4D78", active="#36598A",
-                                   padx=12, pady=6, icon="sliders")
-        self.panel_btn.pack(side="right", padx=(0, 8), pady=12)
-        self._btn(head, "ბრუნვების ლექსიკონი", self.open_lexicon, bg="#2C4D78", active="#36598A",
-                  padx=12, pady=6, icon="lexicon").pack(side="right", padx=(0, 8), pady=12)
+                                   padx=14, pady=9, icon="sliders")
+        self.panel_btn.pack(side="right", padx=(0, 18), pady=11)
 
         tk.Label(h, text="ყველაფერი თქვენს კომპიუტერზე მუშავდება — ფაილები ინტერნეტში არ იგზავნება.",
                  bg=BG, fg=MUTED, font=f["small"]).pack(side="bottom", pady=12)
         body = tk.Frame(h, bg=BG); body.pack(fill="both", expand=True, padx=28, pady=(26, 0))
         wrap = tk.Frame(body, bg=BG); wrap.pack(anchor="n")
-        top = tk.Frame(wrap, bg=BG); top.pack(fill="x")
-        self.ov_card, self.ov_body = self._build_overview(top)
-        self.ov_card.pack(side="left", fill="y", padx=(0, 18))
-        sec, sb, shdr = self._card(top, "კონფიგურაციის მოხსნა", NAVY)
-        sec.pack(side="left", fill="both")
+        self.home_wrap = wrap
+        self.ov_card = self._build_overview(wrap)
+        self.ov_card.grid(row=0, column=0, rowspan=2, sticky="ns", padx=(0, 18))
+        sec, sb = self._home_section(wrap, "კონფიგურაციის მოხსნა", "sliders", NAVY)
+        sec.grid(row=0, column=1, sticky="nsew")
         self.home_sec = sec
-        tk.Label(shdr, text="სამი ეტაპი — თანმიმდევრობით", bg=CARD, fg=MUTED, font=f["small"]).pack(
-            side="right", pady=(4, 0))
-        row = tk.Frame(sb, bg=CARD); row.pack(pady=(8, 2))
-        for k_i, key in enumerate(("letter", "order", "send")):
-            if k_i:
-                tk.Label(row, image=icons.icon(self, "chevron", 22, "#B7C2D0"), bg=CARD).pack(side="left", padx=2)
-            self._home_tile(row, key, self._screen_cmd(key)).pack(side="left", padx=4, pady=(0, 4))
-        # სხვა დოკუმენტები — ცალკე სექცია. ახალი დოკუმენტის ფილა: STAGES-ში ჩანაწერი + HOME_MORE-ში გასაღები
-        # (+ _screen_cmd). სანამ სია ცარიელია, ჩანს წყვეტილი ჩარჩო „აქ დაემატება…“.
-        low, lb, lhdr = self._card(wrap, "სხვა დოკუმენტები", "#8A97A8")
-        low.pack(fill="x", pady=(18, 0))
+        row = tk.Frame(sb, bg=CARD); row.pack(pady=(4, 2))
+        for key in ("letter", "order", "send"):
+            self._home_tile(row, key, self._screen_cmd(key)).pack(side="left", padx=6, pady=(0, 4))
+        low, lb = self._home_section(wrap, "სხვა დოკუმენტები", "files", "#5B7BA6")
+        low.grid(row=1, column=1, sticky="nsew", pady=(18, 0))
         self.home_more = lb
+        mrow = tk.Frame(lb, bg=CARD); mrow.pack(pady=(4, 2))
         more = [k for k in self.HOME_MORE if k in STAGES]
-        if more:
-            mrow = tk.Frame(lb, bg=CARD); mrow.pack(anchor="w", pady=(8, 2))
-            for key in more:
-                self._home_tile(mrow, key, self._screen_cmd(key)).pack(side="left", padx=4, pady=(0, 4))
-        else:
-            ph = tk.Canvas(lb, height=86, bg=CARD, highlightthickness=0, bd=0)
-            ph._no_round = True
-            ph.pack(fill="x", pady=(8, 2))
-            ph.bind("<Configure>", lambda e: self._paint_placeholder(ph))
+        for key in more:
+            self._home_tile(mrow, key, self._screen_cmd(key)).pack(side="left", padx=6, pady=(0, 4))
+        # ცარიელი ადგილები (წყვეტილი ჩარჩო) — იგივე ზომით და ბადით, რაც ზედა ფილებს (სიმეტრია)
+        for _ in range(max(0, 3 - len(more))):
+            g = tk.Canvas(mrow, width=self.TILE_W + 9, height=104, bg=CARD, highlightthickness=0, bd=0)
+            g._no_round = True
+            g.pack(side="left", padx=6, pady=(0, 4))
+            self._paint_ghost(g)
         h.bind("<Configure>", lambda e: self._home_fit() if e.widget is h else None, add="+")
         self._ov_shown = True
         self.after(200, self.reminders_changed)
         self.after(60000, self._rem_minute)
 
     HOME_MORE = ()                 # სხვა დოკუმენტების ფილები (STAGES-ის გასაღებები) — ქვედა სექციაში
-    TILE_W, TILE_H = 276, 330
+    TILE_W, TILE_H = 276, 262
 
     def _screen_cmd(self, key):
         return {"letter": self.show_letter, "order": self.show_order, "send": self.show_send}.get(
             key, getattr(self, "show_" + key, self.show_home))
 
+    def _home_section(self, parent, title, icon, color):
+        """მთავარი ეკრანის სექცია: მომრგვალებული ბარათი, ზემოთ ფერადი ზოლი, სათაური ხატულით (რბილ კვადრატში)."""
+        outer = tk.Frame(parent, bg=BORDER)
+        inner = tk.Frame(outer, bg=CARD); inner.pack(fill="both", expand=True, padx=1, pady=1)
+        stripe = tk.Frame(inner, bg=color, height=5); stripe.pack(fill="x")
+        outer._round_r, outer._rc_inner, outer._rc_in = 10, inner, {"nw": stripe, "ne": stripe}
+        hdr = tk.Frame(inner, bg=CARD); hdr.pack(fill="x", padx=16, pady=(12, 8))
+        ic = tk.Label(hdr, image=icons.icon(self, icon, 16, color), bg=_mix(color, CARD, 0.88), padx=6, pady=6)
+        ic._round_r = 8
+        ic.pack(side="left", padx=(0, 10))
+        tk.Label(hdr, text=title, bg=CARD, fg=NAVY, font=self.f["h2"]).pack(side="left")
+        body = tk.Frame(inner, bg=CARD); body.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        return outer, body
+
     def _home_tile(self, parent, key, cmd):
-        """მთავარი ეკრანის ფილა (STAGES-იდან): ფერადი ზოლი, ხატულა, სათაური, თემა/ადრესატი, „გახსნა“."""
+        """მთავარი ეკრანის ფილა (STAGES-იდან): ფერადი ზოლი, ხატულა, სათაური, თემა/ადრესატი. მთელი ფილა
+        დასაწკაპუნებელია (ცალკე „გახსნა“ ღილაკი აღარ არის)."""
         icon, title, topic, addressee, color = STAGES[key]
         f, TW, TH = self.f, self.TILE_W, self.TILE_H
 
         def build(t):
             tk.Frame(t, bg=color, height=7).pack(fill="x")
             # ხატულები — ხაზოვანი სურათები (icons.py), არა ემოჯი: ყველა ერთი ზომის და სისქისაა
-            tk.Label(t, image=icons.icon(self, icon, 46, color), bg=CARD).pack(pady=(16, 0))
+            tk.Label(t, image=icons.icon(self, icon, 46, color), bg=CARD).pack(pady=(18, 0))
             tk.Label(t, text=title, bg=CARD, fg=color, font=(f["h1"][0], 17, "bold")).pack(pady=(6, 10))
             info = tk.Frame(t, bg=CARD); info.pack(fill="x", padx=20)
             rows = [("📝", "თემატიკა", topic)]
@@ -2808,114 +2792,177 @@ class App(BaseTk):
                 Tooltip(il).text = tip
                 tk.Label(r, text=val, bg=CARD, fg=MUTED, font=f["small"], anchor="w", justify="left",
                          wraplength=TW - 2 * 20 - 30).pack(side="left", fill="x", expand=True, padx=(8, 0))
-            b = self._btn(t, "გახსნა  ▶", cmd, bg=color, active=_mix(color, "#000000", 0.12),
-                          font=f["btn"], padx=26, pady=7)
-            b.pack(side="bottom", pady=18)
         return self._lift_tile(parent, TW, TH, build, color, cmd, bg=CARD, lift=6)
 
-    def _paint_placeholder(self, cv):
-        """წყვეტილი მომრგვალებული ჩარჩო — ცარიელი ადგილი ახალი დოკუმენტების ფილებისთვის."""
-        w, h = cv.winfo_width(), cv.winfo_height()
-        if w < 20 or h < 20:
-            return
+    def _paint_ghost(self, cv):
+        """ცარიელი ფილის ადგილი: წყვეტილი მომრგვალებული ჩარჩო, შუაში რბილ წრეში „+“ და წარწერა."""
         from PIL import Image, ImageDraw
-        S, r = 3, 12
+        w, h = int(cv.cget("width")), int(cv.cget("height"))
+        S, r, x0, y0, x1, y1 = 3, 12, 2, 6, w - 7, h - 2
         pic = Image.new("RGB", (w * S, h * S), CARD)
         d = ImageDraw.Draw(pic)
-        d.rounded_rectangle([S, S, (w - 1) * S - 1, (h - 1) * S - 1], radius=r * S, fill="#F7F9FC",
-                            outline="#C9D3E0", width=int(1.4 * S))
-        dash, gap = 9, 6
-        for x in range((r + 4) * S, (w - r - 4) * S, (dash + gap) * S):      # წყვეტები — მხოლოდ სწორ კიდეებზე
-            d.rectangle([x + dash * S, 0, x + (dash + gap) * S, 3 * S], fill=CARD)
-            d.rectangle([x + dash * S, (h - 3) * S, x + (dash + gap) * S, h * S], fill=CARD)
-        for y in range((r + 4) * S, (h - r - 4) * S, (dash + gap) * S):
-            d.rectangle([0, y + dash * S, 3 * S, y + (dash + gap) * S], fill=CARD)
-            d.rectangle([(w - 3) * S, y + dash * S, w * S, y + (dash + gap) * S], fill=CARD)
+        d.rounded_rectangle([x0 * S, y0 * S, x1 * S, y1 * S], radius=r * S, fill="#F7F9FC", outline="#C3CEDD",
+                            width=int(1.4 * S))
+        dash, gap = 8, 6
+        for x in range(x0 + r + 3, x1 - r - 3, dash + gap):               # წყვეტები — მხოლოდ სწორ კიდეებზე
+            d.rectangle([(x + dash) * S, (y0 - 1) * S, (x + dash + gap) * S, (y0 + 2) * S], fill="#F7F9FC")
+            d.rectangle([(x + dash) * S, (y1 - 2) * S, (x + dash + gap) * S, (y1 + 1) * S], fill="#F7F9FC")
+            d.rectangle([(x + dash) * S, (y0 - 2) * S, (x + dash + gap) * S, (y0 - 0.5) * S], fill=CARD)
+            d.rectangle([(x + dash) * S, (y1 + 0.5) * S, (x + dash + gap) * S, (y1 + 2) * S], fill=CARD)
+        for y in range(y0 + r + 3, y1 - r - 3, dash + gap):
+            d.rectangle([(x0 - 1) * S, (y + dash) * S, (x0 + 2) * S, (y + dash + gap) * S], fill="#F7F9FC")
+            d.rectangle([(x1 - 2) * S, (y + dash) * S, (x1 + 1) * S, (y + dash + gap) * S], fill="#F7F9FC")
+            d.rectangle([(x0 - 2) * S, (y + dash) * S, (x0 - 0.5) * S, (y + dash + gap) * S], fill=CARD)
+            d.rectangle([(x1 + 0.5) * S, (y + dash) * S, (x1 + 2) * S, (y + dash + gap) * S], fill=CARD)
+        cx, cy, cr = (x0 + x1) / 2, y0 + 34, 17
+        d.ellipse([(cx - cr) * S, (cy - cr) * S, (cx + cr) * S, (cy + cr) * S], fill="#E6EEFB")
         pic = pic.resize((w, h), Image.LANCZOS)
         buf = io.BytesIO(); pic.save(buf, "PNG")
         cv._bgimg = tk.PhotoImage(master=cv, data=base64.b64encode(buf.getvalue()).decode())
-        cv.delete("all")
         cv.create_image(0, 0, anchor="nw", image=cv._bgimg)
-        cv._ic = icons.icon(self, "files", 22, "#A3AFBF")
-        txt = "აქ დაემატება სხვა დოკუმენტების გენერაცია"
-        tw = ui.font_obj(cv, self.f["base"]).measure(txt)
-        x0 = (w - (22 + 10 + tw)) / 2
-        cv.create_image(x0, h / 2, anchor="w", image=cv._ic)
-        cv.create_text(x0 + 32, h / 2, anchor="w", text=txt, fill="#8A97A8", font=self.f["base"])
+        cv._ic = icons.icon(self, "plus", 18, BLUE)
+        cv.create_image(cx, cy, anchor="center", image=cv._ic)
+        cv.create_text(cx, cy + 34, anchor="center", text="ახალი დოკუმენტი — მალე", fill="#8A97A8",
+                       font=self.f["small"])
 
     def _home_fit(self):
         """„დღეს“ ბარათი ჩანს მხოლოდ მაშინ, თუ მის გვერდით ფილები ეტევა."""
         try:
-            need = self.home_sec.winfo_reqwidth() + self.ov_card.winfo_reqwidth() + 18 + 56
+            need = self.home_sec.winfo_reqwidth() + int(self.ov_card.cget("width")) + 18 + 56
             show = self.home.winfo_width() >= need
         except tk.TclError:
             return
         if show != self._ov_shown:
             self._ov_shown = show
             if show:
-                self.ov_card.pack(side="left", fill="y", padx=(0, 18), before=self.home_sec)
+                self.ov_card.grid()
             else:
-                self.ov_card.pack_forget()
+                self.ov_card.grid_remove()
 
-    # ------------------------------------------------------------ „დღეს“ — თარიღი და უახლოესი ვადები
+    # ------------------------------------------------------------ „დღეს“ — თარიღი, მთვლელები, უახლოესი ვადები
     WEEKDAYS = ("ორშაბათი", "სამშაბათი", "ოთხშაბათი", "ხუთშაბათი", "პარასკევი", "შაბათი", "კვირა")
     MONTHS = ("იანვარი", "თებერვალი", "მარტი", "აპრილი", "მაისი", "ივნისი", "ივლისი", "აგვისტო", "სექტემბერი",
               "ოქტომბერი", "ნოემბერი", "დეკემბერი")
+    OV_W = 300
 
     def _build_overview(self, parent):
-        c, b, hdr = self._card(parent, "დღეს", BLUE)
-        c.configure(width=290)
-        c.pack_propagate(False)              # სიგანე ფიქსირებულია (სიმაღლე — ფილების სექციისა, fill="y")
         f = self.f
-        self.ov_date = tk.Label(b, text="", bg=CARD, fg=NAVY, font=(f["h1"][0], 21, "bold"), anchor="w")
-        self.ov_date.pack(fill="x", pady=(6, 0))
-        self.ov_wd = tk.Label(b, text="", bg=CARD, fg=MUTED, font=f["base"], anchor="w")
-        self.ov_wd.pack(fill="x")
-        tk.Frame(b, bg=BORDER, height=1).pack(fill="x", pady=(12, 10))
-        hr = tk.Frame(b, bg=CARD); hr.pack(fill="x")
-        tk.Label(hr, image=icons.icon(self, "bell", 16, NAVY), bg=CARD).pack(side="left", padx=(0, 6))
-        tk.Label(hr, text="ურბანულის პასუხის ვადები", bg=CARD, fg=NAVY, font=f["smallb"]).pack(side="left")
-        self.ov_list = tk.Frame(b, bg=CARD, width=262); self.ov_list.pack(fill="both", expand=True, pady=(8, 0))
-        all_b = self._btn(b, "ყველა შეხსენება", lambda: self.open_reminders(self.bell_btn), bg=LIGHT_BTN[0],
-                          active=LIGHT_BTN[1], fg=NAVY, padx=12, pady=6, icon="bell")
-        all_b.pack(side="bottom", fill="x", pady=(10, 0))
-        return c, b
+        outer = tk.Frame(parent, bg=BORDER, width=self.OV_W)
+        outer.pack_propagate(False)              # სიგანე ფიქსირებულია, სიმაღლე — ბადის (sticky="ns")
+        inner = tk.Frame(outer, bg=CARD); inner.pack(fill="both", expand=True, padx=1, pady=1)
+        stripe = tk.Frame(inner, bg=BLUE, height=5); stripe.pack(fill="x")
+        outer._round_r, outer._rc_inner, outer._rc_in = 10, inner, {"nw": stripe, "ne": stripe}
+        b = tk.Frame(inner, bg=CARD); b.pack(fill="both", expand=True, padx=16, pady=(16, 14))
+        # თარიღი: „კალენდრის ფურცელი“ (თვე + რიცხვი) და კვირის დღე
+        top = tk.Frame(b, bg=CARD); top.pack(fill="x")
+        self.ov_cal = tk.Canvas(top, width=58, height=62, bg=CARD, highlightthickness=0, bd=0)
+        self.ov_cal._no_round = True
+        self.ov_cal.pack(side="left")
+        tx = tk.Frame(top, bg=CARD); tx.pack(side="left", fill="x", expand=True, padx=(14, 0))
+        self.ov_wd = tk.Label(tx, text="", bg=CARD, fg=NAVY, font=(f["h1"][0], 15, "bold"), anchor="w")
+        self.ov_wd.pack(fill="x", pady=(8, 0))
+        self.ov_date = tk.Label(tx, text="", bg=CARD, fg=MUTED, font=f["base"], anchor="w")
+        self.ov_date.pack(fill="x")
+        tk.Frame(b, bg=BORDER, height=1).pack(fill="x", pady=(16, 14))
+        # მთვლელები — სამი თანაბარი უჯრა
+        st = tk.Frame(b, bg=CARD); st.pack(fill="x")
+        self.ov_stats = []
+        for i, (lbl, col, tint) in enumerate((("ვადაგასული", "#D92D20", "#FDECEC"), ("≤ 2 დღე", "#B54708", "#FFF4D6"),
+                                               ("აქტიური", BLUE, "#EAF1FD"))):
+            st.columnconfigure(i, weight=1, uniform="st")
+            cv = tk.Canvas(st, width=80, height=58, bg=CARD, highlightthickness=0, bd=0, cursor="hand2")
+            cv._no_round = True
+            cv.grid(row=0, column=i, padx=(0 if i == 0 else 4, 0 if i == 2 else 4), sticky="we")
+            cv.bind("<ButtonRelease-1>", lambda e: self.open_reminders())
+            cv.bind("<Configure>", lambda e, k=i: self._paint_stat(k), add="+")
+            self.ov_stats.append({"cv": cv, "lbl": lbl, "col": col, "tint": tint, "n": None})
+        section_label(self, b, "უახლოესი ვადები").pack(fill="x", pady=(16, 6))
+        self.ov_list = tk.Frame(b, bg=CARD); self.ov_list.pack(fill="both", expand=True)
+        self._ov_sig = None
+        self.bell_btn = BellButton(b, text="შეხსენებები", command=self.open_reminders, bg=LIGHT_BTN[0],
+                                   activebackground=LIGHT_BTN[1], fg=NAVY, font=f["base"], padx=12, pady=8,
+                                   icon="bell")
+        self.bell_btn.pack(side="bottom", fill="x")
+        self.bell_tip = Tooltip(self.bell_btn)
+        return outer
+
+    def _paint_stat(self, k):
+        s = self.ov_stats[k]
+        cv = s["cv"]
+        w, h = cv.winfo_width(), int(cv.cget("height"))
+        if w < 20:
+            return
+        n = s["n"] or 0
+        on = n > 0
+        im = ui.rrect(cv, w, h, 10, s["tint"] if on else "#F4F6F9", CARD)
+        cv._im = im
+        cv.delete("all")
+        cv.create_image(0, 0, anchor="nw", image=im)
+        cv.create_text(w / 2, 22, text=str(n), fill=s["col"] if on else "#A3ADBA", font=(self.f["h1"][0], 17, "bold"))
+        cv.create_text(w / 2, 44, text=s["lbl"], fill=s["col"] if on else MUTED, font=self.f["tiny"])
+
+    def _paint_cal(self, d):
+        cv = self.ov_cal
+        from PIL import Image, ImageDraw
+        S, w, h = 4, 58, 62
+        pic = Image.new("RGB", (w * S, h * S), CARD)
+        dr = ImageDraw.Draw(pic)
+        dr.rounded_rectangle([0, 0, w * S - 1, h * S - 1], radius=12 * S, fill=BORDER)
+        dr.rounded_rectangle([S, S, (w - 1) * S - 1, (h - 1) * S - 1], radius=11 * S, fill=CARD)
+        dr.rounded_rectangle([S, S, (w - 1) * S - 1, 20 * S], radius=11 * S, fill=BLUE)   # თვის ზოლი
+        dr.rectangle([S, 10 * S, (w - 1) * S - 1, 20 * S], fill=BLUE)                       # ქვედა კუთხეები სწორი
+        pic = pic.resize((w, h), Image.LANCZOS)
+        buf = io.BytesIO(); pic.save(buf, "PNG")
+        cv._im = tk.PhotoImage(master=cv, data=base64.b64encode(buf.getvalue()).decode())
+        cv.delete("all")
+        cv.create_image(0, 0, anchor="nw", image=cv._im)
+        cv.create_text(w / 2, 10, text=self.MONTHS[d.month - 1][:3], fill="white", font=self.f["smallb"])
+        cv.create_text(w / 2, 41, text=str(d.day), fill=NAVY, font=(self.f["h1"][0], 19, "bold"))
 
     def _refresh_overview(self, items):
         import datetime as _dt
         import reminders
         d = _dt.date.today()
-        self.ov_date.configure(text=f"{d.day} {self.MONTHS[d.month - 1]}")
-        self.ov_wd.configure(text=f"{self.WEEKDAYS[d.weekday()]}  ·  {d.year}")
+        f = self.f
+        act = [x for x in items if not x.get("done")]
+        counts = (sum(1 for x in act if reminders.state(x) == "red"),
+                  sum(1 for x in act if reminders.state(x) == "yellow"), len(act))
+        near = sorted((x for x in act if reminders.days_left(x) is not None), key=lambda x: reminders.days_left(x))[:4]
+        sig = (d, counts, tuple((x.get("id"), x.get("name"), x.get("deadline")) for x in near), len(act))
+        if sig == self._ov_sig:                  # არაფერი შეცვლილა — ხელახლა აღარ ვხატავთ (ადრე ყოველ წუთში ციმციმებდა)
+            return
+        self._ov_sig = sig
+        self.ov_wd.configure(text=self.WEEKDAYS[d.weekday()])
+        self.ov_date.configure(text=f"{d.day} {self.MONTHS[d.month - 1]}, {d.year}")
+        self._paint_cal(d)
+        for s, n in zip(self.ov_stats, counts):
+            s["n"] = n
+        for k in range(3):
+            self._paint_stat(k)
         for w in self.ov_list.winfo_children():
             w.destroy()
-        f = self.f
-        act = [x for x in items if not x.get("done") and reminders.days_left(x) is not None]
-        act.sort(key=lambda x: reminders.days_left(x))
-        if not act:
-            tk.Label(self.ov_list, text="აქტიური ვადა არ არის.", bg=CARD, fg=MUTED, font=f["small"],
-                     anchor="w").pack(fill="x", pady=(2, 0))
+        if not near:
+            e = tk.Frame(self.ov_list, bg=CARD); e.pack(fill="x", pady=(6, 0))
+            tk.Label(e, image=icons.icon(self, "check", 16, GREEN), bg=CARD).pack(side="left")
+            tk.Label(e, text="აქტიური ვადა არ არის", bg=CARD, fg=MUTED, font=f["small"]).pack(side="left", padx=(6, 0))
             return
-        for x in act[:5]:
+        for x in near:
             st = reminders.state(x)
             _bg, _bd, pb, pf = REM_COLORS[st]
-            r = tk.Frame(self.ov_list, bg=CARD, cursor="hand2"); r.pack(fill="x", pady=2)
             dl = reminders.days_left(x)
-            pill = tk.Label(r, text="გასულია" if dl < 0 else reminders.days_text(x), bg=pb, fg=pf, font=f["smallb"],
-                            padx=6, width=8, cursor="hand2")
+            r = tk.Frame(self.ov_list, bg=CARD, cursor="hand2"); r.pack(fill="x", pady=3)
+            pill = pill_label(r, "გასულია" if dl < 0 else reminders.days_text(x), pb, pf, f["smallb"], minw=78)
+            pill.configure(cursor="hand2")
             pill.pack(side="left")
             nm = x.get("name") or x.get("qn") or "—"
-            nl = tk.Label(r, text=_elide(self, nm, f["small"], 150), bg=CARD, fg=TEXT, font=f["small"],
-                          anchor="w", cursor="hand2")
-            nl.pack(side="left", fill="x", expand=True, padx=(8, 0))
+            nl = tk.Label(r, text=_elide(self, nm, f["small"], self.OV_W - 32 - 78 - 12), bg=CARD, fg=TEXT,
+                          font=f["small"], anchor="w", cursor="hand2")
+            nl.pack(side="left", fill="x", expand=True, padx=(10, 0))
             Tooltip(nl).text = (f"{nm}\nგანცხადება: {x.get('qn') or '—'}\nურბანულის ვადა: {x.get('deadline') or '—'}"
                                 f"\nგანცხადებაზე პასუხი: {x.get('answer_by') or '—'}")
             for w in (r, pill, nl):
                 w._no_hover = True
-                w.bind("<ButtonRelease-1>", lambda e: self.open_reminders(self.bell_btn), add="+")
-        if len(act) > 5:
-            tk.Label(self.ov_list, text=f"და კიდევ {len(act) - 5}…", bg=CARD, fg=MUTED, font=f["small"],
-                     anchor="w").pack(fill="x", pady=(2, 0))
+                w.bind("<ButtonRelease-1>", lambda e: self.open_reminders(), add="+")
 
     # ------------------------------------------------------------ შეხსენებები / მართვის პანელი (v46)
     def reminders_changed(self, skip=None):
@@ -2927,8 +2974,6 @@ class App(BaseTk):
             self.bell_btn.set_count(n)
             self.bell_tip.text = (f"ვადა ამოიწურა: {n}" if n else "ურბანულის პასუხის ვადები")
             self._refresh_overview(items)
-            if self.rounder:
-                round_tree(self.ov_list)
         except (tk.TclError, AttributeError):
             pass
         w = getattr(self, "_rem_win", None)
@@ -2955,7 +3000,7 @@ class App(BaseTk):
                 return
         except tk.TclError:
             pass
-        self._rem_win = RemindersWindow(self, anchor or self.bell_btn)
+        self._rem_win = RemindersWindow(self, None)          # ცენტრში
 
     def open_panel(self):
         w = getattr(self, "_panel_win", None)
@@ -5460,33 +5505,19 @@ class LexiconDialog(tk.Toplevel):
             self.rebuild(flash=w)
             self.app._lexicon_changed()
 
-        btn = self.app._btn(self.bot, f"დაბრუნება ({left[0]})", restore, bg=CARD, active="#D5DCE6", fg=CARD,
-                            padx=12, pady=6, icon="undo")
-        btn.pack(side="right", padx=(0, 8), pady=10)
+        # v46: ერთიანი სტანდარტი — ხატულა + რგოლი-უკუთვლა (UndoRing)
+        btn = UndoRing(self.bot, 10, restore, lambda: kill(), size=34, tip="წაშლილი ჩანაწერის დაბრუნება")
+        btn.pack(side="right", padx=(0, 8))
         self._undo = btn
-        animate(btn, {"bg": "#E6EBF2", "fg": NAVY}, 360)
 
         def kill():
             if self._undo is btn:
                 self._undo = None
             try:
+                btn.tip.hide()
                 btn.destroy()
             except tk.TclError:
                 pass
-
-        def tick():
-            if self._undo is not btn:
-                return
-            if left[0] <= 0:
-                animate(btn, {"bg": CARD, "fg": CARD}, 300, done=kill)
-                return
-            try:
-                btn.configure(text=f"დაბრუნება ({left[0]})")
-            except tk.TclError:
-                return
-            left[0] -= 1
-            self.after(1000, tick)
-        tick()
 
     def restore_seed(self):
         import lexicon
@@ -5537,7 +5568,7 @@ def round_tree(top):
         pass
 
 
-def _dwm():
+def _dwm_now():
     if ud.IS_WIN:
         try:
             import ctypes
@@ -5716,7 +5747,7 @@ class ModernWindow(tk.Toplevel):
             self.update()
             round_tree(self)
             self.update_idletasks()
-            _dwm()
+            _dwm_now()
         except tk.TclError:
             return self
         self._shown = True
@@ -5823,14 +5854,14 @@ class ModernWindow(tk.Toplevel):
             return
         self.after(400, self._watch)
 
-    def close(self, result=None):
+    def close(self, result=None, refocus=True):
         if self._closing:
             return
         self._closing = True
         if result is not None:
             self.result = result
         try:
-            had_focus = self.focus_get() is not None
+            had_focus = refocus and self.focus_get() is not None
         except (tk.TclError, KeyError):
             had_focus = False
         try:
@@ -5987,6 +6018,27 @@ class PopMenu:
             tk.Label(win.body, text="—", bg=CARD, fg=MUTED).pack(padx=20, pady=6)
         win.min_w = 210
         win.show()
+
+
+def pill_label(parent, text, bg, fg, font, minw=0, padx=9):
+    """ფერადი „აბი“ — მომრგვალებული ფონი სურათად (Label-ის image + ტექსტი ზემოდან). ადრე ფერადი Label-ის კუთხეებს
+    Rounder ცოტა გვიან ადებდა და აბი ჯერ წვეტიანი კუთხეებით ჩანდა."""
+    lb = tk.Label(parent, text=text, bg=parent.cget("bg"), fg=fg, font=font, bd=0, highlightthickness=0, padx=0,
+                  pady=0, compound="center")
+    lb._no_round = lb._no_hover = True
+    lb._pill = (minw, padx)
+    set_pill(lb, text, bg, fg)
+    return lb
+
+
+def set_pill(lb, text, bg, fg, outside=None):
+    minw, padx = getattr(lb, "_pill", (0, 9))
+    fo = ui.font_obj(lb, lb.cget("font"))
+    w = max(minw, fo.measure(text) + 2 * padx)
+    h = fo.metrics("linespace") + 6
+    out = outside or lb.master.cget("bg")
+    lb._img = ui.rrect(lb, w, h, 8, bg, ui.to_hex(lb, out))
+    tk.Label.configure(lb, image=lb._img, text=text, fg=fg, bg=out)
 
 
 def _elide(w, text, font, px):
@@ -6194,17 +6246,19 @@ class ControlPanel(ModernWindow):
         self.show()
 
     def _do(self, fn):
-        self.close()
-        self.app.after(60, fn)
+        # v46: ფოკუსი მთავარ ფანჯარას აღარ უბრუნდება — ადრე პანელის დახურვის ბოლოს (≈130 მწმ) ფოკუსი ბრუნდებოდა
+        # და ამ დროს უკვე გახსნილი ფანჯარა (ხელმოწერის მოლოდინი) ფოკუსის დაკარგვისას თავისით იხურებოდა
+        self.close(refocus=False)
+        self.app.after(180, fn)
 
     def _r2(self):
         anchor = self.anchor
-        self.close()
+        self.close(refocus=False)
         S = self.app.send
 
         def go():
             S._r2_pop = R2Popup(self.app, anchor, below=True)
-        self.app.after(60, go)
+        self.app.after(180, go)
 
 
 # ---------------------------------------------------------------- შეხსენებები
@@ -6359,7 +6413,9 @@ class UndoRing(tk.Canvas):
     """„დაბრუნება“ — პატარა ხატულა წარწერის გარეშე; გარშემო რგოლი, რომელიც უკუთვლით (10 წმ) ილევა."""
     SIZE = 28
 
-    def __init__(self, parent, secs, on_undo, on_expire):
+    def __init__(self, parent, secs, on_undo, on_expire, size=None, tip="დაბრუნება"):
+        if size:
+            self.SIZE = size
         super().__init__(parent, width=self.SIZE, height=self.SIZE, highlightthickness=0, bd=0,
                          bg=parent.cget("bg"), cursor="hand2", takefocus=0)
         self._no_round = self._no_hover = True
@@ -6368,11 +6424,12 @@ class UndoRing(tk.Canvas):
         self._done = False
         self._ring = self.create_image(0, 0, anchor="nw")
         self._ic = self.create_image(self.SIZE // 2, self.SIZE // 2, anchor="center")
-        self._icim = icons.icon(self, "undo", 14, BLUE)
+        self._icim = icons.icon(self, "undo", max(14, self.SIZE // 2), BLUE)
         self.itemconfigure(self._ic, image=self._icim)
         self._ims = {}
         self.bind("<ButtonRelease-1>", lambda e: self._undo())
-        Tooltip(self).text = "დაბრუნება"
+        self.tip = Tooltip(self)
+        self.tip.text = tip
         self._tick()
 
     def left(self):
@@ -6432,7 +6489,7 @@ REM_COLORS = {
     "done": ("#EAF7EF", "#B9E2C8", GREEN, "#FFFFFF"),
     "ghost": ("#F6F7F9", "#E3E7ED", "#ECEFF3", "#A3ADBA"),
 }
-REM_COLS = ((0, 34), (1, 0), (2, 200), (3, 150), (4, 150), (5, 40), (6, 40), (7, 36))   # (სვეტი, მინ. სიგანე); 1 — იწელება
+REM_COLS = ((0, 40), (1, 0), (2, 190), (3, 160), (4, 160), (5, 52), (6, 52), (7, 40))   # (სვეტი, მინ. სიგანე); 1 — იწელება
 
 
 class RemRow:
@@ -6458,14 +6515,14 @@ class RemRow:
         self.ent.bind("<Return>", lambda e: (self._save_name(), self.win.focus_set()))
         self.ent.bind("<FocusOut>", lambda e: self._save_name(), add="+")
         A.hist[str(self.name)] = History(self.name)
-        self.qn = tk.Label(g, text=item.get("qn", "") or "—", font=f["base"], anchor="w")
-        self.qn.grid(row=0, column=2, sticky="we", padx=(0, 8))
+        self.qn = tk.Label(g, text=item.get("qn", "") or "—", font=f["base"], anchor="center")
+        self.qn.grid(row=0, column=2, sticky="we")
         # v46: განცხადებაზე პასუხის ბოლო დღე (საფასურის N-ე სამუშაო დღე) — თარიღი
-        self.ans = tk.Label(g, text=item.get("answer_by") or "—", font=f["base"], anchor="w")
-        self.ans.grid(row=0, column=3, sticky="we", padx=(0, 8))
+        self.ans = tk.Label(g, text=item.get("answer_by") or "—", font=f["base"], anchor="center")
+        self.ans.grid(row=0, column=3, sticky="we")
         Tooltip(self.ans).text = "განცხადებას პასუხი ამ დღემდე უნდა გაეცეს (საფასურის მიხედვით, სამუშაო დღეებით)"
-        self.pill = tk.Label(g, text="", font=f["smallb"], padx=10, pady=2)
-        self.pill.grid(row=0, column=4, sticky="w")
+        self.pill = pill_label(g, "", CARD, NAVY, f["smallb"], minw=118)
+        self.pill.grid(row=0, column=4)
         self.pill_tip = Tooltip(self.pill)
         self.chk = RCheck(g, item.get("done"), self._toggle)
         self.chk.grid(row=0, column=5)
@@ -6503,7 +6560,7 @@ class RemRow:
             self.qn.configure(fg=TEXT if st != "ghost" else "#A3ADBA")
             self.ent.configure(bg=bg, highlightbackground=bg, readonlybackground=bg,
                                fg=TEXT if st != "ghost" else "#A3ADBA", state="readonly" if st == "ghost" else "normal")
-            self.pill.configure(text=reminders.days_text(self.item), bg=pb, fg=pf)
+            set_pill(self.pill, reminders.days_text(self.item), pb, pf, outside=bg)
             self.pill_tip.text = f"ურბანულისთვის მიცემული ვადა (წერილში): {self.item.get('deadline') or '—'}"
             self.chk.set_bg(bg)
             self.trash.configure(bg=_mix(bg, "#000000", 0.035) if bg != CARD else "#F3F5F9")
@@ -6578,13 +6635,15 @@ class RemindersWindow(ModernWindow):
         B = self.body
         # სათაურების სტრიქონი — იგივე სვეტები, რაც სტრიქონებს (სიმეტრია); ბოლოს — „ყველას წაშლა“ + დაბრუნება
         hd = tk.Frame(B, bg=CARD)
-        hd.pack(fill="x", padx=1)
+        hd.pack(fill="x", padx=2)
         for c, mn in REM_COLS:
             hd.columnconfigure(c, minsize=mn, weight=1 if c == 1 else 0)
-        for c, t, anc in ((0, "№", "center"), (1, "ქეისის სახელი", "w"), (2, "განცხადების ნომერი", "w"),
-                          (3, "განცხადებაზე პასუხი", "w"), (4, "ურბანულის ვადა", "w")):
+        # სათაურები — ზუსტად სტრიქონის სვეტების თავზე: სახელი მარცხნივ (ველის ტექსტის დასაწყისთან), დანარჩენი —
+        # სვეტის ცენტრში, ისევე როგორც მნიშვნელობები (სიმეტრია)
+        for c, t, anc in ((0, "№", "center"), (1, "ქეისის სახელი", "w"), (2, "განცხადების ნომერი", "center"),
+                          (3, "განცხადებაზე პასუხი", "center"), (4, "ურბანულის ვადა", "center")):
             tk.Label(hd, text=t, bg=CARD, fg=MUTED, font=f["smallb"], anchor=anc).grid(
-                row=0, column=c, sticky="we", padx=((6, 0) if c == 0 else (5, 0) if c == 1 else (0, 0)))
+                row=0, column=c, sticky="we", padx=((6, 0) if c == 0 else (6, 10) if c == 1 else (0, 0)))
         ok = tk.Label(hd, image=icons.icon(app, "check", 16, MUTED), bg=CARD)
         ok.grid(row=0, column=5)
         Tooltip(ok).text = "პასუხი მოვიდა"
@@ -7175,9 +7234,11 @@ class R2Popup(tk.Toplevel):
         tk.Label(top, text="ხელმოწერის მოლოდინი", bg=CARD, fg=NAVY, font=f["h2"]).pack(side="left")
         x = tk.Label(top, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=f["base"])
         x.pack(side="right"); x.bind("<Button-1>", lambda e: self.close())
-        tk.Label(body, text="ხელმოწერისთანავე პროგრამა მეორე წრეს თავად მოამზადებს. პროგრამის დახურვის\n"
+        # v46: ტექსტი ფანჯრის სიგანეზე იკეცება (ადრე ხაზის გადატანა ხელით იყო და Windows-ზე მარჯვნივ იჭრებოდა)
+        tk.Label(body, text="ხელმოწერისთანავე პროგრამა მეორე წრეს თავად მოამზადებს. პროგრამის დახურვის "
                             "შემდეგაც ამოწმებს — ყოველ 30 წუთში (ხელმოწერისას პროგრამა თავად გაიხსნება).",
-                 bg=CARD, fg=MUTED, font=f["small"], anchor="w", justify="left").pack(fill="x", padx=14)
+                 bg=CARD, fg=MUTED, font=f["small"], anchor="w", justify="left", wraplength=self.W - 32).pack(
+            fill="x", padx=14)
         self.list = tk.Frame(body, bg=CARD); self.list.pack(fill="x", padx=14, pady=(8, 2))
         tk.Frame(body, bg=BORDER, height=1).pack(fill="x", padx=14, pady=(6, 0))
         foot = tk.Frame(body, bg=CARD); foot.pack(fill="x", padx=14, pady=(8, 12))
@@ -7296,10 +7357,11 @@ class R2Popup(tk.Toplevel):
         num.pack(anchor="w")
         if stopped:
             tk.Label(left, text="შემოწმება შეწყდა", bg=CARD, fg="#B42318", font=f["small"], anchor="w").pack(anchor="w")
-            b = self.app._btn(r, f"დაბრუნება ({self.stopped[n][1]})", lambda n=n: self._undo(n), bg="#E6EBF2",
-                              active="#D5DCE6", fg=NAVY, padx=10, pady=5, icon="undo")
+            # v46: ერთიანი „დაბრუნება“ — ხატულა + რგოლი-უკუთვლა (UndoRing); დრო R2Popup._tick-ს მიჰყვება
+            b = UndoRing(r, self.stopped[n][1], lambda n=n: self._undo(n), lambda: None, size=30,
+                         tip="შემოწმების დაბრუნება")
             b.pack(side="right", anchor="center")
-            r._undo_btn = b
+            r._undo_btn = None
         else:
             t = item.get("t")
             sub = tk.Frame(left, bg=CARD); sub.pack(anchor="w")
