@@ -1,0 +1,225 @@
+# -*- coding: utf-8 -*-
+"""შაბლონის შევსება."""
+import os
+import re
+from docxtpl import DocxTemplate
+from georgian import parse_date, date_long, genitive_name, join_ka, id_label, fix_symbols
+
+
+def persons_phrase(persons, rep=None):
+    """persons: [(სახელი, პ.ნ.)], rep: (სახელი, პ.ნ.) ან None.
+    უწარმომადგენლოდ: „ზოირაბ ხასმამედ ოღლის (პ.ნ.: …)“
+    წარმომადგენლით: „… და ტელმან ახმედოვის (პ.ნ.: …) წარმომადგენლის, ნინო აფშინაშვილის (პ.ნ.: …),“"""
+    items = [f"{genitive_name(n)} ({id_label(p)}: {p})" if p else genitive_name(n) for n, p in persons if n]
+    s = join_ka(items)
+    if rep and rep[0]:
+        r = genitive_name(rep[0])
+        if rep[1]:
+            r += f" ({id_label(rep[1])}: {rep[1]})"
+        s += f" წარმომადგენლის, {r},"
+    return s
+
+
+def num(x):
+    """ნომრის წინ ხელით ჩაწერილი „№“, „N“, „#“ ვშლით — „№“ შაბლონშივე წერია (დაშვებულია მხოლოდ „№“)."""
+    # „No.“/„Nº“ უნდა შემოწმდეს „N“-მდე, თორემ „No. 5“ → „o. 5“ ხდებოდა
+    return re.sub(r"^\s*(?:№|N[oº°]\.?|N|#)\s*", "", (x or "").strip()).strip()
+
+
+def area(x):
+    return re.sub(r"\s*(კვ\.?\s*მ\.?|კვ/მ|მ2)\s*$", "", (x or "").strip())
+
+
+def build_context(v):
+    """v — ფორმის მნიშვნელობები (უბრალო ტექსტი).
+    დაშვებული სიმბოლოები/შემოკლებები: №, პ.ნ.:, ს.ნ.:, ს.კ.:, კვ.მ."""
+    strip_e = lambda x: re.sub(r"^\s*[ეE]\s*-\s*", "", num(x)).strip()
+    return {
+        "ხელშეკრულების_თარიღი": date_long(parse_date(v["contract_date"])),
+        "ხელშეკრულების_ნომერი": strip_e(v["contract_num"]),
+        "ოქმის_თარიღი": date_long(parse_date(v["protocol_date"])),
+        "ოქმის_ნომერი": strip_e(v["protocol_num"]),
+        "მისამართი": (v["address"] or "").strip(),
+        "ფართობი": area(v["area"]),
+        "ძველი_კოდი": num(v["old_code"]),
+        "ახალი_კოდი": num(v["new_code"]),
+        "განმცხადებლები": persons_phrase(v["persons"], v.get("rep")),
+        "განცხადების_თარიღი": date_long(parse_date(v["cover_date"])),
+        "განცხადების_ნომერი": num(v["qn"]),
+        "წერილის_თარიღი": date_long(parse_date(v["letter_date"])),
+        "წერილის_ნომერი": num(v["letter_num"]),
+        "ვალდებულების_ნომერი": num(v["oblig_num"]),
+        "საფასურის_პუნქტი": (v.get("fee") or "").strip(),
+        "მისასვლელი": bool(v["cond"]),
+        "მისასვლელის_კოდი": num(v["cond_code"]),
+    }
+
+
+FEES = [("ა", "უფასო"), ("ბ", "100 ₾"), ("გ", "200 ₾"), ("დ", "400 ₾"), ("ე", "800 ₾")]
+
+
+class TemplateError(Exception):
+    pass
+
+
+def render(template_path, out_path, values):
+    ctx = build_context(values)
+    for k, val in ctx.items():          # N → №, ს/კ → ს.კ. … (პირების სახელების გარდა)
+        if isinstance(val, str) and k != "განმცხადებლები":
+            ctx[k] = fix_symbols(val)
+    try:
+        tpl = DocxTemplate(template_path)
+        tpl.render(ctx, autoescape=True)
+    except Exception as e:  # jinja2 სინტაქსის შეცდომა — როცა {{ }} დაზიანდა რედაქტირებისას
+        raise TemplateError(str(e)) from e
+    tpl.save(out_path)
+    _safe_bold(out_path)
+    return out_path
+
+
+def template_variables(template_path):
+    try:
+        return DocxTemplate(template_path).get_undeclared_template_variables()
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- წერილი ურბანულ სააგენტოში
+def build_letter_context(v):
+    """v: {"slots": [{contract_date, contract_num, address, area, old_code}], new_code, cover_date, qn,
+           deadline (dd.mm.yyyy), year (მიმდინარე წელი)}"""
+    from georgian import date_dative, deadline_phrase
+    strip_e = lambda x: re.sub(r"^\s*[ეE]\s*-\s*", "", num(x)).strip()
+    ks = []
+    for s in v["slots"]:
+        ks.append({"თარიღი": fix_symbols(date_dative(parse_date(s["contract_date"]))),
+                   "ნომერი": fix_symbols(strip_e(s["contract_num"])),
+                   "მისამართი": fix_symbols((s["address"] or "").strip()),
+                   "ფართობი": fix_symbols(area(s["area"])),
+                   "კოდი": fix_symbols(num(s["old_code"]))})
+    first = ks[0] if ks else {}
+    ctx = {
+        "კონფიგურაციები": ks,
+        "ხელშეკრულების_თარიღი": first.get("თარიღი", ""),
+        "ხელშეკრულების_ნომერი": first.get("ნომერი", ""),
+        "მისამართი": first.get("მისამართი", ""),
+        "ფართობი": first.get("ფართობი", ""),
+        "ძველი_კოდი": first.get("კოდი", ""),
+        "ახალი_კოდი": fix_symbols(num(v["new_code"])),
+        "განცხადების_თარიღი": fix_symbols(date_dative(parse_date(v.get("cover_date")))),
+        "განცხადების_ნომერი": fix_symbols(num(v.get("qn"))),
+        "ვადა": deadline_phrase(parse_date(v["deadline"]), v["year"]),
+    }
+    return ctx
+
+
+def render_letter(template_path, out_path, values):
+    ctx = build_letter_context(values)
+    try:
+        tpl = DocxTemplate(template_path)
+        tpl.render(ctx, autoescape=True)
+    except Exception as e:
+        raise TemplateError(str(e)) from e
+    tpl.save(out_path)
+    _safe_bold(out_path)
+    return out_path
+
+
+# ---------------------------------------------------------------- წერილი განმცხადებელს (ბრძანების გაგზავნა)
+def build_send_context(v):
+    """v: {"apps": [(თარიღი dd.mm.yyyy, QN…)] — პირველი ძირითადია, დანარჩენი „და …“-თი ემატება,
+           order_date (dd.mm.yyyy), order_num (ბ61.01263234)}"""
+    apps = [(d, q) for d, q in v.get("apps", []) if (d or q)]
+    first = apps[0] if apps else ("", "")
+    item = lambda d, q: {"თარიღი": fix_symbols(date_long(parse_date(d))), "ნომერი": fix_symbols(num(q))}
+    return {
+        "განცხადების_თარიღი": item(*first)["თარიღი"],
+        "განცხადების_ნომერი": item(*first)["ნომერი"],
+        "სხვა_განცხადებები": [item(d, q) for d, q in apps[1:]],
+        "ბრძანების_თარიღი": fix_symbols(date_long(parse_date(v.get("order_date")))),
+        "ბრძანების_ნომერი": fix_symbols(num(v.get("order_num"))),
+    }
+
+
+def render_send(template_path, out_path, values):
+    ctx = build_send_context(values)
+    try:
+        tpl = DocxTemplate(template_path)
+        tpl.render(ctx, autoescape=True)
+    except Exception as e:
+        raise TemplateError(str(e)) from e
+    tpl.save(out_path)
+    _safe_bold(out_path)
+    return out_path
+
+
+def send_text(template_path, values):
+    """წერილის ტექსტი docflow-ის კომენტარისთვის — იმავე (მომხმარებლის) შაბლონიდან, რომლითაც
+    Word-ის წერილი იქმნება, რომ ორივე ერთნაირი იყოს. ცარიელი აბზაცები გამოტოვებულია."""
+    import tempfile
+    from docx import Document
+    fd, tmp = tempfile.mkstemp(suffix=".docx"); os.close(fd)
+    try:
+        render_send(template_path, tmp, values)
+        paras = [p.text.strip() for p in Document(tmp).paragraphs]
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return "\n".join(p for p in paras if p)
+
+
+def _safe_bold(path):
+    """მუქი შრიფტი დამატებითი შეხებაა: თუ რამე ვერ გამოვიდა, დოკუმენტი მაინც შენახულია —
+    შეცდომის ფანჯარა არ უნდა ამოვარდეს (ადრე ამოვარდებოდა, თუმცა ფაილი უკვე შექმნილი იყო)."""
+    try:
+        bold_defined_terms(path)
+    except PermissionError:
+        raise
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- „(შემდგომში: …)“ — ტერმინი მუქად
+_TERM = re.compile(r"\((?:შემდგომში|შემდგომ)\s*:\s*([^()]+?)\s*\)")
+
+
+def _bold_range(p, s, e):
+    import copy
+    from docx.text.run import Run
+    pos = 0
+    for r in list(p.runs):
+        t = r.text
+        a, b = pos, pos + len(t)
+        pos = b
+        if b <= s or a >= e or not t:
+            continue
+        i1, i2 = max(s, a) - a, min(e, b) - a
+        pre, mid, post = t[:i1], t[i1:i2], t[i2:]
+        orig = copy.deepcopy(r._r)
+        if pre:
+            el = copy.deepcopy(orig); r._r.addprevious(el); Run(el, p).text = pre
+        if post:
+            el = copy.deepcopy(orig); r._r.addnext(el); Run(el, p).text = post
+        r.text = mid
+        r.bold = True
+
+
+def bold_defined_terms(path):
+    """„(შემდგომში: სააგენტო)“ → სიტყვა „სააგენტო“ მუქი შრიფტით (ფრჩხილები და „შემდგომში:“ — ჩვეულებრივი)."""
+    import docx
+    d = docx.Document(path)
+    paras = list(d.paragraphs)
+    for t in d.tables:
+        for row in t.rows:
+            for c in row.cells:
+                paras += c.paragraphs
+    changed = False
+    for p in paras:
+        text = "".join(r.text for r in p.runs)
+        spans = [(m.start(1), m.end(1)) for m in _TERM.finditer(text)]
+        for s, e in reversed(spans):
+            _bold_range(p, s, e); changed = True
+    if changed:
+        d.save(path)

@@ -1,0 +1,6857 @@
+# -*- coding: utf-8 -*-
+"""გენერაცია — მთავარი ფანჯარა (ადრე „ბრძანების გენერატორი“)."""
+import os
+import queue
+import base64
+import collections
+import io
+import math
+import re
+import sys
+import threading
+import time
+import traceback
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+import tkinter.font as tkfont
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, APP_DIR)
+
+import userdata as ud  # noqa: E402
+# პროგრამის საკუთარი ID ამოცანების ზოლისთვის — Tk-ის ფანჯრის შექმნამდე. ადრე არ იყო და ზოლში Python-ის
+# ხატულა ჩანდა (Windows პროგრამას pythonw.exe-სთან აჯგუფებდა)
+ud.set_app_id()
+if __name__ == "__main__":
+    # ავტომატური განახლება (updater.py): ჩამოტვირთული ახალი ვერსია, რომელიც დახურვისას ვერ დაყენდა
+    # (მაგ. სხვა ასლი იყო ღია) — ახლა ვაყენებთ და ახალით ვიწყებთ
+    try:
+        import updater
+        if updater.apply_staged():
+            updater.relaunch()
+            sys.exit(0)
+        updater.install_crash_guard()      # ახალი ვერსია გაშვებისას ჩავარდა → ძველი ბრუნდება
+    except Exception:
+        pass
+    # საჭირო ბიბლიოთეკები აკლია → თავად ინსტალირდება (ადრე 1_install.bat-ზე ცალკე დაჭერა იყო საჭირო)
+    try:
+        import installer
+        installer.ensure()
+    except Exception:
+        pass
+
+import engine  # noqa: E402
+import icons  # noqa: E402
+import ui  # noqa: E402
+from ui import RButton, RScrollbar, RProgress  # noqa: E402
+import workdays  # noqa: E402
+import render  # noqa: E402
+import userdata as ud  # noqa: E402
+from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
+
+VERSION = "45"
+
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+    BaseTk = TkinterDnD.Tk
+except Exception:            # drag&drop არასავალდებულოა
+    TkinterDnD = None
+    BaseTk = tk.Tk
+
+# ---------------------------------------------------------------- ფერები
+NAVY, BLUE, BLUE_D = "#1F3A5F", "#2E6BD9", "#2457B5"
+BG, CARD, BORDER = "#EEF2F7", "#FFFFFF", "#D5DCE6"
+TEXT, MUTED = "#1E2A38", "#6B7785"
+GREEN, GREEN_D = "#2E9E5B", "#24804A"
+NAV_BAND = "#2A4870"
+# საფასურის ღილაკები: ჩარჩოს ნაცვლად ოდნავ მუქი ფონი (Windows Radiobutton-ის ჩარჩოს სწორ მხარეებს არ ხატავს)
+FEE_BG = "#E9EEF5"
+FEE_SEL = "#A9C7FF"         # არჩეული საფასური
+
+
+# ---------------------------------------------------------------- ✔ ✕ ✖ ⚠ ✎ ⏳ • ○ → ხატულები
+# ადრე ეს სიმბოლოები ტექსტად იწერებოდა და Windows-ის შრიფტით იხატებოდა — ძველმოდურად, სხვადასხვა ზომით.
+# ახლა ყოველი tk.Label, რომლის ტექსტიც ასეთი სიმბოლოთი იწყება, მის ნაცვლად icons.py-ის ხატულას აჩვენებს
+# (ტექსტის ფერით და შრიფტის სიმაღლით). კოდში ტექსტი ისევ „✔ 3 წყარო“ რჩება — cget("text") ორიგინალს
+# აბრუნებს, ამიტომ არსებული შემოწმებები (მაგ. == "✎ ხელით") არ იცვლება.
+_GLYPH_RE = re.compile(r"^\s*([%s])\ufe0f?\s*" % "".join(icons.GLYPHS))
+_lbl_init, _lbl_cfg, _lbl_cget = tk.Label.__init__, tk.Label.configure, tk.Label.cget
+_line_px = {}
+
+
+def _glyph_image(w, kw):
+    try:
+        font = kw.get("font") or _lbl_cget(w, "font")
+        key = str(font)
+        if key not in _line_px:
+            _line_px[key] = tkfont.Font(root=w, font=font).metrics("linespace")
+        size = max(11, int(_line_px[key] * 0.78))
+        col = kw.get("fg") or kw.get("foreground") or _lbl_cget(w, "fg")
+        col = "#%02X%02X%02X" % tuple(v // 257 for v in w.winfo_rgb(col))
+        return icons.icon(w, w._gname, size, col, stroke=2.4)
+    except Exception:
+        return ""
+
+
+def _glyph_kw(w, kw):
+    if "image" in kw:                         # საკუთარი სურათი (ფილის ხატულა და სხვ.) — არ ვეხებით
+        w._gname = None
+        return kw
+    if "text" in kw:
+        t = "" if kw["text"] is None else str(kw["text"])
+        m = _GLYPH_RE.match(t)
+        if m:
+            if not getattr(w, "_gname", None):
+                wd = kw.get("width", _lbl_cget(w, "width"))
+                w._gwidth = wd                   # სურათიან Label-ში width პიქსელებშია — ვიმახსოვრებთ
+                kw["width"] = 0
+            w._gname, w._gtext = icons.GLYPHS[m.group(1)], t
+            rest = t[m.end():]
+            kw["text"] = (" " + rest) if rest else ""
+            kw["compound"] = "left"
+            kw["image"] = _glyph_image(w, kw)
+        elif getattr(w, "_gname", None):
+            w._gname = None
+            kw["image"], kw["compound"] = "", "none"
+            kw.setdefault("width", getattr(w, "_gwidth", 0))
+    elif getattr(w, "_gname", None) and kw.keys() & {"fg", "foreground", "font"}:
+        kw["image"] = _glyph_image(w, kw)     # ფერი შეიცვალა (მაგ. hover) — ხატულაც
+    return kw
+
+
+def _lbl_init_p(self, master=None, cnf={}, **kw):
+    kw = {**(cnf or {}), **kw}
+    text = kw.pop("text", None)
+    _lbl_init(self, master, **kw)
+    if text is not None:
+        _lbl_cfg_p(self, text=text)
+
+
+def _lbl_cfg_p(self, cnf=None, **kw):
+    if isinstance(cnf, str):
+        return _lbl_cget_p(self, cnf) if cnf == "text" else _lbl_cfg(self, cnf)
+    if isinstance(cnf, dict):
+        kw = {**cnf, **kw}
+    if not kw:
+        return _lbl_cfg(self)
+    # v43: tk.Misc.configure — გაშვების მომენტის (Rounder-ის _configure_hook-იანი) ვერსია. ადრე აქ პირდაპირ ძველი
+    # configure იძახებოდა და Label-ის ფერის ცვლილებას მომრგვალებული კუთხეები ვერ „იგებდა“ — კუთხეები მხოლოდ
+    # 0.25 წამიანი შემოწმებით (გადახვევისას — უფრო გვიან) ახლდებოდა: სტატუსის ნიშნის გაქრობისას (ახალი ქეისი)
+    # მის კუთხეებში ძველი ფერის რკალები („სიმბოლოები“) რჩებოდა, ახლად გაფერადებულ წარწერას კი ჯერ წვეტიანი კუთხეები ჰქონდა.
+    return tk.Misc.configure(self, **_glyph_kw(self, kw))
+
+
+def _lbl_cget_p(self, key):
+    if key == "text" and getattr(self, "_gname", None):
+        return self._gtext
+    return _lbl_cget(self, key)
+
+
+tk.Label.__init__ = _lbl_init_p
+tk.Label.configure = tk.Label.config = _lbl_cfg_p
+tk.Label.cget = tk.Label.__getitem__ = _lbl_cget_p
+_lbl_setitem = tk.Label.__setitem__
+tk.Label.__setitem__ = lambda self, k, v: _lbl_cfg_p(self, **{k: v})
+
+
+def _rgb(c):
+    c = c.lstrip("#")
+    return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _mix(a, b, t):
+    """ფერების შერევა: a → b, t წილით (0..1)."""
+    try:
+        x, y = _rgb(a), _rgb(b)
+        return "#%02X%02X%02X" % tuple(round(x[i] + (y[i] - x[i]) * t) for i in range(3))
+    except Exception:
+        return a
+
+
+def _lum(c):
+    try:
+        r, g, b = _rgb(c)
+        return (0.299 * r + 0.587 * g + 0.114 * b) / 255
+    except Exception:
+        return 1.0
+ST = {  # სტატუსი: (ველის ფონი, ჩიპის ფონი, ჩიპის ტექსტი)
+    "ok": ("#F1FAF4", "#DDF3E5", "#1E7A45"),
+    "single": ("#FFFBEA", "#FFF0BF", "#7A5D00"),
+    "conflict": ("#FFF3E8", "#FFDDBF", "#A34A00"),
+    "missing": ("#FFF1F1", "#FDD8D8", "#B42318"),
+    "manual": ("#FFFFFF", "#E4E9FF", "#3A4DB0"),
+    "empty": ("#FFFFFF", CARD, MUTED),
+}
+KIND_COLOR = {"pending": "#A7B1BF", "contract": "#2E6BD9", "cover": "#7A4FD6", "letter": "#9B59B6", "extract": "#0E9F8E",
+              "poa": "#D9822B", "order": "#C2417A", "other": "#8A94A3"}
+
+SHORT_KIND = {"pending": "⏳ ამოცნობა…", "contract": "ხელშეკრულება", "cover": "თავფურცელი", "letter": "წერილი", "extract": "ამონაწერი",
+              "poa": "მინდობილობა", "order": "ბრძანება", "other": "სხვა"}
+
+# v36: ჩასაგდები ველის წარწერა — სამივე ეკრანზე ერთნაირი (შრიფტი, ფორმა), ფრჩხილებში — რა ფაილები სჭირდება
+def drop_text(docs):
+    return f"ჩააგდე ფაილები აქ\n({docs})"
+
+
+# v36: ველები ერთი სიგანისაა (სიმეტრია) — მისამართის გარდა, რომელიც მთელ სიგანეზეა
+FIELD_W = 22
+GROUPS = {
+    "contract": ("ხელშეკრულება და ოქმი", "#2E6BD9", [
+        ("contract_date", "ხელშეკრულების თარიღი", FIELD_W),
+        ("contract_num", "ხელშეკრულების ნომერი  (ე-…)", FIELD_W),
+        ("protocol_date", "ოქმის თარიღი", FIELD_W),
+        ("protocol_num", "ოქმის ნომერი  (E-…)", FIELD_W)]),
+    "property": ("ქონება", "#0E9F8E", [
+        ("address", "მისამართი", FIELD_W),
+        ("area", "ფართობი, კვ.მ.", FIELD_W),
+        ("old_code", "თავდაპირველი საკადასტრო კოდი", FIELD_W),
+        ("new_code", "ამჟამინდელი საკადასტრო კოდი", FIELD_W)]),
+    "app": ("განცხადება და წერილი", "#7A4FD6", [
+        ("cover_date", "განცხადების თარიღი", FIELD_W),
+        ("qn", "განცხადების ნომერი  (QN… ან …-61)", FIELD_W),
+        ("letter_date", "ურბანული სააგენტოს წერილის თარიღი", FIELD_W),
+        ("letter_num", "წერილის ნომერი", FIELD_W)]),
+    "registry": ("საჯარო რეესტრი", "#3C6E8F", [
+        ("oblig_num", "განცხადების სარეგისტრაციო ნომერი  (88… / 89…)", FIELD_W)]),
+}
+ALL_FIELDS = [(k, lbl) for g in GROUPS.values() for k, lbl, _ in g[2]]
+DATE_KEYS = {"contract_date", "protocol_date", "cover_date", "letter_date"}
+
+
+def expand_paths(paths):
+    """ჩაგდებული/არჩეული ელემენტები → მხარდაჭერილი ფაილები. საქაღალდის ჩაგდებისას მისი
+    PDF/DjVu ფაილებიც ემატება (ქვესაქაღალდეების ჩათვლით)."""
+    out = []
+    for p in paths:
+        if os.path.isdir(p):
+            for root, _, names in os.walk(p):
+                for n in sorted(names):
+                    if n.lower().endswith(engine.SUPPORTED) and not n.startswith("~$"):
+                        out.append(os.path.join(root, n))
+        elif p.lower().endswith(engine.SUPPORTED):
+            out.append(p)
+    return out
+
+
+def path_key(p):
+    """ერთი და იგივე ფაილი სხვადასხვა ჩაწერით (C:/… და c:\…) — ორჯერ არ დაემატება."""
+    return os.path.normcase(os.path.abspath(p))
+
+
+class Worker:
+    """ერთადერთი ფონური ნაკადი: დოკუმენტები მუშავდება რიგრიგობით, არასოდეს ერთდროულად.
+    (ორი ერთდროული დამუშავება OCR-ს აზიანებდა და ფანჯარა „უხმოდ“ ითიშებოდა.)"""
+    def __init__(self):
+        import itertools
+        self.q = queue.PriorityQueue()
+        self._n = itertools.count()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def submit(self, fn, priority=1):
+        """priority 0 — სწრაფი სამუშაო (ფაილის ტიპის ამოცნობა) რიგში წინ გადის."""
+        self.q.put((priority, next(self._n), fn))
+
+    running = False
+    idle_since = 0.0
+
+    def idle_for(self):
+        """რამდენი წამია, რაც ნაკადი არაფერს აკეთებს (0 — მუშაობს ან რიგში რამე დგას)."""
+        if self.running or not self.q.empty():
+            return 0.0
+        return time.perf_counter() - self.idle_since
+
+    def _loop(self):
+        while True:
+            _, _, fn = self.q.get()
+            self.running = True
+            try:
+                fn()
+            except Exception:
+                log_error(traceback.format_exc())
+            finally:
+                self.running = False
+                self.idle_since = time.perf_counter()
+
+
+def log_error(text):
+    try:
+        import datetime as _dt
+        os.makedirs(ud.DATA_DIR, exist_ok=True)
+        with open(os.path.join(ud.DATA_DIR, "errors.log"), "a", encoding="utf-8") as f:
+            f.write(f"\n===== {_dt.datetime.now():%Y-%m-%d %H:%M:%S}  v{VERSION}\n{text}\n")
+    except Exception:
+        pass
+
+
+class DocsFooter(tk.Frame):
+    """დოკუმენტების სიის ქვედა ნაწილი (v39), სამივე ეკრანზე ერთნაირი:
+      • საერთო მიმდინარეობა — ერთი თხელი ზოლი ყველა ჩაგდებულ დოკუმენტზე („კითხულობს · გვერდი 3 / 12“).
+        ადრე ზოლი კონკრეტული ფაილის (მაგ. ხელშეკრულების) სტრიქონის ქვეშ ჩნდებოდა — ისე ჩანდა, თითქოს მხოლოდ
+        ის მუშავდებოდა. ზოლი და წარწერა რბილად ჩნდება და ქრება;
+      • „ყველას გახსნა“ — გამჭვირვალე ღილაკი, ჩნდება დოკუმენტების ჩაგდებისას, ხსნის ყველა ფაილს.
+    ორივეს ადგილი ყოველთვის დაჯავშნულია — გამოჩენა სიას და ღილაკებს არ ძრავს."""
+    POLL_MS = 400
+
+    def __init__(self, parent, app, paths_fn, color=BLUE):
+        super().__init__(parent, bg=CARD)
+        self.app, self.paths_fn, self.color = app, paths_fn, color
+        f = app.f
+        self.zone = tk.Frame(self, bg=CARD, height=26); self.zone.pack(fill="x", pady=(4, 0))
+        self.zone.pack_propagate(False)
+        top = tk.Frame(self.zone, bg=CARD); top.pack(fill="x")
+        self.cap = tk.Label(top, text="", bg=CARD, fg=CARD, font=f["tiny"], anchor="w")
+        self.cap.pack(side="left")
+        self.pct = tk.Label(top, text="", bg=CARD, fg=CARD, font=f["tiny"], anchor="e")
+        self.pct.pack(side="right")
+        self.bar = None
+        self.btn = app._btn(self, "ყველას გახსნა", self.open_all, bg=CARD, active="#E4ECFB", fg=CARD,
+                            font=f["small"], padx=10, pady=5, icon="files", state="disabled")
+        self.btn.pack(fill="x", pady=(2, 0))
+        Tooltip(self.btn).text = "ყველა ჩაგდებული დოკუმენტის გახსნა"
+        self._shown = False
+        self._active = False
+        self._stamp = None
+        app._footers.append(self)
+        self.after(self.POLL_MS, self._poll)
+
+    # ---------------------------------------------- „ყველას გახსნა“
+    def _poll(self):
+        try:
+            if not self.winfo_exists():
+                return
+            n = len([p for p in self.paths_fn() if p])
+            if n and not self._shown:
+                self._shown = True
+                self.btn.configure(state="normal", text=f"ყველას გახსნა  ·  {n}")
+                animate(self.btn, {"fg": self.color}, 420)
+            elif not n and self._shown:
+                self._shown = False
+                self.btn.configure(state="disabled")
+                animate(self.btn, {"fg": CARD}, 300)
+            elif n:
+                self.btn.configure(text=f"ყველას გახსნა  ·  {n}")
+        except tk.TclError:
+            return
+        except Exception:
+            log_error(traceback.format_exc())
+        self.after(self.POLL_MS, self._poll)
+
+    def open_all(self):
+        paths = [p for p in self.paths_fn() if p and os.path.exists(p)]
+        for i, p in enumerate(paths):                    # ცოტა შუალედით — Windows-ს ფანჯრები რიგრიგობით გაეხსნას
+            self.after(i * 180, lambda p=p: open_file(p))
+
+    # ---------------------------------------------- საერთო მიმდინარეობა
+    def keys(self):
+        return {path_key(p) for p in self.paths_fn() if p}
+
+    def progress(self, done, total, starting, fresh, page_sec):
+        total = max(1, total)
+        if not self._active:
+            self._active = True
+            if self.bar is not None:
+                try:
+                    self.bar.destroy()
+                except tk.TclError:
+                    pass
+            self.bar = RProgress(self.zone, bg=CARD, track=CARD, color=self.color, height=4)
+            self.bar.pack(fill="x", side="bottom", pady=(0, 3))
+            self.bar.set_fraction(0.0)
+            self._fade_track(_mix(self.color, "#FFFFFF", 0.82))
+            animate(self.cap, {"fg": MUTED}, 360)
+            animate(self.pct, {"fg": MUTED}, 360)
+        self.cap.configure(text=f"დოკუმენტები იკითხება  ·  გვერდი {min(done + (1 if starting else 0), total)} / {total}")
+        if fresh:
+            if starting:
+                self.bar.set_fraction(min(1.0, (done + 0.92) / total), secs=page_sec * 1.6)
+            else:
+                self.bar.set_fraction(min(1.0, done / total))
+        self.pct.configure(text=f"{int(round(100 * min(1.0, getattr(self.bar, '_goal', done / total))))}%")
+
+    def finish(self):
+        if not self._active or self.bar is None:
+            return
+        self._active = False
+        self._stamp = None
+        bar = self.bar
+        self.cap.configure(text="დოკუმენტები წაკითხულია")
+        self.pct.configure(text="100%")
+
+        def gone():
+            animate(self.cap, {"fg": CARD}, 420, 250)
+            animate(self.pct, {"fg": CARD}, 420, 250)
+            self._fade_track(CARD, bar=bar, then=lambda: bar.destroy() if bar is not self.bar or not self._active else None)
+        bar.set_fraction(1.0, done=lambda: self.after(350, gone))
+
+    def _fade_track(self, to, bar=None, then=None, steps=8, ms=40):
+        """ზოლის რბილი გამოჩენა/გაქრობა: ფონი (track) და შევსება ეტაპობრივად CARD ფერისკენ/ფერიდან."""
+        bar = bar or self.bar
+        if bar is None:
+            return
+        a0, c0 = bar.track, bar.color
+        c1 = self.color if to != CARD else CARD
+
+        def step(i=1):
+            try:
+                if not bar.winfo_exists():
+                    return
+                t = i / steps
+                bar.track = _mix(a0, to, t)
+                bar.color = _mix(c0, c1, t)
+                bar._draw()
+            except tk.TclError:
+                return
+            if i < steps:
+                bar.after(ms, lambda: step(i + 1))
+            elif then:
+                then()
+        step()
+
+
+class History:
+    """ველის ცვლილებების ისტორია: Ctrl+Z — უკან, Ctrl+Y — წინ. სწრაფად აკრეფილი ასოები ერთ ნაბიჯად ერთიანდება."""
+    def __init__(self, var):
+        self.var, self.applying = var, False
+        self.reset()
+        var.trace_add("write", self._on_write)
+
+    def reset(self):
+        self.states, self.i, self.t = [self.var.get()], 0, 0.0
+
+    def _on_write(self, *_):
+        import time
+        if self.applying:
+            return
+        val = self.var.get()
+        if val == self.states[self.i]:
+            return
+        now = time.monotonic()
+        del self.states[self.i + 1:]
+        if now - self.t < 0.8 and self.i > 0 and abs(len(val) - len(self.states[self.i])) <= 1:
+            self.states[self.i] = val          # იგივე „სიტყვის“ აკრეფა
+        else:
+            self.states.append(val); self.i += 1
+        self.t = now
+
+    def _apply(self):
+        self.applying = True
+        try:
+            self.var.set(self.states[self.i])
+        finally:
+            self.applying = False
+        self.t = 0.0
+
+    def undo(self):
+        if self.i > 0:
+            self.i -= 1; self._apply()
+
+    def redo(self):
+        if self.i < len(self.states) - 1:
+            self.i += 1; self._apply()
+
+
+# გადახვევა მიმდინარეობს? — მაუსის „hover“ ეფექტები, მინიშნებები და Rounder-ის პერიოდული შემოწმება ამ დროს
+# ჩერდება (iPhone-ის მსგავსად: შიგთავსი თითის ქვეშ მოძრაობს და ღილაკები არ უნდა „ციმციმებდეს“)
+_SCROLL_T = ui.SCROLL_T
+scrolling = ui.scrolling
+
+
+class ScrollArea(tk.Frame):
+    """გადახვევადი არე Canvas-ის გარეშე: შიდა ჩარჩო place()-ით ერთიანად გადაადგილდება (Canvas-ში ჩასმული ფანჯარა
+    Windows-ზე „იწელებოდა“). ინტერფეისი Canvas-ის მსგავსია: yview(), yview_scroll(), yview_moveto().
+
+    v41 — iPhone-ის მსგავსი ფიზიკა (ადრე: მარტივი ექსპონენციალური „მიწევა“ — მოძრაობა მკვეთრად იწყებოდა,
+    თაჩპადს ინერცია არ ჰქონდა, რეზინა წრფივი იყო, კადრები ეკრანის განახლებას არ ემთხვეოდა):
+      • რგოლი — ზამბარა (critically damped): მოძრაობა რბილად იწყება და რბილად ჩერდება; სწრაფად ტრიალისას აჩქარდება;
+      • თაჩპადი — თითს უშუალოდ მიჰყვება; აშვებისას ინერციით აგრძელებს და თანდათან ნელდება (iOS-ის შენელება);
+      • კიდეზე — iOS-ის რეზინის ფორმულა (რაც უფრო გაწელილია, მით უფრო ჯიუტია), ინერციით მისვლისას — რბილი
+        „ასხლეტა“, აშვებისას ზამბარით ბრუნდება;
+      • ყოველი კადრი ბოლომდე იხატება (paint_sync) და ეკრანზე ერთხელ, ეკრანის განახლებასთან ერთად გამოდის
+        (DwmFlush) — ტემპი თანაბარია, კადრები არ „ხტება“ და არ იხლიჩება;
+      • გადახვევისას „hover“ ეფექტები/მინიშნებები ჩერდება (იხ. scrolling())."""
+    UNIT = 1
+    ARROW = 40
+    W_WHEEL = 17.0           # რგოლის ზამბარის სიხისტე (რად/წმ): ~0.3 წმ რბილი სვლა
+    W_BACK = 15.0            # კიდიდან დაბრუნების ზამბარა
+    TAU_FLING = 0.45         # ინერციის შენელება (წმ) — iOS-ის „normal“ შენელების მსგავსი
+    RUBBER_C = 0.55          # iOS-ის რეზინის კოეფიციენტი
+    HOLD = 0.06              # თაჩპადი: ამდენი წამი მოვლენის გარეშე = თითი აშვებულია
+    WHEEL_HOLD = 0.12        # რგოლი კიდეზე: ამდენ ხანში იწყება დაბრუნება
+    MAX_STEP = 40.0          # ეკრანის მაქსიმალური გადაადგილება ერთ კადრში (px) — ~2400 px/წმ
+
+    def __init__(self, parent, bg):
+        super().__init__(parent, bg=bg)
+        self.view = tk.Frame(self, bg=bg)
+        self.sb = RScrollbar(self, command=self._sb_command, bg=bg)
+        self.view.pack(side="left", fill="both", expand=True)
+        self.sb.pack(side="right", fill="y", padx=(4, 0))
+        self.inner = tk.Frame(self.view, bg=bg)
+        self.inner.place(x=0, y=0, relwidth=1)
+        self.p = 0.0              # ხილული პოზიცია (px); კიდის მიღმა = რეზინა
+        self.v = 0.0              # სიჩქარე (px/წმ)
+        self.mode = None          # None | "wheel" | "finger" | "fling" | "back"
+        self.goal = 0.0           # რგოლის სამიზნე
+        self.raw = 0.0            # თითის „ნამდვილი“ პოზიცია (რეზინამდე)
+        self._samples = []        # (დრო, raw) — თითის სიჩქარის დასათვლელად
+        self._wheel_t = 0.0
+        self._wheel_streak = 0
+        self._y = 0
+        self._disp = 0.0          # ეკრანზე ნაჩვენები პოზიცია (p-ს მისდევს, კადრში ≤ MAX_STEP)
+        self._anim = None
+        self._t = 0.0
+        self._last_in = 0.0
+        self._stats = None
+        self.view.bind("<Configure>", lambda e: self._apply())
+        self.inner.bind("<Configure>", lambda e: self._apply())
+
+    # ---------------------------------------------------- თავსებადობა (ძველი სახელები)
+    @property
+    def off(self):
+        _, _, mx = self._limits()
+        return min(max(0.0, self.p), float(mx))
+
+    @off.setter
+    def off(self, v):
+        self.p = float(v)
+        self.v = 0.0
+
+    @property
+    def target(self):
+        return self.goal if self.mode == "wheel" else self.off
+
+    @target.setter
+    def target(self, v):
+        self.scroll_to(v)
+
+    @property
+    def over(self):
+        _, _, mx = self._limits()
+        return self.p - min(max(0.0, self.p), float(mx))
+
+    @over.setter
+    def over(self, v):
+        pass
+
+    def _tick(self):
+        self._run()
+
+    # ---------------------------------------------------- ზომები / რეზინა
+    def _limits(self):
+        total = max(1, self.inner.winfo_reqheight())
+        vh = max(1, self.view.winfo_height())
+        return total, vh, max(0, total - vh)
+
+    def _dim(self):
+        return float(max(120, min(260, self.view.winfo_height() // 3)))
+
+    def _rubber(self, x):
+        """iOS: f(x) = (1 − 1/(x·c/D + 1))·D — გაწელვა თითის გადაადგილებაზე ნაკლებია და D-ს უახლოვდება."""
+        D, c = self._dim(), self.RUBBER_C
+        s = 1 if x >= 0 else -1
+        x = abs(x)
+        return s * (1 - 1 / (x * c / D + 1)) * D
+
+    def _unrubber(self, y):
+        D, c = self._dim(), self.RUBBER_C
+        s = 1 if y >= 0 else -1
+        y = min(abs(y), D * 0.999)
+        return s * (1 / (1 - y / D) - 1) * D / c
+
+    def _vis_from_raw(self, raw, mx):
+        if raw < 0:
+            return self._rubber(raw)
+        if raw > mx:
+            return mx + self._rubber(raw - mx)
+        return raw
+
+    def _raw_from_vis(self, p, mx):
+        if p < 0:
+            return self._unrubber(p)
+        if p > mx:
+            return mx + self._unrubber(p - mx)
+        return p
+
+    # ---------------------------------------------------- შეყვანა
+    def scroll_by(self, px, smooth=True):
+        now = time.perf_counter()
+        _SCROLL_T[0] = now
+        total, vh, mx = self._limits()
+        if smooth:                                        # რგოლი
+            if self.mode != "wheel":
+                self.goal = min(max(0.0, self.p), float(mx)) if self.mode in (None, "back") else self.p
+                self._wheel_streak = 0
+            # v43: სწრაფ ტრიალზე აჩქარება აღარ არის (ადრე ×2.4-მდე — გადახვევა „გარბოდა“); ყოველი ნაბიჯი ერთნაირია,
+            # როგორც Chrome-ში
+            self._wheel_t = now
+            fac = 1.0
+            g = self.goal + px * fac
+            if g < 0:                                     # კიდის მიღმა — რეზინით, მერე ბრუნდება
+                g = self._rubber(min(0.0, self._unrubber(min(0.0, self.goal)) + px * fac * 0.3))
+            elif g > mx:
+                g = mx + self._rubber(max(0.0, self._unrubber(max(0.0, self.goal - mx)) + px * fac * 0.3))
+            self.goal = g
+            self.mode = "wheel"
+        else:                                             # თაჩპადი / თითი
+            if self.mode != "finger":
+                self.raw = self._raw_from_vis(self.p, mx)
+                self._samples = []
+                self.v = 0.0
+            self.raw += px
+            self.p = self._vis_from_raw(self.raw, mx)
+            self._samples = [x for x in self._samples if now - x[0] < 0.1] + [(now, self.raw)]
+            self.mode = "finger"
+        self._last_in = now
+        self._run()
+
+    def scroll_to(self, y, smooth=True):
+        _, _, mx = self._limits()
+        y = float(min(max(0.0, y), mx))
+        if not smooth:
+            self.p, self.v, self.mode = y, 0.0, None
+            self._place()
+            return
+        self.goal, self.mode = y, "wheel"
+        self._last_in = time.perf_counter() - 1
+        self._run()
+
+    def _run(self):
+        if self._anim is None:
+            self._t = time.perf_counter()
+            self._stats = [self._t, 0, 0.0, 0.0, 0.0]        # დაწყება, კადრები, ჯამი dt, max dt, ჯამი ხატვა
+            self._frame()
+
+    # ---------------------------------------------------- კადრი
+    def _step(self, dt, now, mx):
+        """ფიზიკის ერთი ნაბიჯი. აბრუნებს False-ს, როცა მოძრაობა დასრულდა."""
+        m = self.mode
+        if m == "finger":
+            if now - self._last_in < self.HOLD:
+                return True
+            smp = self._samples
+            if getattr(self, "_sb_drag", False):        # სახელურის გადათრევა — ინერცია არ სჭირდება
+                self._sb_drag = False
+                self.mode = None
+                return False
+            if len(smp) >= 2 and smp[-1][0] - smp[0][0] > 0.004:
+                self.v = (smp[-1][1] - smp[0][1]) / (smp[-1][0] - smp[0][0])
+            else:
+                self.v = 0.0
+            if self.p < 0 or self.p > mx:
+                self.v *= 0.3
+                self.mode = m = "back"
+            else:
+                # v43: საკუთარი ინერცია აღარ ემატება — თაჩპადის ინერციას Windows თავად აგზავნის (მოვლენები თითის
+                # აშვების შემდეგაც მოდის და თანდათან მცირდება). ადრე ორივე ერთად მოქმედებდა და გადახვევა ზედმეტად შორს „გარბოდა“.
+                self.mode = None
+                return False
+        if m == "fling":
+            self.v *= math.exp(-dt / self.TAU_FLING)
+            self.p += self.v * dt
+            if self.p < 0 or self.p > mx:                 # ინერციით კიდეს მიაღწია — რბილი „ასხლეტა“
+                self.v *= 0.55
+                self.mode = m = "back"
+            elif abs(self.v) < 12:
+                self.mode = None
+                return False
+            else:
+                return True
+        if m == "wheel":
+            if (self.goal < 0 or self.goal > mx) and now - self._last_in > self.WHEEL_HOLD:
+                self.goal = min(max(0.0, self.goal), float(mx))
+            self._spring(self.goal, self.W_WHEEL, dt)
+            if abs(self.goal - self.p) < 0.35 and abs(self.v) < 6:
+                self.p, self.v, self.mode = self.goal, 0.0, None
+                return False
+            return True
+        if m == "back":
+            edge = 0.0 if self.p < mx / 2 else float(mx)
+            if 0 <= self.p <= mx and ((edge == 0 and self.v >= 0) or (edge == mx and self.v <= 0)) and abs(self.p - edge) > 1:
+                # ზამბარამ უკვე შიგნით შემოაბრუნა — ჩვეულებრივი ინერცია
+                self.mode = "fling" if abs(self.v) > 30 else None
+                return self.mode is not None
+            self._spring(edge, self.W_BACK, dt)
+            if abs(edge - self.p) < 0.35 and abs(self.v) < 6:
+                self.p, self.v, self.mode = edge, 0.0, None
+                return False
+            return True
+        return False
+
+    def _spring(self, goal, w, dt):
+        n = max(1, int(dt / 0.004) + 1)                   # მცირე ქვენაბიჯები — სტაბილურობა ნელ კადრზეც
+        h = dt / n
+        for _ in range(n):
+            a = w * w * (goal - self.p) - 2 * w * self.v
+            self.v += a * h
+            self.p += self.v * h
+
+    def _frame(self):
+        """კადრი. v42: ჯერ ველოდებით ეკრანის განახლებას (DwmFlush) და **მის შემდეგ** ვაადგილებთ და ვხატავთ.
+        ადრე ჯერ ვაადგილებდით, მერე ველოდებოდით — after()-ის ტაიმერი Windows-ზე ~15 მწმ-ით გვიანდება, ამიტომ
+        გადაადგილება ხშირად ზუსტად ეკრანის განახლების წინ ხდებოდა: Windows ძველ პიქსელებს ახალ ადგილზე აკოპირებდა,
+        ეკრანზე ასე გადიოდა და ახალი ზოლი ჯერ დახატული არ იყო — ზემოთ გადახვევისას მუქი ზოლის ქვეშ სიმბოლოები
+        „იწელებოდა“ და მხოლოდ გაჩერებისას სწორდებოდა. ახლა გადაადგილებასა და ხატვას მთელი კადრი (~16 მწმ) აქვს."""
+        self._anim = "busy"
+        try:
+            if ud.IS_WIN:
+                _dwm_flush()
+            now = time.perf_counter()
+            dt = min(0.05, max(0.001, now - self._t))
+            self._t = now
+            _SCROLL_T[0] = now
+            total, vh, mx = self._limits()
+            going = self._step(dt, now, mx)
+            # v43: ერთ კადრში ეკრანი MAX_STEP px-ზე მეტით არ გადაადგილდება (უფრო სწრაფ მოძრაობას მომდევნო კადრები
+            # „დაეწევა“). სწრაფი გადახვევისას ერთ კადრში დიდი ზოლი იხსნებოდა — მისი დახატვა ეკრანის განახლებას
+            # ვეღარ ასწრებდა და Windows-ის გადაკოპირებული (ჯერ დაუხატავი) ზოლი ჩანდა: ზედა კიდესთან სიმბოლოები „იწელებოდა“.
+            d = self.p - self._disp
+            if abs(d) > self.MAX_STEP:
+                self._disp += self.MAX_STEP if d > 0 else -self.MAX_STEP
+                going = True
+            else:
+                self._disp = self.p
+            t0 = time.perf_counter()
+            if self._place(total, vh, mx, self._disp):
+                paint_sync(self.view)                     # ბოლომდე, სინქრონულად (+ GdiFlush)
+            st = self._stats
+            if st:
+                st[1] += 1; st[2] += dt; st[3] = max(st[3], dt); st[4] += time.perf_counter() - t0
+        except tk.TclError:
+            self._anim = None
+            return
+        self._anim = None
+        if going or self.mode is not None:
+            # ტემპს DwmFlush აწესრიგებს (ეკრანის სიხშირე); Windows-ის გარეთ — ~60 კადრი/წმ
+            self._anim = self.after(0 if ud.IS_WIN else 16, self._frame)
+        else:
+            self._log_stats()
+
+    def _log_stats(self):
+        """გადახვევის ხარისხის ჩანაწერი (scroll.log): კადრები, საშუალო/მაქსიმალური ინტერვალი, ხატვის დრო."""
+        st, self._stats = self._stats, None
+        if not st or st[1] < 3:
+            return
+        try:
+            path = os.path.join(ud.DATA_DIR, "scroll.log")
+            if os.path.exists(path) and os.path.getsize(path) > 200_000:
+                os.replace(path, path + ".old")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%H:%M:%S')} frames={st[1]} avg_dt={st[2] / st[1] * 1000:.1f}ms "
+                        f"max_dt={st[3] * 1000:.1f}ms paint={st[4] / st[1] * 1000:.1f}ms\n")
+        except Exception:
+            pass
+
+    def _place(self, total=None, vh=None, mx=None, disp=None):
+        if total is None:
+            total, vh, mx = self._limits()
+        if disp is None:                                  # პირდაპირი გადასვლა (ანიმაციის გარეშე)
+            disp = self._disp = self.p
+        off = min(max(0.0, disp), mx)
+        y = -int(round(disp))
+        self.sb.set(off / total, min(1.0, (off + vh) / total))
+        if y != self._y:
+            self._y = y
+            self.inner.place_configure(y=y)
+            return True
+        return False
+
+    def _stop_anim(self):
+        if self._anim is not None and self._anim != "busy":
+            try:
+                self.after_cancel(self._anim)
+            except tk.TclError:
+                pass
+            self._anim = None
+        self.mode = None
+        self.v = 0.0
+
+    def _apply(self):
+        """ზომა შეიცვალა — საზღვრების შესწორება (მოძრაობისას რეზინას არ ვეხებით)."""
+        total, vh, mx = self._limits()
+        if self.mode is None:
+            self.p = min(max(0.0, self.p), float(mx))
+        # მოძრაობისას ნაჩვენებ პოზიციას ვინარჩუნებთ (inner-ის <Configure> ყოველ კადრზე მოდის — p-ზე არ „გადავხტეთ“)
+        self._place(total, vh, mx, self._disp if self._anim is not None else None)
+
+    def yview(self):
+        total, vh, _ = self._limits()
+        return (self.off / total, min(1.0, (self.off + vh) / total))
+
+    def yview_moveto(self, f):
+        total, _, _ = self._limits()
+        self._stop_anim()
+        self.p = float(int(float(f) * total))
+        self._apply()
+
+    def yview_scroll(self, n, what="units"):
+        _, vh, _ = self._limits()
+        if str(what).startswith("page"):                  # ზოლზე დაწკაპუნება — გვერდი, რბილად
+            self.scroll_to(self.target + int(n) * int(vh * 0.9))
+            return
+        self._stop_anim()
+        self.p = self.off + int(n) * self.UNIT
+        self._apply()
+
+    def scroll_into_view(self, w):
+        """ვიჯეტი ხილულ არეში (ძებნისთვის): თუ არ ჩანს, რბილად ავიყვანთ ეკრანის ზედა მესამედში."""
+        try:
+            y = w.winfo_rooty() - self.inner.winfo_rooty()
+            h = w.winfo_height()
+        except tk.TclError:
+            return
+        _, vh, _ = self._limits()
+        if y < self.off or y + h > self.off + vh:
+            self.scroll_to(max(0, y - vh // 3))
+
+    def _sb_command(self, *a):
+        if not a:
+            return
+        if a[0] == "moveto":
+            # სახელურის გადათრევა — პოზიცია კადრის ციკლით იხატება (თითის რეჟიმი, რეზინის გარეშე)
+            total, _, mx = self._limits()
+            self.p = float(min(max(0, int(float(a[1]) * total)), mx))
+            self.raw, self.v, self.mode = self.p, 0.0, "finger"
+            self._samples = []
+            self._sb_drag = True
+            self._last_in = _SCROLL_T[0] = time.perf_counter()
+            self._run()
+        elif a[0] == "scroll":
+            n, what = int(a[1]), a[2]
+            if str(what).startswith("page"):
+                self.yview_scroll(n, "pages")
+            else:
+                self.scroll_to(self.target + n * self.ARROW)
+
+
+_dwm = [None]
+
+
+def _dwm_flush():
+    try:
+        if _dwm[0] is None:
+            import ctypes
+            _dwm[0] = ctypes.windll.dwmapi.DwmFlush
+        _dwm[0]()
+    except Exception:
+        _dwm[0] = lambda: None
+
+
+def _hexc(w, c):
+    return "#%02X%02X%02X" % tuple(v // 257 for v in w.winfo_rgb(c))
+
+
+def _ease(t):
+    return t * t * (3 - 2 * t)
+
+
+def animate(w, opts, ms=260, delay=0, done=None):
+    """ვიჯეტის ფერების რბილი ცვლილება. opts: {"bg": "#…"} ან {"bg": [შუალედური, …, საბოლოო]} —
+    პირველ კადრად მიმდინარე ფერი აიღება. ერთი და იმავე ოფციის ახალი ანიმაცია წინას აჩერებს.
+    ხატულიანი Label-ის ტექსტის ფერი (ხატულაც მისი ფერისაა) 6 საფეხურით იცვლება — ყოველ ფერზე ხატულა
+    ხელახლა იხატება და ქეშში რჩება, ამიტომ საფეხურები შეზღუდულია."""
+    store = w.__dict__.setdefault("_anims", {})
+    token = object()
+    for o in opts:
+        store[o] = token
+
+    def start():
+        try:
+            if not w.winfo_exists():
+                return
+            seqs = {}
+            for o, v in opts.items():
+                ks = [_hexc(w, k) for k in (v if isinstance(v, (list, tuple)) else [v])]
+                seqs[o] = [_hexc(w, w.cget(o))] + ks
+        except tk.TclError:
+            return
+        if not w.winfo_ismapped():                       # არ ჩანს — ანიმაციას აზრი არ აქვს
+            try:
+                w.configure(**{o: ks[-1] for o, ks in seqs.items() if store.get(o) is token})
+            except tk.TclError:
+                pass
+            if done:
+                done()
+            return
+        stepped = {o for o in seqs if o in ("fg", "foreground") and getattr(w, "_gname", None)}
+        stepped |= {o for o in seqs if isinstance(w, RButton)}
+        t0 = time.perf_counter()
+
+        def frame():
+            live = {o: ks for o, ks in seqs.items() if store.get(o) is token}
+            if not live:
+                return
+            t = min(1.0, (time.perf_counter() - t0) * 1000 / ms)
+            cfg = {}
+            for o, ks in live.items():
+                tt = round(t * 6) / 6 if o in stepped else t
+                n = len(ks) - 1
+                seg = min(n - 1, int(tt * n))
+                cfg[o] = _mix(ks[seg], ks[seg + 1], _ease(tt * n - seg))
+            try:
+                w.configure(**cfg)
+            except tk.TclError:
+                return
+            if t < 1:
+                w.after(16, frame)
+            else:
+                for o in live:
+                    store.pop(o, None)
+                if done:
+                    done()
+        frame()
+    if delay:
+        w.after(int(delay), start)
+    else:
+        start()
+
+
+def fade_bg(w, color, ms=260):
+    """ველის ფონის რბილი შეცვლა."""
+    animate(w, {"bg": color}, ms)
+
+
+# ---- ა1: ველის სტატუსის ფერის რბილი შეცვლა (ოთხივე ეკრანზე ერთნაირად)
+# v33-ში ფონი 0.26 წმ-ში თეთრიდან ძალიან ღია ფერზე (#F1FAF4) გადადიოდა — თვალი ამას ვერ ამჩნევდა.
+# ახლა ველი ჯერ ჩიპის უფრო მკვეთრ ფერს „აინთებს“ და შემდეგ რბილად ჩაქრება თავის ღია ფერამდე (~0.9 წმ);
+# ჩიპიც რბილად ჩნდება. ერთდროულად შევსებული ველები ერთმანეთის მიყოლებით (ტალღად) იფერება.
+_wave = [0.0, 0]
+
+
+def status_anim(entry, chip, st, txt):
+    fbg, cbg, cfg = ST[st]
+    now = time.perf_counter()
+    _wave[1] = _wave[1] + 1 if now - _wave[0] < 0.06 else 0
+    _wave[0] = now
+    delay = min(_wave[1] * 40, 900)
+    chip_bg = cbg if st != "empty" else CARD
+    if isinstance(entry, ttk.Combobox):
+        entry.configure(style=f"{st}.TCombobox")
+    elif st in ("empty", "manual"):
+        try:
+            same = _hexc(entry, entry.cget("bg")) == _hexc(entry, fbg)
+        except tk.TclError:
+            same = False
+        if not same:                                # უკვე სწორი ფერია — ანიმაცია (ტაიმერი) საჭირო არ არის
+            animate(entry, {"bg": fbg}, 300)
+    else:
+        animate(entry, {"bg": [cbg, fbg]}, 950, delay)
+    try:
+        old = chip.cget("text")
+    except tk.TclError:
+        return
+    if old == txt:
+        chip.configure(fg=cfg)
+        animate(chip, {"bg": chip_bg}, 300)
+        return
+    if not txt:
+        chip.configure(text="", bg=CARD, fg=cfg)
+        return
+    chip.configure(text=txt, fg=cfg, bg=CARD if not old else chip.cget("bg"))
+    animate(chip, {"bg": chip_bg}, 450, delay)
+
+
+def open_file(path):
+    """ჩაგდებული ფაილის გახსნა ნაგულისხმევი პროგრამით (PDF — Edge/Acrobat, DjVu — მისი მნახველი)."""
+    try:
+        if ud.IS_WIN:
+            os.startfile(path)
+        else:
+            import subprocess
+            subprocess.Popen(["xdg-open", path])
+    except Exception as e:
+        messagebox.showerror("ფაილის გახსნა", f"ფაილი ვერ გაიხსნა:\n{path}\n\n{e}")
+
+
+def hidden_toplevel(top):
+    """v40: ახალი ფანჯარა იქმნება დამალული — შიგთავსი უხილავად იხატება, მერე show_built() რბილად აჩენს.
+    ადრე Toplevel მაშინვე ჩანდა (alpha ჯერ არ მოქმედებდა), fade_window კი მას alpha 0-ზე აგდებდა — ფანჯარა წამიერად
+    ჩნდებოდა, ქრებოდა და თავიდან ჩნდებოდა (ლექსიკონის ფანჯარა)."""
+    top.withdraw()
+    try:
+        top.attributes("-alpha", 0.0)
+    except tk.TclError:
+        pass
+
+
+def show_built(top, ms=200):
+    """დამალულად აგებული ფანჯრის გამოჩენა: ბოლომდე დახატვა უხილავად → DwmFlush → fade-in."""
+    try:
+        top.update_idletasks()
+        top.deiconify()
+        top.update()
+        if ud.IS_WIN:
+            try:
+                import ctypes
+                ctypes.windll.dwmapi.DwmFlush()
+            except Exception:
+                pass
+    except tk.TclError:
+        return
+    fade_window(top, 0.0, 1.0, ms)
+
+
+def fade_window(top, a0, a1, ms=160, done=None, top_alpha=1.0):
+    """ფანჯრის რბილი გამოჩენა/გაქრობა (გამჭვირვალობით). Toast, მინიშნება, მთავარი ფანჯარა."""
+    t0 = time.perf_counter()
+
+    def step():
+        t = min(1.0, (time.perf_counter() - t0) * 1000 / ms)
+        e = t * t * (3 - 2 * t)
+        try:
+            top.attributes("-alpha", min(top_alpha, a0 + (a1 - a0) * e))
+        except tk.TclError:
+            return
+        if t < 1:
+            top.after(15, step)
+        elif done:
+            done()
+    try:
+        top.attributes("-alpha", a0)
+    except tk.TclError:
+        return
+    step()
+
+
+class Banner(tk.Frame):
+    """გაფრთხილებების ზოლი: configure(text="⚠  a\n⚠  b") — თითო სტრიქონი თავისი ხატულით."""
+    BG, FG = "#FFF4D6", "#7A4B00"
+
+    def __init__(self, parent, font):
+        super().__init__(parent, bg=self.BG)
+        self._font, self._text, self._rows = font, "", []
+        self.bind("<Configure>", self._wrap, add="+")
+
+    def _wrap(self, e=None):
+        w = max(200, self.winfo_width() - 60)
+        for r in self._rows:
+            r.configure(wraplength=w)
+
+    def configure(self, cnf=None, **kw):
+        if isinstance(cnf, dict):
+            kw = {**cnf, **kw}
+        if "text" in kw:
+            self._text = str(kw.pop("text") or "")
+            for c in self.winfo_children():
+                c.destroy()
+            self._rows = []
+            for i, line in enumerate(x for x in self._text.split("\n") if x.strip()):
+                row = tk.Frame(self, bg=self.BG)
+                row.pack(fill="x", padx=12, pady=(8 if i == 0 else 2, 0))
+                lb = tk.Label(row, text=line.strip(), bg=self.BG, fg=self.FG, font=self._font, anchor="w",
+                              justify="left", wraplength=max(200, self.winfo_width() - 60))
+                lb.pack(side="left", fill="x")
+                self._rows.append(lb)
+            if self._rows:
+                tk.Frame(self, bg=self.BG, height=8).pack(fill="x")
+        if kw:
+            return super().configure(**kw)
+
+    config = configure
+
+    def cget(self, key):
+        return self._text if key == "text" else super().cget(key)
+
+
+def paint_sync(w):
+    """ახლავე, ბოლომდე დახატვა: geometry → Windows-ის WM_PAINT ახლავე → Tk-ის Expose → idle-ში ხატვა.
+    მოძრავი ელემენტების (გადახვევა, ამომავალი ზოლი) ყოველ კადრში — თორემ Windows დაუხატავ ზოლებს კოპირებს."""
+    w.update_idletasks()
+    if ud.IS_WIN:
+        try:
+            import ctypes
+            ctypes.windll.user32.RedrawWindow(w.winfo_id(), None, None, 0x0100 | 0x0080)
+        except Exception:
+            pass
+    try:
+        import _tkinter
+        one = getattr(w.tk, "dooneevent", None)
+        if one is not None:
+            flags = _tkinter.WINDOW_EVENTS | _tkinter.DONT_WAIT
+            for _ in range(400):
+                if not one(flags):
+                    break
+    except Exception:
+        pass
+    w.update_idletasks()
+    if ud.IS_WIN:
+        _gdi_flush()
+
+
+_gdi = [None]
+
+
+def _gdi_flush():
+    """GDI ხატვის ბრძანებებს ნაკადი „პაკეტად“ აგროვებს და ეკრანის ბუფერში მოგვიანებით გზავნის — ამიტომ
+    DWM-ს შეეძლო კადრი ისე აეღო, რომ Windows-ის მიერ გადაკოპირებული ზოლი უკვე ჩანდა, Tk-ის ახალი ტექსტი კი
+    ჯერ არა (გადახვევისას ზემოთ „გაწელილი“ სიმბოლოები). GdiFlush პაკეტს ახლავე აგზავნის."""
+    try:
+        if _gdi[0] is None:
+            import ctypes
+            _gdi[0] = ctypes.windll.gdi32.GdiFlush
+        _gdi[0]()
+    except Exception:
+        _gdi[0] = lambda: None
+
+
+class BottomBanner(tk.Frame):
+    """გაფრთხილებების ზოლი სამუშაო არის **ქვედა** ნაწილში.
+    v36: ზოლი მთლიანად, როგორც ერთი ფანჯარა, ნელა ამოცურდება ქვემოდან (place-ით ფორმის თავზე, ~0.65 წმ,
+    რბილი დაწყება და დასრულება). v34–v35-ში ზოლის „სიმაღლე“ იზრდებოდა და ყოველ კადრში მთელი ფორმა თავიდან
+    ლაგდებოდა — მოძრაობა არათანაბარი იყო. ახლა მოძრაობს მხოლოდ ზოლი; ფორმის გადახვევის არე ზოლის ზომით
+    მხოლოდ ბოლოს მცირდება (ზოლის უკან — უხილავად), რომ ბოლო ველებამდე ჩასვლა შეიძლებოდეს.
+    show(text) / hide(); configure(text=…)/cget("text") — როგორც ადრე."""
+    GAP, MAX_H, MS = 10, 220, 650
+
+    def __init__(self, parent, font, bg, before):
+        super().__init__(parent, bg=bg)
+        self._sa, self._shown, self._vis, self._anim, self._pad = before, False, 0.0, None, 0
+        self.b = Banner(self, font)
+        self.b.pack(fill="x", pady=(self.GAP, 0))
+
+    def _target(self):
+        return min(self.MAX_H, self.winfo_reqheight())
+
+    def _set_pad(self, h):
+        if h != self._pad:
+            self._pad = h
+            try:
+                self._sa.pack_configure(pady=(0, h))
+            except tk.TclError:
+                pass
+
+    def _go(self, dst, done=None):
+        src, t0, token = self._vis, time.perf_counter(), object()
+        self._anim = token
+
+        def step():
+            if self._anim is not token:
+                return
+            t = min(1.0, (time.perf_counter() - t0) * 1000 / self.MS)
+            e = t * t * t * (t * (6 * t - 15) + 10)          # smootherstep
+            self._vis = src + (dst - src) * e
+            try:
+                self.place_configure(y=-int(round(self._vis)))
+                paint_sync(self)
+            except tk.TclError:
+                return
+            if t < 1:
+                self.after(10, step)
+            else:
+                self._anim = None
+                if done:
+                    done()
+        step()
+
+    def show(self, text):
+        same = text == self.b.cget("text")
+        if same and self._shown and self._anim is None:
+            return
+        self._shown = True
+        if not self.winfo_manager():
+            self._vis = 0.0
+            self.place(in_=self.master, x=0, relx=0, rely=1.0, relwidth=1, anchor="nw", y=0)
+        self.lift()
+        if not same:
+            self.b.configure(text=text)
+        self.update_idletasks()
+        h = self._target()
+        self._go(h, lambda: self._set_pad(h))
+
+    def hide(self):
+        if not self._shown:
+            return
+        self._shown = False
+        self._set_pad(0)                                     # ფორმა ზოლის უკან უხილავად ფართოვდება
+
+        def gone():
+            if not self._shown:
+                self.place_forget()
+                self.b.configure(text="")
+        self._go(0.0, gone)
+
+    def configure(self, cnf=None, **kw):
+        if isinstance(cnf, dict):
+            kw = {**cnf, **kw}
+        if "text" in kw:
+            t = kw.pop("text")
+            self.show(t) if t else self.hide()
+        if kw:
+            return super().configure(**kw)
+
+    config = configure
+
+    def cget(self, key):
+        return self.b.cget("text") if key == "text" else super().cget(key)
+
+
+class SideCrop:
+    """ხელშეკრულებაში კალმით ჩაწერილი თარიღის სურათი — **ველის გვერდით** (v35), არა ქვემოთ.
+    ადრე სურათი ველის ქვეშ ჩნდებოდა და ბარათის ყველა შემდეგ ველს ქვემოთ წევდა. ახლა ის სტრიქონის
+    მარჯვენა, ცარიელ ნაწილს იკავებს (place — განლაგება არ იცვლება), სიმაღლით ველს და მის წარწერას არ
+    აღემატება. მაუსის მიტანისას დიდი ვერსია ამოხტება."""
+    H = 54            # ველი (~32) + მისი წარწერა (~24) — სტრიქონზე მაღალი არ არის
+
+    def __init__(self, master, row):
+        self.row, self.pic, self.pop = row, None, None
+        self.lbl = tk.Label(master, bg=CARD, bd=0, highlightthickness=1, highlightbackground=BORDER, cursor="hand2")
+        self.lbl._no_round = True
+        self.lbl.bind("<Enter>", self._pop_show)
+        self.lbl.bind("<Leave>", self._pop_hide)
+
+    def show(self, pil):
+        try:
+            from PIL import ImageTk
+            self.row.update_idletasks()
+            used = max(c.winfo_x() + c.winfo_width() for c in self.row.winfo_children()) if self.row.winfo_children() else 0
+            room = max(80, min(300, self.row.winfo_width() - used - 24))
+            # თეთრი კიდეები იჭრება — პატარა სურათში ხელნაწერი ციფრები მაქსიმალურად დიდი ჩანს
+            g = pil.convert("L")
+            box = g.point(lambda v: 255 if v < 150 else 0).getbbox()
+            if box:
+                p = 6
+                pil = pil.crop((max(0, box[0] - p), max(0, box[1] - p), min(pil.width, box[2] + p),
+                                min(pil.height, box[3] + p)))
+            small = pil.copy(); small.thumbnail((room, self.H))
+            big = pil.copy(); big.thumbnail((480, 180))
+            self._small, self._big = ImageTk.PhotoImage(small), ImageTk.PhotoImage(big)
+            self.lbl.configure(image=self._small)
+            self.lbl.place(in_=self.row, relx=1.0, x=-2, rely=1.0, y=0, anchor="se")
+            self.lbl.lift()
+        except Exception:
+            log_error(traceback.format_exc())
+
+    def hide(self):
+        self._pop_hide()
+        self.lbl.place_forget()
+        self.lbl.configure(image="")
+        self._small = self._big = None
+
+    def _pop_show(self, _e=None):
+        self._pop_hide()
+        if not getattr(self, "_big", None):
+            return
+        x = self.lbl.winfo_rootx() + self.lbl.winfo_width() - 480
+        y = self.lbl.winfo_rooty() + self.lbl.winfo_height() + 6
+        t = self.pop = tk.Toplevel(self.lbl); t.wm_overrideredirect(True); t.wm_geometry(f"+{max(0, x)}+{y}")
+        fr = tk.Frame(t, bg=CARD, highlightthickness=1, highlightbackground=BORDER); fr.pack()
+        tk.Label(fr, text="ხელშეკრულებაში ხელით ჩაწერილი თარიღი (შესადარებლად)", bg=CARD, fg=MUTED,
+                 font=("Sylfaen", 9)).pack(anchor="w", padx=8, pady=(6, 2))
+        tk.Label(fr, image=self._big, bg=CARD, bd=0).pack(padx=8, pady=(0, 8))
+
+    def _pop_hide(self, _e=None):
+        if self.pop is not None:
+            try:
+                self.pop.destroy()
+            except tk.TclError:
+                pass
+            self.pop = None
+
+
+class Tooltip:
+    def __init__(self, w):
+        self.w, self.text, self.tip = w, "", None
+        w.bind("<Enter>", self.show); w.bind("<Leave>", self.hide)
+
+    def show(self, _e=None):
+        self.hide()                     # განმეორებითი <Enter> — ძველი ფანჯარა არ უნდა დარჩეს
+        if not self.text or not self.w.winfo_exists() or scrolling():
+            return
+        x, y = self.w.winfo_rootx() + 10, self.w.winfo_rooty() + self.w.winfo_height() + 4
+        self.tip = t = tk.Toplevel(self.w); t.wm_overrideredirect(True); t.wm_geometry(f"+{x}+{y}")
+        # მომრგვალებული მინიშნება: ფანჯრის ფონი გამჭვირვალეა (Windows), შიგთავსი — მომრგვალებული სურათი
+        if ui.rounded_popup(t, ud.IS_WIN):
+            cv = tk.Canvas(t, bg=ui.KEY, highlightthickness=0, bd=0)
+            tid = cv.create_text(9, 6, text=self.text, anchor="nw", fill=TEXT, width=420, justify="left",
+                                 font=tkfont.nametofont("TkDefaultFont"))
+            x0, y0, x1, y1 = cv.bbox(tid)
+            w, h = x1 + 9, y1 + 6
+            cv.configure(width=w, height=h)
+            img = ui.rrect(cv, w, h, 7, "#FFFFF0", ui.KEY, border="#D8D2A8", bw=1, aa=False)
+            cv.create_image(0, 0, image=img, anchor="nw"); cv.tag_raise(tid)
+            cv._img = img
+            cv.pack()
+        else:
+            tk.Label(t, text=self.text, bg="#FFFFE8", fg=TEXT, relief="solid", bd=1, justify="left",
+                     padx=6, pady=4, wraplength=420).pack()
+
+    def hide(self, _e=None):
+        if self.tip:
+            try:
+                self.tip.destroy()
+            except tk.TclError:
+                pass
+            self.tip = None
+
+
+def find_regex(q):
+    """ძებნის ფრაზა → regex, რომელიც უგულებელყოფს ჰარებს/ხაზის გადატანას, ბრჭყალების სახეს,
+    №/N/#-ს და ტირეების სახეს (დოკუმენტიდან კოპირებისას ესენი ხშირად იცვლება)."""
+    out = []
+    for ch in re.sub(r"\s+", "", q or "")[:300]:
+        if ch in "\"„“”«»'’‚":
+            out.append("[\"„“”«»'’‚]")
+        elif ch in "№N#":
+            out.append("(?:№|N|#)?")          # ველში ნომერი ხშირად „№“-ის გარეშე წერია
+        elif ch in "-–—":
+            out.append("[-–—]")
+        else:
+            out.append(re.escape(ch))
+    return re.compile(r"\s*".join(out), re.IGNORECASE) if out else None
+
+
+class FindBar(tk.Frame):
+    """Ctrl+F — ფრაზის ძებნა მიმდინარე ეკრანის ველებში/წარწერებში და ჩაგდებული დოკუმენტების ტექსტში.
+    Enter / F3 — შემდეგი, Shift+Enter — წინა, Esc — დახურვა. დოკუმენტის შედეგზე დაწკაპუნება ფაილს ხსნის."""
+    HL, HL_CUR = "#FFE7A8", "#FFB648"
+
+    def __init__(self, app):
+        super().__init__(app, bg=NAVY)
+        self._round_r = 10                    # მომრგვალებული ძებნის ზოლი
+        self._rc_sample = True                # კუთხეების გარე ფერი — რაც ზოლის ქვეშაა (ზოლი ზემოდან დევს)
+        self.app = A = app
+        f = A.f
+        top = tk.Frame(self, bg=NAVY); top.pack(fill="x", padx=8, pady=6)
+        tk.Label(top, text="🔍", bg=NAVY, fg="white", font=f["base"]).pack(side="left")
+        self.q = tk.StringVar()
+        self.entry = tk.Entry(top, textvariable=self.q, width=36, font=f["entry"], relief="flat", bd=0,
+                              highlightthickness=1, highlightbackground=BORDER, highlightcolor=BLUE)
+        self.entry.pack(side="left", padx=6, ipady=3)
+        self.count = tk.Label(top, text="", bg=NAVY, fg="#AFC3DD", font=f["small"], width=12, anchor="w")
+        self.count.pack(side="left")
+        for txt, cmd, tip in (("▲", lambda: self.step(-1), "წინა (Shift+Enter)"), ("▼", lambda: self.step(1), "შემდეგი (Enter)"),
+                              ("✕", self.close, "დახურვა (Esc)")):
+            b = A._btn(top, txt, cmd, bg="#2C4D78", active="#36598A", padx=8, pady=1)
+            b.pack(side="left", padx=(4, 0)); Tooltip(b).text = tip
+        self.docs = tk.Frame(self, bg=CARD)
+        self.entry.bind("<Return>", lambda e: (self.step(1), "break")[1])
+        self.entry.bind("<Shift-Return>", lambda e: (self.step(-1), "break")[1])
+        self.entry.bind("<Escape>", lambda e: self.close())
+        self.q.trace_add("write", lambda *a: self._schedule())
+        self.hits, self.cur, self._after, self._marked, self._overlay = [], -1, None, [], {}
+        self.is_open = False
+        A.hist[str(self.q)] = History(self.q)
+
+    # ---------------------------------------------------------------- გახსნა / დახურვა
+    def open(self):
+        sel = ""
+        try:
+            w = self.app.focus_get()
+            if isinstance(w, tk.Text):
+                sel = w.get("sel.first", "sel.last")
+            elif isinstance(w, (tk.Entry, ttk.Combobox)) and w is not self.entry and w.selection_present():
+                sel = w.selection_get()
+        except Exception:
+            sel = ""
+        self.place(relx=1.0, x=-24, y=64, anchor="ne")
+        self.lift()
+        self.app.rounder.relift(self)
+        self.is_open = True
+        if sel.strip():
+            self.q.set(sel.strip())
+        self.entry.focus_set(); self.entry.select_range(0, "end"); self.entry.icursor("end")
+        self.search()
+
+    def close(self):
+        if self._after:                       # აკრეფისთანავე Esc — დაგეგმილმა ძებნამ დახურვის შემდეგ აღარ უნდა მონიშნოს
+            self.after_cancel(self._after); self._after = None
+        self._unmark()
+        self.place_forget()
+        self.is_open = False
+        self.hits, self.cur = [], -1
+
+    def _schedule(self):
+        if self._after:
+            self.after_cancel(self._after)
+        self._after = self.after(220, self.search)
+
+    # ---------------------------------------------------------------- ძებნა
+    def _screen(self):
+        A = self.app
+        return A.current or A.home                    # ეკრანები ერთმანეთზეა დადებული — ყველა „mapped“-ია
+
+    def _files(self, screen):
+        A = self.app
+        if screen is A.order_root:
+            return [x["path"] for x in A.files]
+        if screen is A.letter:
+            return [x["path"] for s in A.letter.slots for x in s.files]
+        if screen is A.send:
+            return [x["path"] for x in A.send.files]
+        return []
+
+    def _walk(self, w):
+        for ch in w.winfo_children():
+            if ch is self or isinstance(ch, tk.Toplevel) or isinstance(ch, tk.Menu):
+                continue
+            yield ch
+            yield from self._walk(ch)
+
+    def search(self):
+        self._after = None
+        self._unmark()
+        if not self.is_open:
+            return
+        rx = find_regex(self.q.get())
+        self.hits, self.cur = [], -1
+        for ch in self.docs.winfo_children():
+            ch.destroy()
+        self.docs.pack_forget()
+        if not rx:
+            self.count.configure(text="")
+            return
+        scr = self._screen()
+        for w in self._walk(scr):
+            if any(w is ov or str(w).startswith(str(ov) + ".") for ov in self._overlay.values()):
+                continue
+            try:
+                if not w.winfo_ismapped():
+                    continue
+                if isinstance(w, (tk.Entry, ttk.Combobox)):
+                    txt = w.get()
+                elif isinstance(w, tk.Text):
+                    txt = w.get("1.0", "end")
+                elif isinstance(w, tk.Label):
+                    txt = w.cget("text")
+                else:
+                    continue
+            except tk.TclError:
+                continue
+            if txt:
+                txt = str(txt)
+                for m in rx.finditer(txt):
+                    if m.end() > m.start():
+                        self.hits.append((w, m.start(), m.end(), txt))
+        self._mark_all()
+        self._search_docs(rx, scr)
+        if self.hits:
+            self.step(1)
+        else:
+            self.count.configure(text="ეკრანზე: 0")
+
+    def _search_docs(self, rx, scr):
+        A = self.app
+        res = []
+        for path in self._files(scr):
+            d = engine.cached_doc(path)
+            if d is None:
+                continue
+            pages = list(d.pages)
+            for i, t in getattr(d, "ocr", {}).items():
+                if 0 <= i < len(pages) and len(pages[i].strip()) < 80:
+                    pages[i] = t
+            for i, t in enumerate(pages):
+                for m in rx.finditer(t or ""):
+                    a, b = max(0, m.start() - 40), min(len(t), m.end() + 40)
+                    ctx = re.sub(r"\s+", " ", t[a:b]).strip()
+                    res.append((path, i + 1, ctx))
+                    if len(res) > 60:
+                        break
+        if not res:
+            return
+        self.docs.pack(fill="x", padx=1, pady=(0, 1))
+        tk.Label(self.docs, text=f"დოკუმენტებში: {len(res)}" + ("+" if len(res) > 60 else "") + "   (დააწკაპუნეთ — ფაილი გაიხსნება)",
+                 bg=CARD, fg=NAVY, font=A.f["smallb"], anchor="w").pack(fill="x", padx=8, pady=(6, 2))
+        for path, pg, ctx in res[:10]:
+            lb = tk.Label(self.docs, text=f"📄 {os.path.basename(path)} — გვ. {pg}:  …{ctx}…", bg=CARD, fg=TEXT,
+                          font=A.f["small"], anchor="w", justify="left", wraplength=560, cursor="hand2")
+            lb.pack(fill="x", padx=8, pady=1)
+            lb.bind("<Button-1>", lambda e, p=path: ud.open_path(p))
+        if len(res) > 10:
+            tk.Label(self.docs, text=f"… და კიდევ {len(res) - 10}", bg=CARD, fg=MUTED, font=A.f["tiny"]).pack(anchor="w", padx=8)
+        tk.Frame(self.docs, bg=CARD, height=4).pack()
+
+    # ---------------------------------------------------------------- მონიშვნა / გადასვლა
+    # ---------------------------------------------------------------- მონიშვნა (მხოლოდ ნაპოვნი სიმბოლოები)
+    # ადრე მთელი ველი იცვლიდა ფერს; ახლა მარკერივით ფერდება მხოლოდ ნაპოვნი ფრაზა:
+    #   Text — ტეგით; Entry — საკუთარი მონიშვნით (exportselection=0, რომ რამდენიმე ველი ერთდროულად ჩანდეს);
+    #   Label — დროებითი Text-ის „გადაკვრით“ ზუსტად იმავე ადგილას, იმავე შრიფტით (დახურვისას ქრება).
+    def _mark_all(self):
+        by_w = {}
+        for w, a, b, txt in self.hits:
+            by_w.setdefault(w, []).append((a, b, txt))
+        self._overlay = {}
+        for w, spans in by_w.items():
+            try:
+                if isinstance(w, tk.Text):
+                    self._marked.append((w, "text", None))
+                    for a, b, _ in spans:
+                        w.tag_add("find_hl", f"1.0 + {a} chars", f"1.0 + {b} chars")
+                    w.tag_configure("find_hl", background=self.HL)
+                    w.tag_configure("find_cur", background=self.HL_CUR)
+                    w.tag_raise("find_hl"); w.tag_raise("find_cur")
+                elif isinstance(w, (tk.Entry, ttk.Combobox)):
+                    # ადრე აქ ველის მონიშვნა (selection) იყო, მაგრამ Windows-ზე Tk მას მხოლოდ აქტიურ ველში ხატავს —
+                    # ძებნისას კი აქტიური ძებნის ველია, ამიტომ ფერი არ ჩანდა. ახლა — იგივე „გადაკრული“ ფენა.
+                    ov = self._entry_overlay(w, spans)
+                    if ov is not None:
+                        self._overlay[w] = ov
+                        self._marked.append((w, "label", ov))
+                elif isinstance(w, tk.Label):
+                    ov = self._label_overlay(w, spans)
+                    if ov is not None:
+                        self._overlay[w] = ov
+                        self._marked.append((w, "label", ov))
+            except tk.TclError:
+                pass
+
+    def _label_overlay(self, lab, spans):
+        """Label-ის ზემოთ დროებითი „გადაკრული“ იგივე ტექსტით, ნაპოვნი ნაწილი ფერადი.
+        ერთხაზიანი წარწერა — ნაწილებად დაყოფილი ჩვეულებრივი Label-ები (შრიფტი ზუსტად იგივე რჩება;
+        Text-ში Windows შრიფტს ოდნავ სხვაგვარად, თხლად ხატავდა); მრავალხაზიანი — Text."""
+        if not lab.winfo_ismapped() or lab.winfo_width() < 4:
+            return None
+        txt = spans[0][2]
+        wrapl0 = int(float(str(lab.cget("wraplength")) or 0))
+        try:
+            fits = tkfont.Font(font=lab.cget("font")).measure(txt) <= (wrapl0 or 10 ** 6)
+        except Exception:
+            fits = False
+        if "\n" not in txt and fits:
+            return self._seg_overlay(lab, spans)
+        bd = int(float(str(lab.cget("borderwidth")) or 0)) + int(float(str(lab.cget("highlightthickness")) or 0))
+        padx = int(float(str(lab.cget("padx")) or 0)) + bd
+        pady = int(float(str(lab.cget("pady")) or 0)) + bd
+        extra = max(0, lab.winfo_height() - lab.winfo_reqheight())
+        anchor = str(lab.cget("anchor"))
+        if "n" not in anchor and "s" not in anchor:      # ვერტიკალურად ცენტრში
+            pady += extra // 2
+        elif "s" in anchor:
+            pady += extra
+        wrapl = int(float(str(lab.cget("wraplength")) or 0))
+        ov = tk.Text(lab.master, font=lab.cget("font"), bg=lab.cget("bg"), fg=lab.cget("fg"), bd=0,
+                     highlightthickness=0, relief="flat", padx=padx, pady=pady, width=1, height=1,
+                     insertwidth=0, spacing1=0, spacing2=0, spacing3=0,
+                     wrap="word" if wrapl else "none", cursor=lab.cget("cursor") or "", takefocus=0)
+        ov._no_round = True
+        ov.insert("1.0", txt)
+        just = str(lab.cget("justify"))
+        if just == "left" and ("e" in anchor or anchor == "center") and "\n" not in txt and not wrapl:
+            just = "right" if "e" in anchor else "center"
+        ov.tag_add("j", "1.0", "end"); ov.tag_configure("j", justify=just)
+        for a, b, _ in spans:
+            ov.tag_add("find_hl", f"1.0 + {a} chars", f"1.0 + {b} chars")
+        ov.tag_configure("find_hl", background=self.HL)
+        ov.tag_configure("find_cur", background=self.HL_CUR)
+        ov.configure(state="disabled")
+        # Text-ს Label-ზე ოდნავ მეტი ადგილი სჭირდება — თორემ ბოლო სიმბოლო ეჭრებოდა („…-61“ → „…-6“)
+        grow = 10
+        ov.place(in_=lab, x=-grow // 2 if just == "center" else 0, y=0, relwidth=1, relheight=1, width=grow)
+        ov.lift(lab)
+        self.app.rounder.relift(lab)              # მომრგვალებული კუთხეები ფენის ზემოთ რჩება
+        # დაწკაპუნება „გადაკრულზე“ — როგორც თავად Label-ზე (მაგ. ფაილის ასარჩევი ველი)
+        ov.bind("<Button-1>", lambda e, l=lab: l.event_generate("<Button-1>", x=e.x, y=e.y))
+        return ov
+
+    def _entry_overlay(self, w, spans):
+        """შევსებული ველის ტექსტის თავზე — იგივე ტექსტი ნაწილებად (ნაპოვნი შეფერილი). ველზე დაწკაპუნებისას
+        ფენა ქრება და კურსორი იქ დგება, სადაც დააწკაპუნეთ — ველი ჩვეულებრივად რედაქტირდება."""
+        if not w.winfo_ismapped() or w.winfo_width() < 8:
+            return None
+        try:
+            if float(w.xview()[0]) > 0:            # ველი გადახვეულია (გრძელი ტექსტი) — პოზიცია აღარ ემთხვევა
+                w.xview_moveto(0)
+                if float(w.xview()[0]) > 0:
+                    return None
+        except tk.TclError:
+            return None
+        if isinstance(w, tk.Entry):
+            ins = int(float(str(w.cget("borderwidth")) or 0)) + int(float(str(w.cget("highlightthickness")) or 0))
+            bg, fg, font = w.cget("bg"), w.cget("fg"), w.cget("font")
+            place = dict(x=ins + 1, y=ins, relwidth=1, width=-(2 * ins + 2), relheight=1, height=-2 * ins)
+        else:                                          # ttk.Combobox: ისარი მარჯვნივ არ უნდა დაიფაროს
+            st = ttk.Style()
+            bg = st.lookup("TCombobox", "fieldbackground") or "white"
+            fg = st.lookup("TCombobox", "foreground") or TEXT
+            font = w.cget("font") or self.app.f["entry"]
+            place = dict(x=4, y=3, relwidth=1, width=-26, relheight=1, height=-6)
+        fr = self._seg_frame(w, spans, bg, fg, font, "w", 0, place)
+
+        def to_edit(e, w=w, fr=fr):
+            x = e.x_root - w.winfo_rootx()
+            self._overlay.pop(w, None)
+            fr.destroy()
+            w.focus_set()
+            try:
+                w.icursor(f"@{x}")
+            except tk.TclError:
+                pass
+        for c in [fr] + list(fr.winfo_children()) + [g for ch in fr.winfo_children() for g in ch.winfo_children()]:
+            c.unbind("<Button-1>")
+            c.bind("<Button-1>", to_edit)
+            c.configure(cursor="xterm")
+        return fr
+
+    def _seg_overlay(self, lab, spans):
+        bg, fg, font = lab.cget("bg"), lab.cget("fg"), lab.cget("font")
+        bd = int(float(str(lab.cget("borderwidth")) or 0)) + int(float(str(lab.cget("highlightthickness")) or 0))
+        padx = int(float(str(lab.cget("padx")) or 0)) + bd
+        anchor = str(lab.cget("anchor"))
+        fr = self._seg_frame(lab, spans, bg, fg, font, anchor, padx, dict(x=0, y=0, relwidth=1, relheight=1))
+        fr.configure(cursor=lab.cget("cursor") or "")
+        for w in [fr] + list(fr.winfo_children()) + [g for ch in fr.winfo_children() for g in ch.winfo_children()]:
+            w.bind("<Button-1>", lambda e, l=lab: l.event_generate("<Button-1>"))
+        return fr
+
+    def _seg_frame(self, target, spans, bg, fg, font, anchor, padx, place):
+        """ტექსტი ნაწილებად (ჩვეულებრივი Label-ები — შრიფტი ზუსტად იგივეა), ნაპოვნი ნაწილი შეფერილი;
+        ჩარჩო ზუსტად target-ის თავზე დგება."""
+        fr = tk.Frame(target.master, bg=bg, bd=0, highlightthickness=0)
+        fr._no_round = True
+        inner = tk.Frame(fr, bg=bg)
+        txt = spans[0][2]
+        segs, pos = {}, 0
+        for a, b, _ in sorted(spans):
+            if a < pos:
+                continue
+            if a > pos:
+                tk.Label(inner, text=txt[pos:a], bg=bg, fg=fg, font=font, bd=0, padx=0, pady=0).pack(side="left")
+            l = tk.Label(inner, text=txt[a:b], bg=self.HL, fg=TEXT, font=font, bd=0, padx=0, pady=0)
+            l._no_round = True                    # მარკერი — კუთხეების გარეშე (სწრაფად იცვლება)
+            l.pack(side="left"); segs[(a, b)] = l
+            pos = b
+        if pos < len(txt):
+            tk.Label(inner, text=txt[pos:], bg=bg, fg=fg, font=font, bd=0, padx=0, pady=0).pack(side="left")
+        if anchor in ("w", "nw", "sw"):
+            inner.place(relx=0, x=padx, rely=0.5, anchor="w")
+        elif anchor in ("e", "ne", "se"):
+            inner.place(relx=1, x=-padx, rely=0.5, anchor="e")
+        else:
+            inner.place(relx=0.5, rely=0.5, anchor="center")
+        fr.place(in_=target, **place)
+        fr.lift(target)
+        self.app.rounder.relift(target)           # ველის მომრგვალებული კუთხეები ფენის ზემოთ რჩება
+        fr.segs = segs
+        return fr
+
+    def _unmark(self):
+        for w, kind, data in reversed(self._marked):
+            try:
+                if not w.winfo_exists():
+                    continue
+                if kind == "text":
+                    w.tag_remove("find_hl", "1.0", "end"); w.tag_remove("find_cur", "1.0", "end")
+                elif kind == "entry":
+                    w.selection_clear()
+                    if data:
+                        w.configure(**data)
+                elif kind == "label":
+                    data.destroy()
+            except tk.TclError:
+                pass
+        self._marked = []
+        self._overlay = {}
+
+    def step(self, d):
+        if not self.hits:
+            return
+        if 0 <= self.cur < len(self.hits):
+            self._current(self.hits[self.cur], False)
+        self.cur = (self.cur + d) % len(self.hits)
+        hit = self.hits[self.cur]
+        self._current(hit, True)
+        self.count.configure(text=f"ეკრანზე: {self.cur + 1}/{len(self.hits)}")
+        w = hit[0]
+        p = w
+        while p is not None:
+            if p in self.app.scrollables:
+                p.scroll_into_view(w)
+                break
+            p = p.master
+
+    def _current(self, hit, on):
+        """მიმდინარე შედეგი — ნარინჯისფრად, დანარჩენი — ყვითლად."""
+        w, a, b, _ = hit
+        try:
+            ov = getattr(self, "_overlay", {}).get(w)
+            if ov is not None and hasattr(ov, "segs"):
+                seg = ov.segs.get((a, b))
+                if seg is not None:
+                    seg.configure(bg=self.HL_CUR if on else self.HL)
+            elif isinstance(w, tk.Text) or ov is not None:
+                t = ov if ov is not None else w
+                rng = (f"1.0 + {a} chars", f"1.0 + {b} chars")
+                if on:
+                    t.tag_add("find_cur", *rng)
+                    t.see(rng[0])
+                else:
+                    t.tag_remove("find_cur", *rng)
+            elif isinstance(w, (tk.Entry, ttk.Combobox)) and on:
+                w.xview(max(0, a - 3))              # ფენა ვერ დაიდო (გრძელი ტექსტი) — მაინც ვაჩვენებთ ადგილს
+        except tk.TclError:
+            pass
+
+
+
+# ---------------------------------------------------------------- მომრგვალებული კუთხეები (ყველა ღილაკი/ველი)
+_COLOR_KEYS = {"bg", "background", "highlightbackground", "highlightcolor", "highlightthickness", "state", "style",
+               "disabledbackground", "readonlybackground", "selectcolor", "activebackground"}
+_ROUNDER = None
+_orig_configure = tk.Misc.configure
+
+
+def _configure_hook(self, cnf=None, **kw):
+    """ვიჯეტის ფერის შეცვლისას (სტატუსი, მაუსის მიტანა, ფოკუსი…) მისი მომრგვალებული კუთხეებიც მაშინვე
+    იცვლება — ადრე კუთხეები 0.25 წამში ერთხელ მოწმდებოდა და ამ შუალედში ძველ ფერში ჩანდა („სიმბოლოები“)."""
+    res = _orig_configure(self, cnf, **kw)
+    if _ROUNDER is not None and (kw or isinstance(cnf, dict)) and not getattr(self, "_corner", False):
+        keys = set(kw) | (set(cnf) if isinstance(cnf, dict) else set())
+        if keys & _COLOR_KEYS:
+            _ROUNDER.touch(self)
+    return res
+
+
+tk.Misc.configure = tk.Misc.config = _configure_hook
+
+
+class Rounder:
+    """Tk-ს მომრგვალებული ღილაკები/ველები არ აქვს. ამიტომ ყოველი ღილაკის, ველის, ჩამოსაშლელის და
+    ასარჩევი ღილაკის ოთხ კუთხეზე ვადებთ პატარა სურათს (PIL-ით, გლუვი/anti-aliased): გარეთ — მშობლის
+    ფონი, შიგნით — ველის ფონი, რკალი — ჩარჩოს ფერი. ფერები იცვლება (მაუსი, ფოკუსი, ველის სტატუსი) —
+    ამიტომ კუთხეები პერიოდულად მოწმდება და საჭიროებისას ხელახლა იხატება. ახალი ველები (ფაილის
+    სტრიქონი, ახალი სლოტი) ავტომატურად ემატება. მოსანიშნ კვადრატს (Checkbutton) — მომრგვალებული ხატულა.
+    გამონაკლისი: ვიჯეტი, რომელსაც `_no_round = True` აქვს."""
+    SS = 4                                   # სუპერსემპლინგი გლუვი რკალისთვის
+    IMG_MAX = 3000
+
+    def __init__(self, app):
+        global _ROUNDER
+        _ROUNDER = self
+        self.app = app
+        self.items = {}                      # ვიჯეტი → [კუთხეები, ბოლო გასაღები]
+        self.imgs = collections.OrderedDict()  # ბოლოს გამოყენებული სურათები (ზღვრით — ანიმაციის შუალედური ფერები)
+        self.cb_imgs = None
+        app.after(300, self._discover)
+        app.after(350, self._refresh)
+
+    # -------------------------------------------------- სურათები
+    def _img(self, outside, inside, border, r, bw, which):
+        key = (outside, inside, border, r, bw, which)
+        im = self.imgs.get(key)
+        if im is not None:
+            self.imgs.move_to_end(key)
+        else:
+            from PIL import Image, ImageDraw
+            # გამჭვირვალე ფერის ფანჯარაში (ამომხტარი შეტყობინება) კიდე მკვეთრი უნდა იყოს — შერეული
+            # პიქსელი გამჭვირვალე ფერთან ვარდისფერ „კანტად“ ჩანდა
+            S = 1 if outside == ui.KEY else self.SS
+            n = r * S
+            pic = Image.new("RGB", (n, n), outside)
+            d = ImageDraw.Draw(pic)
+            cx = n if which in ("nw", "sw") else 0
+            cy = n if which in ("nw", "ne") else 0
+            R = n
+            # inside შეიძლება ორფეროვანი იყოს: (ზედა ფერი, ზედა ნაწილის სიმაღლე px, ქვედა ფერი) — ფილის ზოლი
+            if isinstance(inside, tuple):
+                top, split, bottom = inside
+                fill = Image.new("RGB", (n, n), bottom)
+                ImageDraw.Draw(fill).rectangle([0, 0, n, split * S - 1], fill=top)
+            else:
+                fill = Image.new("RGB", (n, n), inside)
+            R2 = n - bw * S
+            if bw:
+                d.ellipse([cx - R, cy - R, cx + R, cy + R], fill=border)
+            mask = Image.new("L", (n, n), 0)
+            ImageDraw.Draw(mask).ellipse([cx - R2, cy - R2, cx + R2, cy + R2], fill=255)
+            pic.paste(fill, (0, 0), mask)
+            if S > 1:
+                pic = pic.resize((r, r), Image.LANCZOS)
+            buf = io.BytesIO(); pic.save(buf, "PNG")
+            im = tk.PhotoImage(master=self.app, data=base64.b64encode(buf.getvalue()).decode())
+            self.imgs[key] = im
+            while len(self.imgs) > self.IMG_MAX:      # ქეშიდან ამოგდებულს კუთხე თავად ინახავს (c._img) — არ ქრება
+                self.imgs.popitem(last=False)
+        return im
+
+    def _checkbox_imgs(self):
+        if self.cb_imgs:
+            return self.cb_imgs
+        from PIL import Image, ImageDraw
+        out = []
+        for on in (False, True):
+            S, n = 4, 18
+            pic = Image.new("RGBA", (n * S, n * S), (0, 0, 0, 0))
+            d = ImageDraw.Draw(pic)
+            d.rounded_rectangle([S, S, (n - 1) * S, (n - 1) * S], radius=5 * S,
+                                fill=BLUE if on else "#FFFFFF", outline=BLUE if on else "#9AA9BC", width=int(1.6 * S))
+            if on:
+                d.line([(5 * S, 9.5 * S), (8 * S, 12.5 * S), (13.5 * S, 6 * S)], fill="#FFFFFF", width=int(2.2 * S), joint="curve")
+            pic = pic.resize((n, n), Image.LANCZOS)
+            buf = io.BytesIO(); pic.save(buf, "PNG")
+            out.append(tk.PhotoImage(master=self.app, data=base64.b64encode(buf.getvalue()).decode()))
+        self.cb_imgs = out
+        return out
+
+    # -------------------------------------------------- ფერები
+    def _hex(self, w, c):
+        c = str(c)
+        if c.startswith("#") and len(c) == 7:
+            return c.upper()
+        try:
+            r, g, b = w.winfo_rgb(c)
+            return "#%02X%02X%02X" % (r // 257, g // 257, b // 257)
+        except Exception:
+            return None
+
+    def _wants(self, w):
+        if getattr(w, "_no_round", False) or getattr(w, "_corner", False):
+            return None
+        if getattr(w, "_round_r", None):                 # ფილები/ჩრდილები — რადიუსი მითითებულია
+            return w._round_r
+        cls = w.winfo_class()
+        try:
+            if cls in ("Button", "Menubutton"):
+                return 12
+            if cls == "Radiobutton":
+                return 10 if str(w.cget("indicatoron")) in ("0", "false") else None
+            if cls in ("Entry", "TCombobox"):
+                return 7
+            if cls == "Text":
+                hl = int(float(str(w.cget("highlightthickness"))))
+                return 7 if hl > 0 or self._hex(w, w.cget("bg")) != self._hex(w, w.master.cget("bg")) else None
+            if cls == "Label":
+                # ყველა ფერადი წარწერა (სტატუსის ნიშანი, გაფრთხილება, გადახედვა, ლეგენდა, ჩასაგდები ველი,
+                # ამოჭრილი სურათი ჩარჩოთი) მომრგვალებულია — წვეტიანი კუთხე პროგრამაში არსად უნდა იყოს
+                hl = int(float(str(w.cget("highlightthickness"))))
+                if hl > 0 or self._hex(w, w.cget("bg")) != self._hex(w, w.master.cget("bg")):
+                    return 10 if hl > 1 else 8
+        except Exception:
+            return None
+        return None
+
+    def _key(self, w, r):
+        try:
+            outside = self._hex(w, w.master.cget("bg")) or BG
+        except Exception:
+            outside = BG
+        cls = w.winfo_class()
+        if getattr(w, "_round_r", None):
+            iw = getattr(w, "_rc_inner", None)            # ფილა: ჩარჩო = ფრეიმის ფონი, შიგთავსი = შიდა ბარათი
+            if iw is not None:
+                return outside, self._hex(w, iw.cget("bg")) or CARD, self._hex(w, w.cget("bg")) or BORDER, 1
+            inside = self._hex(w, w.cget("bg")) or CARD
+            return outside, inside, inside, 0
+        if cls == "TCombobox":
+            st = ttk.Style()
+            inside = self._hex(w, st.lookup(str(w.cget("style")) or "TCombobox", "fieldbackground") or CARD) or CARD
+            focused = w.focus_get() is w
+            return outside, inside, BLUE if focused else BORDER, 1
+        hl = int(float(str(w.cget("highlightthickness") or 0)))
+        inside = self._hex(w, w.cget("bg")) or CARD
+        if cls == "Entry":
+            # გამორთულ/მხოლოდ-წასაკითხ ველს სხვა ფონი აქვს — ადრე კუთხეები თეთრად რჩებოდა
+            stt = str(w.cget("state"))
+            if stt == "disabled":
+                inside = self._hex(w, w.cget("disabledbackground")) or inside
+            elif stt == "readonly":
+                inside = self._hex(w, w.cget("readonlybackground")) or inside
+        if cls == "Radiobutton":
+            try:
+                if str(w.getvar(str(w.cget("variable")))) == str(w.cget("value")):
+                    inside = self._hex(w, w.cget("selectcolor")) or inside
+            except Exception:
+                pass
+        if hl:
+            try:
+                focused = w.focus_get() is w
+            except Exception:
+                focused = False
+            border = self._hex(w, w.cget("highlightcolor") if focused else w.cget("highlightbackground")) or BORDER
+        else:
+            border = inside
+        return outside, inside, border, hl
+
+    # -------------------------------------------------- აღმოჩენა და განახლება
+    def _walk(self, w):
+        yield w
+        for ch in w.winfo_children():
+            yield from self._walk(ch)
+
+    def _discover(self):
+        if scrolling(0.4):
+            self.app.after(900, self._discover)
+            return
+        try:
+            for w in self._walk(self.app):
+                if w in self.items:
+                    continue
+                try:
+                    if w.winfo_class() == "Checkbutton" and str(w.cget("indicatoron")) not in ("0", "false"):
+                        off, on = self._checkbox_imgs()
+                        bg = w.cget("bg")
+                        w.configure(indicatoron=0, image=off, selectimage=on, compound="left", relief="flat",
+                                    offrelief="flat", overrelief="flat", bd=0, selectcolor=bg, activebackground=bg,
+                                    padx=4, cursor="hand2")
+                        w._no_hover = True
+                        self.items[w] = None
+                        continue
+                except tk.TclError:
+                    pass
+                r = self._wants(w)
+                if r:
+                    self._add(w, r)
+        except Exception:
+            pass
+        self.app.after(900, self._discover)
+
+    def _add(self, w, r):
+        if w.winfo_class() in ("Button", "Menubutton", "Radiobutton"):
+            # Windows-ზე ღილაკს ფოკუსის თხელი (სისტემური ფერის) ჩარჩო აქვს — მომრგვალებულ კუთხეს ამახინჯებს.
+            # Radiobutton: Windows ჩარჩოს (highlight) სწორ მხარეებზე არ ხატავს — ადრე მხოლოდ კუთხეებში
+            # ჩანდა ჩარჩოს რკალები („უცნაური რკალები“). ჩარჩოს ნაცვლად ფონის ფერი გამოიყოფა
+            try:
+                w.configure(highlightthickness=0)
+            except tk.TclError:
+                pass
+        corners = []
+        for which in ("nw", "ne", "sw", "se"):
+            c = tk.Label(w.master, bd=0, highlightthickness=0, padx=0, pady=0)
+            c._corner = True; c._no_hover = True; c._no_round = True
+            c.bind("<Button-1>", lambda e, w=w: self._forward(w, e), add="+")
+            corners.append((which, c))
+        self.items[w] = [corners, None, r, None]
+        w.bind("<Destroy>", lambda e, w=w: self._drop(w) if e.widget is w else None, add="+")
+        for ev in ("<FocusIn>", "<FocusOut>", "<Enter>", "<Leave>", "<ButtonRelease-1>", "<Configure>", "<Map>"):
+            w.bind(ev, lambda e, w=w, ev=ev: self._paint(w) if e.widget is w and not (
+                ev in ("<Enter>", "<Leave>") and scrolling()) else None, add="+")
+        # დამალვისას (pack_forget/grid_remove) კუთხეებიც მაშინვე იმალება — ადრე 0.25 წამი „ეკიდა“
+        w.bind("<Unmap>", lambda e, w=w: self._hide(w) if e.widget is w else None, add="+")
+        self._paint(w)
+
+    def _under(self, skip, px, py):
+        """ვიჯეტი, რომელიც ეკრანის წერტილში დგას skip-ის ქვეშ (მიმდინარე ეკრანიდან)."""
+        cur = getattr(self.app, "current", None) or self.app
+        best = cur
+        node = cur
+        while True:
+            nxt = None
+            for ch in node.winfo_children():
+                if ch is skip or getattr(ch, "_corner", False) or isinstance(ch, (tk.Toplevel, tk.Menu)):
+                    continue
+                try:
+                    if not ch.winfo_ismapped():
+                        continue
+                    x0, y0 = ch.winfo_rootx(), ch.winfo_rooty()
+                    if x0 <= px < x0 + ch.winfo_width() and y0 <= py < y0 + ch.winfo_height():
+                        nxt = ch                         # ბოლო ნაპოვნი — ზემოთ მდგომი
+                except tk.TclError:
+                    continue
+            if nxt is None:
+                return best
+            node = best = nxt
+
+    def _hide(self, w):
+        it = self.items.get(w)
+        if it and it[3] is not None:
+            it[3] = None
+            it[1] = None
+            for _, c in it[0]:
+                try:
+                    c.place_forget()
+                except tk.TclError:
+                    pass
+
+    def touch(self, w):
+        """ვიჯეტის ფერი/მდგომარეობა შეიცვალა (configure) — კუთხეები ახლავე. თუ ეს ჩარჩოა, მისი შიგთავსის
+        კუთხეებიც (მათი „გარე“ ფერი ჩარჩოს ფონია) და მასში მდგარი ღილაკებიც."""
+        try:
+            if not w.winfo_exists():
+                return
+            if w in self.items:
+                if self.items[w] is not None:
+                    self._paint(w)
+            elif w.winfo_ismapped() and self._wants(w):
+                self._add(w, self._wants(w))
+            for ch in w.winfo_children():
+                if ch in self.items and self.items[ch] is not None:
+                    self._paint(ch)
+                elif isinstance(ch, RButton):
+                    ch.refresh()
+        except (tk.TclError, KeyError, RuntimeError):
+            pass
+
+    def _forward(self, w, e):
+        """კუთხეზე დაწკაპუნება = ღილაკზე/ველზე დაწკაპუნება."""
+        try:
+            if w.winfo_class() in ("Button", "Radiobutton"):
+                w.invoke()
+            else:
+                w.focus_set()
+                w.event_generate("<Button-1>", x=2, y=2)
+        except tk.TclError:
+            pass
+
+    def relift(self, w):
+        """ვიჯეტი (ან მის თავზე დადებული ფენა) წინ წამოიწია — მისი კუთხეები ყველაზე ზემოთ უნდა დარჩეს."""
+        it = self.items.get(w)
+        if it:
+            for _, c in it[0]:
+                try:
+                    c.lift()
+                except tk.TclError:
+                    pass
+
+    def _drop(self, w):
+        it = self.items.pop(w, None)
+        if it:
+            for _, c in it[0]:
+                try:
+                    c.destroy()
+                except tk.TclError:
+                    pass
+
+    def _paint(self, w):
+        it = self.items.get(w)
+        if not it:
+            return
+        try:
+            if not w.winfo_exists():
+                return
+            outside, inside, border, bw = self._key(w, it[2])
+            h = w.winfo_height()
+            r = min(it[2], max(3, h // 3 if w.winfo_class() in ("Button", "Menubutton") else h // 4)) if h > 1 else it[2]
+            # კუთხეები — ვიჯეტის ზუსტ გარე საზღვარზე, მშობლის კოორდინატებით (place(in_=…) Windows-ის
+            # ღილაკზე შიდა არეს სხვანაირად ითვლის და კიდეზე თხელი ზოლი რჩებოდა)
+            if not w.winfo_ismapped():
+                return
+            geo = self._geo(w)
+            if geo != it[3]:
+                it[3] = geo
+                x, y, ww, hh = geo
+                # bordermode="outside": ადრე place() კოორდინატებს მშობლის შიდა საზღვრიდან (highlightthickness)
+                # ითვლიდა — ჩარჩოიან ზოლში (ქვედა ზოლი) კუთხეები 1px-ით იწეოდა მარჯვნივ/ქვემოთ: ღილაკის
+                # კიდეზე თხელი ხაზი რჩებოდა, მარჯვენა მხარეს კი „ჩანაჭერი“ ჩნდებოდა
+                for which, c in it[0]:
+                    c.place(x=x if which[1] == "w" else x + ww, y=y if which[0] == "n" else y + hh, anchor=which,
+                            bordermode="outside")
+            # კუთხის ცალკეული ფერები: ფილის ზედა კუთხეებში შიგთავსი = ფერადი ზოლი, ქვედა მარჯვენაში გარეთ = ჩრდილი
+            per = {}
+            sample = getattr(w, "_rc_sample", False)
+            for which, _c in it[0]:
+                o = getattr(w, "_rc_outside", {}).get(which)
+                if sample:                                # ზემოდან დადებული ზოლი (Ctrl+F): გარე ფერი = რაც ქვეშაა
+                    px = w.winfo_rootx() + (1 if which[1] == "w" else w.winfo_width() - 2)
+                    py = w.winfo_rooty() + (1 if which[0] == "n" else w.winfo_height() - 2)
+                    o = self._under(w, px, py)
+                i_ = getattr(w, "_rc_in", {}).get(which)
+                ii = inside
+                if i_ is not None:                        # ზედა ზოლი: ზემოთ ზოლის ფერი, ქვემოთ — ბარათის
+                    sh = i_.winfo_height() + (1 if bw else 0)
+                    ii = (self._hex(w, i_.cget("bg")), max(1, min(r, sh)), inside) if sh < r else self._hex(w, i_.cget("bg"))
+                per[which] = (self._hex(w, o.cget("bg")) if o is not None else outside, ii)
+            key = (border, bw, r, tuple(sorted(per.items())))
+            if key == it[1]:
+                return
+            it[1] = key
+            for which, c in it[0]:
+                o, i_ = per[which]
+                c._img = self._img(o, i_, border, r, bw, which)
+                c.configure(image=c._img)
+                c.lift(w)
+        except tk.TclError:
+            pass
+        except Exception:
+            pass
+
+    def _geo(self, w):
+        """ვიჯეტის მდებარეობა მშობელში (x, y, სიგანე, სიმაღლე).
+        v38: ადრე ყოველთვის winfo_x/winfo_y-ით ვკითხულობდით. place() ახალ მდებარეობას მაშინვე არ იყენებს —
+        Tk მას თავისუფალ დროს (idle) ითვლის, ამიტომ ფილის ამოწევისას (მაუსის მიტანა) winfo ჯერ ძველ
+        მდებარეობას აბრუნებდა: ფილა ზემოთ გადადიოდა, კუთხეები კი ძველ ადგილას რჩებოდა, სანამ <Configure>
+        არ მოვიდოდა — ფილის კუთხეებთან წამიერად ჩანდა „სიმბოლოები“ (ძველ ადგილას დარჩენილი რკალები).
+        დატვირთვისას (ფონური დამუშავება, docflow-ის შემოწმება) ეს შუალედი გრძელდებოდა და შესამჩნევი ხდებოდა.
+        ახლა place-ით განლაგებულ ვიჯეტზე მდებარეობას place-ის პარამეტრებიდან ვიღებთ — კუთხეები ფილასთან
+        ერთად, იმავე გადახატვაში გადაადგილდება."""
+        try:
+            if w.winfo_manager() == "place":
+                pi = w.place_info()
+                if (pi.get("anchor", "nw") == "nw" and all(not str(pi.get(k, "")).strip() or float(pi[k]) == 0
+                                                           for k in ("relx", "rely", "relwidth", "relheight"))
+                        and str(pi.get("width", "")).strip() and str(pi.get("height", "")).strip()):
+                    off = 0
+                    if pi.get("bordermode", "inside") == "inside":
+                        m = w.master
+                        off = int(float(str(m.cget("bd") or 0))) + int(float(str(m.cget("highlightthickness") or 0)))
+                    return (int(float(pi["x"] or 0)) + off, int(float(pi["y"] or 0)) + off,
+                            int(float(pi["width"])), int(float(pi["height"])))
+        except (tk.TclError, ValueError, KeyError, TypeError):
+            pass
+        return (w.winfo_x(), w.winfo_y(), w.winfo_width(), w.winfo_height())
+
+    def _refresh(self):
+        if scrolling(0.4):                      # გადახვევისას კადრებს არ ვართმევთ დროს
+            self.app.after(250, self._refresh)
+            return
+        try:
+            for w, it in list(self.items.items()):
+                if it is None:
+                    continue
+                try:
+                    if w.winfo_ismapped():
+                        self._paint(w)
+                    elif it[3] is not None:              # ვიჯეტი დაიმალა (pack_forget) — კუთხეებიც
+                        self._hide(w)
+                except tk.TclError:
+                    self._drop(w)
+        except Exception:
+            pass
+        self.app.after(250, self._refresh)
+
+
+class App(BaseTk):
+    def __init__(self):
+        super().__init__()
+        # v36: ფანჯარა აშენების დროს დამალულია. ადრე state("zoomed") მას მაშინვე აჩენდა — ჯერ ცარიელი თეთრი
+        # ფანჯარა მთელ ეკრანზე, შემდეგ (alpha 0) ქრებოდა და მხოლოდ შემდეგ ჩნდებოდა ფილები. ახლა ფანჯარა
+        # გამოჩნდება ერთხელ — უკვე დახატული, რბილად (იხ. main → _reveal).
+        self.withdraw()
+        try:                                     # v39: ფონური შემოწმება (fonuri.py) ამით იგებს, რომ პროგრამა ღიაა
+            import fonuri
+            fonuri.hold_mutex()
+        except Exception:
+            pass
+        ud.ensure()
+        self.settings = ud.load_settings()
+        self.title("გენერაცია")
+        self.configure(bg=BG)
+        self.geometry("1360x780")
+        self.minsize(1100, 640)
+        if ud.IS_WIN:
+            try:
+                # default= — ხატულა ყველა შემდგომ ფანჯარასაც (დიალოგები, შეტყობინებები) ავტომატურად ედება
+                self.iconbitmap(default=ud.ICON)
+            except Exception:
+                pass
+        self.files = []          # [{"path", "kind", "row", "badge"}]
+        self.extra = {}
+        self.q = queue.Queue()
+        self.worker = Worker()
+        self.gen = 0                 # ფაილების ნაკრების „ვერსია“ — მოძველებული შედეგი არ ჩაიწერება
+        self._proc_after = None
+        self._jobs = 0               # რიგში/მიმდინარე დამუშავებების რაოდენობა (ღილაკის მდგომარეობისთვის)
+        self._img = None
+        self._filling = False
+        self._fonts()
+        self.hist = {}           # StringVar-ის სახელი → History (Ctrl+Z / Ctrl+Y)
+        self.scrollables = []    # გადახვევადი ტილოები (მაუსის რგოლი / თაჩპადი)
+        self._wacc = 0.0
+        self._cover = None           # გადასვლისას ძველი ეკრანის ფოტო (იხ. _show)
+        self._footers = []           # დოკუმენტების სიის ქვედა ნაწილები (DocsFooter) — საერთო მიმდინარეობა
+        self.current = None          # ხილული ეკრანი (ყველა ეკრანი დადებულია ერთმანეთზე — იხ. _show)
+        self._build()
+        self._build_home()
+        self.letter = LetterView(self)
+        self.send = SendView(self)
+        self.round2 = Round2(self)
+        self.findbar = FindBar(self)
+        self._edit_bindings()
+        self.show_home()
+        self.after(100, self._poll)
+        # გ15: სკანის წაკითხვის (OCR) მიმდინარეობა ფაილის სტრიქონის ქვეშ თხელი ზოლით
+        self._prog, self._prog_rows, self._prog_bars = {}, {}, {}
+        engine.on_progress = lambda path, done, total, starting: self._prog.__setitem__(
+            path_key(path), (done, total, starting, time.perf_counter()))
+        self.after(120, self._prog_tick)
+        self.after(600, self._startup_checks)
+        self._hover_setup()
+        self.rounder = Rounder(self)
+        self._mincov = None
+        self.after(800, self._install_min_cover)
+
+    # ------------------------------------------------------------ აკეცვა შავი ფანჯრების გარეშე
+    def _install_min_cover(self):
+        """იხ. wincap.RestoreGuard. ადრე აკეცვისას ~0.5–1 წმ შავი მართკუთხედები ჩანდა (Tk ხატვას აგვიანებს);
+        შემდეგ მათ ჩაკეცვისას გადაღებული ფოტო ფარავდა — ფოტო არაბუნებრივად სწრაფად ჩნდებოდა. ახლა ფანჯარა
+        აკეცვისას უხილავია, სანამ ბოლომდე არ დაიხატება, შემდეგ კი რბილად ჩნდება — შავი არ იხატება საერთოდ."""
+        if not ud.IS_WIN:
+            return
+        try:
+            import wincap
+            self._mincov = wincap.RestoreGuard(int(self.wm_frame(), 16))
+            # ჩაკეცვა (Unmap) → ველოდებით აკეცვას; Map — სათადარიგო (თუ Tk აკეცვისას მას აგზავნის)
+            self.bind("<Unmap>", lambda e: self._min_watch() if e.widget is self else None, add="+")
+            self.bind("<Map>", lambda e: self._min_watch() if e.widget is self else None, add="+")
+        except Exception:
+            log_error(traceback.format_exc())
+            self._mincov = None
+
+    def _min_watch(self):
+        """ჩაკეცილია → ველოდებით აკეცვას. აკეცვისას (ფანჯარა ჯერ უხილავია) Tk-ს ვახატვინებთ ყველაფერს
+        ბოლომდე, შემდეგ ფანჯარა რბილად ჩნდება."""
+        g = self._mincov
+        if not g or getattr(self, "_min_busy", False):
+            return
+        try:
+            if self.state() == "iconic":
+                self.after(25, self._min_watch)
+                return
+        except tk.TclError:
+            return
+        if not g.hidden():
+            return
+        self._min_busy = True
+        try:
+            # update(): ყველა WM_PAINT → Expose → idle-ხატვა ახლავე სრულდება (update_idletasks საკმარისი
+            # არ არის — Expose მოვლენები ჯერ რიგშია). ფანჯარა ამ დროს უხილავია.
+            self.update()
+            g.flush()
+        except Exception:
+            pass
+        finally:
+            self._min_busy = False
+        self._min_fade(time.perf_counter())
+
+    def _min_fade(self, t0):
+        """რბილი გამოჩენა (~170 მწმ, smoothstep) — Windows-ის აკეცვის ანიმაციის მსგავსი ხანგრძლივობით."""
+        g = self._mincov
+        if not g or not g.hidden():
+            return
+        try:
+            if self.state() == "iconic":          # ამასობაში ისევ ჩაიკეცა — აკეცვისას თავიდან დაიწყება
+                g.alpha(255)
+                return
+            t = min(1.0, (time.perf_counter() - t0) * 1000 / 170)
+            g.alpha(255 * t * t * (3 - 2 * t))
+            if t < 1:
+                self.after(12, lambda: self._min_fade(t0))
+        except Exception:
+            try:
+                g.alpha(255)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ შრიფტები / სტილი
+    def _fonts(self):
+        fam = "Sylfaen" if ud.IS_WIN else "DejaVu Sans"
+        self.f = {k: (fam, *v) for k, v in {
+            "base": (10,), "small": (9,), "smallb": (9, "bold"), "entry": (11,), "h1": (16, "bold"),
+            "h2": (12, "bold"), "btn": (12, "bold"), "fee": (11, "bold"), "tiny": (8,)}.items()}
+        self.option_add("*Font", self.f["base"])
+        st = ttk.Style(self)
+        st.theme_use("clam")
+        st.configure("Vertical.TScrollbar", background="#C9D2DE", troughcolor=BG, bordercolor=BG, arrowcolor=MUTED)
+        for k, (bg, _, _) in ST.items():
+            st.configure(f"{k}.TCombobox", fieldbackground=bg, background=CARD, arrowcolor=TEXT, padding=4,
+                         bordercolor=BORDER, lightcolor=bg, darkcolor=bg)   # 1px ჩარჩო — მომრგვალებულ კუთხეებს რომ ემთხვეოდეს
+            st.map(f"{k}.TCombobox", fieldbackground=[("readonly", bg), ("!disabled", bg)], bordercolor=[("focus", BLUE)],
+                   lightcolor=[("focus", bg)], darkcolor=[("focus", bg)])
+        st.configure("TCombobox", bordercolor=BORDER, lightcolor=CARD, darkcolor=CARD, arrowcolor=TEXT)
+        st.map("TCombobox", bordercolor=[("focus", BLUE)], lightcolor=[("focus", CARD)], darkcolor=[("focus", CARD)])
+
+    # ------------------------------------------------------------ UI
+    def _btn(self, parent, text, cmd, bg=BLUE, active=BLUE_D, fg="white", font=None, **kw):
+        """მომრგვალებული ღილაკი (ui.RButton — მთლიანად პროგრამა ხატავს; Windows-ის ღილაკი აღარ არის:
+        მისი კუთხეები მაუსის მიტანისას/დაჭერისას ოთხკუთხა ჩარჩოდ და ღია „სიმბოლოებად“ ჩანდა)."""
+        return RButton(parent, text=text, command=cmd, bg=bg, fg=fg, activebackground=active,
+                       activeforeground=fg, font=font or self.f["base"], **kw)
+
+    PROG_IDLE = 1.8          # წამი — ფონური ნაკადი ამდენ ხანს უქმადაა → დოკუმენტების წაკითხვა დასრულდა
+    PAGE_SEC = 2.5           # ერთი სკანირებული გვერდის წაკითხვის საწყისი შეფასება (შემდეგ — გაზომილი საშუალო)
+
+    def _reg_row(self, path, row):
+        """ფაილის სტრიქონის რეგისტრაცია გ15-ის ზოლისთვის (სამივე ეკრანი)."""
+        self._prog_rows.setdefault(path_key(path), []).append(row)
+
+    def _prog_tick(self):
+        """გ15: მიმდინარეობა — წაკითხული სკანირებული გვერდები / ყველა სკანირებული გვერდი; ზოლი მხოლოდ წინ მიიწევს
+        (გვერდის კითხვისას შემდეგი ზღვრისკენ ნელა „ცოცავს“), ქრება ფონური დამუშავების სრულად დასრულებისას.
+        v39: ზოლი ერთია **ყველა დოკუმენტზე** — დოკუმენტების სიის ქვეშ (DocsFooter). ადრე ზოლი კონკრეტული ფაილის
+        სტრიქონის ქვეშ იდგა და ისე ჩანდა, თითქოს მხოლოდ ის (მაგ. ხელშეკრულება) მუშავდებოდა."""
+        try:
+            all_done = self.worker.idle_for() > self.PROG_IDLE
+            times = []
+            for key, (done, total, starting, t) in list(self._prog.items()):
+                st = self._prog_bars.setdefault(key, {}).setdefault("_st", {"seen": None, "t0": None, "times": []})
+                stamp = (done, total, starting, t)
+                if st["seen"] != stamp:
+                    if starting:
+                        st["t0"] = t
+                    elif st["t0"]:
+                        st["times"] = (st["times"] + [t - st["t0"]])[-6:]
+                        st["t0"] = None
+                    st["seen"] = stamp
+                times += st["times"]
+            page_sec = (sum(times) / len(times)) if times else self.PAGE_SEC
+            for foot in list(self._footers):
+                try:
+                    if not foot.winfo_exists():
+                        self._footers.remove(foot)
+                        continue
+                except tk.TclError:
+                    continue
+                keys = foot.keys()
+                mine = [self._prog[k] for k in keys if k in self._prog]
+                if all_done or not mine:
+                    foot.finish()
+                    continue
+                d = sum(x[0] for x in mine)
+                tot = sum(max(1, x[1]) for x in mine)
+                starting = any(x[2] for x in mine)
+                stamp = tuple(sorted(mine))
+                fresh = stamp != foot._stamp
+                foot._stamp = stamp
+                foot.progress(d, tot, starting, fresh, page_sec)
+            if all_done:
+                self._prog.clear()
+                self._prog_bars.clear()
+        except Exception:
+            log_error(traceback.format_exc())
+        self.after(120, self._prog_tick)
+
+    CLEAR_MS = 380
+
+    def _smooth_clear(self, screen, then):
+        """„↺ ახალი ქეისი“ (v36): ჯერ ფორმა რბილად ადის თავში (თუ ჩასქროლილია), შემდეგ შიგთავსი — ველების
+        ტექსტი და ფერადი ფონი, სტატუსის ნიშნები, ფაილების სია, გადახედვა — ერთი, საერთო ანიმაციით
+        (~0.38 წმ) ქრება და მხოლოდ ამის შემდეგ სუფთავდება. გასუფთავება აღარაფერს ცვლის ეკრანზე — ყველაფერი
+        უკვე ჩამქრალია. ადრე თითო ვიჯეტს თავისი ცალკე ანიმაცია ჰქონდა (ათობით ტაიმერი ერთდროულად — ლაგი),
+        ფერადი ფონი კი გასუფთავების შემდეგ ცალკე ქრებოდა — ორ ეტაპად, „თავიდან ჩატვირთვის“ შეგრძნებით."""
+        if getattr(screen, "_clearing", False):
+            return
+        cv = getattr(screen, "canvas", None)
+        if isinstance(cv, ScrollArea) and cv.off > 1:
+            screen._clearing = True
+
+            def wait(n=0):
+                if cv.off <= 1 or n > 60:
+                    screen._clearing = False
+                    if cv.off > 1:                       # (ვერ ავიდა — მაშინვე, ანიმაციის გარეშე)
+                        cv.yview_moveto(0)
+                    self._smooth_clear(screen, then)
+                else:
+                    self.after(16, lambda: wait(n + 1))
+            cv.scroll_to(0)
+            wait()
+            return
+        items = []                                   # (ვიჯეტი, ოფცია, საბოლოო ფერი)
+
+        def add(w, o, dst):
+            items.append((w, o, dst))
+
+        def walk(w):
+            for c in w.winfo_children():
+                try:
+                    if isinstance(c, tk.Entry):
+                        if c.get():
+                            add(c, "fg", WHITE_OR(c))
+                        if _hexc(c, c.cget("bg")) != "#FFFFFF" and str(c.cget("state")) == "normal":
+                            add(c, "bg", "#FFFFFF")
+                    elif isinstance(c, tk.Text) and c.get("1.0", "end").strip():
+                        add(c, "fg", c.cget("bg"))
+                except tk.TclError:
+                    pass
+                walk(c)
+
+        def WHITE_OR(c):
+            return "#FFFFFF" if str(c.cget("state")) == "normal" else c.cget("bg")
+        try:
+            walk(screen)
+            chips = list(getattr(screen, "chips", {}).values()) + list(getattr(screen, "schips", {}).values())
+            recs = list(getattr(screen, "files", []))
+            for sl in getattr(screen, "slots", []):
+                chips += list(sl.chips.values()); recs += list(sl.files)
+            for c in chips:
+                if c.cget("text"):
+                    add(c, "fg", CARD); add(c, "bg", CARD)
+            for name in ("preview", "addressee", "cond_info", "rep_info", "dl_info"):
+                w = getattr(screen, name, None)
+                if isinstance(w, tk.Label) and w.cget("text") not in ("", "—"):
+                    add(w, "fg", w.cget("bg"))
+            for r in recs:
+                stack = [r["row"]]
+                while stack:
+                    w = stack.pop(); stack += w.winfo_children()
+                    if isinstance(w, RButton):
+                        add(w, "bg", CARD); add(w, "fg", CARD)
+                    elif isinstance(w, tk.Label):
+                        add(w, "fg", CARD)
+        except tk.TclError:
+            items = []
+        ban = getattr(screen, "banner", None)
+        if isinstance(ban, BottomBanner):
+            ban.hide()                                   # ზოლი ქვემოთ ჩადის — ფერების გაქრობასთან ერთად
+        crop = getattr(screen, "crop_side", None)
+        if crop is not None:
+            crop.hide()
+        for sl in getattr(screen, "slots", []):
+            sl.crop.hide()
+        if not items:
+            then()
+            return
+        orig, tracks = [], []
+        for w, o, dst in items:                          # ვიჯეტი, რომელსაც ეს ოფცია არ აქვს, გამოიტოვება
+            try:
+                val = w.cget(o)
+                stepped = isinstance(w, RButton) or (o == "fg" and getattr(w, "_gname", None))
+                tracks.append((w, o, _hexc(w, val), _hexc(w, dst), stepped))
+                orig.append((w, o, val, dst))
+            except (tk.TclError, ValueError):
+                pass
+        if not tracks:
+            then()
+            return
+        screen._clearing = True
+        for w, o, *_ in tracks:                          # სხვა (ძველი) ანიმაციები ამ ოფციებზე ჩერდება
+            w.__dict__.setdefault("_anims", {})[o] = None
+        t0 = time.perf_counter()
+
+        def frame():
+            t = min(1.0, (time.perf_counter() - t0) * 1000 / self.CLEAR_MS)
+            e = t * t * (3 - 2 * t)
+            cfg = {}
+            for w, o, c0, c1, stepped in tracks:
+                ee = round(e * 6) / 6 if stepped else e
+                cfg.setdefault(w, {})[o] = _mix(c0, c1, ee)
+            for w, kw in cfg.items():
+                try:
+                    w.configure(**kw)
+                except tk.TclError:
+                    pass
+            try:
+                self.update_idletasks()
+            except tk.TclError:
+                return
+            if t < 1:
+                self.after(16, frame)
+            else:
+                finish()
+
+        def finish():
+            screen._clearing = False
+            try:
+                then()
+            except Exception:
+                log_error(traceback.format_exc())
+            for w, o, val, dst in orig:                  # ცარიელ ველებს ტექსტის ჩვეული ფერი უბრუნდება
+                try:
+                    if w.winfo_exists() and o == "fg" and isinstance(w, (tk.Entry, tk.Text, tk.Label)) \
+                            and not isinstance(w, RButton) and w not in chips:
+                        w.configure(fg=val)
+                except tk.TclError:
+                    pass
+        frame()
+
+    UNDO_SEC = 10
+
+    def _offer_undo(self, screen, snap):
+        """„↺ ახალი ქეისის“ შემდეგ ქვედა ზოლში 10 წამით: „დაბრუნება“ — შემთხვევით გასუფთავებული ქეისი
+        (ფაილები, მათი ტიპები, ხელით შეცვლილი ველები, საფასური) ბრუნდება. ცარიელ ქეისზე არ ჩნდება."""
+        old = getattr(screen, "_undo_btn", None)
+        if old is not None:
+            try:
+                old.destroy()
+            except tk.TclError:
+                pass
+            screen._undo_btn = None
+        has = snap.get("files") or any(x["files"] for x in snap.get("slots", []))
+        if not has:
+            return
+        bot = screen.status.master
+        left = [self.UNDO_SEC]
+
+        def restore():
+            kill()
+            screen._restore_case(snap)
+            screen.status.configure(text="ქეისი დაბრუნდა — ფაილები ხელახლა მუშავდება…")
+
+        # ღილაკი რბილად ჩნდება (ზოლის ფერიდან) და ვადის გასვლისას ასევე რბილად ქრება
+        btn = self._btn(bot, f"დაბრუნება ({left[0]})", restore, bg=CARD, active="#D5DCE6", fg=CARD,
+                        padx=12, pady=6, icon="undo")
+        btn.pack(side="right", padx=(0, 4), pady=10)
+        screen._undo_btn = btn
+        animate(btn, {"bg": "#E6EBF2", "fg": NAVY}, 360)
+
+        def kill(soft=False):
+            if getattr(screen, "_undo_btn", None) is btn:
+                screen._undo_btn = None
+
+            def gone():
+                try:
+                    btn.destroy()
+                except tk.TclError:
+                    pass
+            if soft:
+                animate(btn, {"bg": CARD, "fg": CARD}, 300, done=gone)
+            else:
+                gone()
+
+        def tick():
+            if getattr(screen, "_undo_btn", None) is not btn:
+                return
+            if left[0] <= 0:
+                kill(soft=True)
+                return
+            btn.configure(text=f"დაბრუნება ({left[0]})")
+            left[0] -= 1
+            self.after(1000, tick)
+        tick()
+
+    def _banner(self, parent, before):
+        """გაფრთხილებების ყვითელი ზოლი — სამივე ეკრანზე ერთნაირი (ფერი, შრიფტი, ადგილი: სამუშაო არის
+        ქვედა ნაწილი, გადახვევის არის ქვემოთ — `before` არის ScrollArea). ყოველი სტრიქონი ცალკეა — ⚠ ხატულად."""
+        return BottomBanner(parent, self.f["base"], parent.cget("bg"), before)
+
+    def _status_label(self, bot, text):
+        """ქვედა ზოლის სტატუსი. ადრე გრძელი ტექსტი (მაგ. „შენახულია: C:\…\წერილი.docx“) მთელ სიგანეს
+        ითხოვდა და მარჯვნივ მდგარ ღილაკებს ავიწროებდა — „docflow-ის ნახვა“ ღილაკში ვეღარ ეტეოდა. ახლა
+        სტატუსი მხოლოდ დარჩენილ ადგილს იკავებს (width=1) და საჭიროებისას მეორე სტრიქონზე გადადის."""
+        # v36: ქვედა ზოლი სამივე ეკრანზე სუფთაა — სტატუსის ტექსტი აღარ ჩანს (ვიჯეტი რჩება, რომ კოდი,
+        # რომელიც მას წერს, არ შეიცვალოს, მაგრამ ზოლში არ იდება). მომხმარებელს ზედმეტი წარწერები არ უნდა.
+        lb = tk.Label(bot, text=text, bg=CARD, fg=MUTED, font=self.f["small"], anchor="w", justify="left", width=1)
+        return lb
+
+    def _menubtn(self, parent, text, **kw):
+        """ჩამოსაშლელი მენიუს ღილაკი (ადრე tk.Menubutton) — იგივე RButton, menu=… configure-ით."""
+        kw.setdefault("bg", "#2C4D78")
+        kw.setdefault("fg", "white")
+        kw.setdefault("activebackground", "#36598A")
+        kw.setdefault("font", self.f["base"])
+        return RButton(parent, text=text, **kw)
+
+    def _fee_btn(self, parent, text, var, value, cmd, pady):
+        """საფასურის ასარჩევი ღილაკი (ადრე tk.Radiobutton: Windows-ზე კუთხეებთან „კანტი“ ჩანდა)."""
+        return RButton(parent, text=text, variable=var, value=value, command=cmd, width=14, pady=pady, padx=6,
+                       font=self.f["fee"], bg=FEE_BG, fg=TEXT, selectcolor=FEE_SEL, activebackground="#DDE5F0",
+                       radius=10)
+
+    def _card(self, parent, title, color):
+        outer = tk.Frame(parent, bg=BORDER)
+        inner = tk.Frame(outer, bg=CARD)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        stripe = tk.Frame(inner, bg=color, height=5); stripe.pack(fill="x")
+        # ბარათი მომრგვალებულია (ფილების მსგავსად): ჩარჩო, შიგთავსი, ზედა კუთხეებში — ფერადი ზოლი
+        outer._round_r, outer._rc_inner, outer._rc_in = 10, inner, {"nw": stripe, "ne": stripe}
+        hdr = tk.Frame(inner, bg=CARD); hdr.pack(fill="x", padx=14, pady=(8, 0))
+        title_lbl = tk.Label(hdr, text=title, bg=CARD, fg=color, font=self.f["h2"])
+        title_lbl.pack(side="left")
+        body = tk.Frame(inner, bg=CARD)
+        body.pack(fill="both", expand=True, padx=14, pady=(2, 12))
+        return outer, body, hdr
+
+    def _build(self):
+        # ---------- header
+        self.order_root = tk.Frame(self, bg=BG)
+        head = tk.Frame(self.order_root, bg=NAVY, height=60); head.pack(fill="x")
+        self._btn(head, "⌂  მთავარი", self.show_home, bg="#2C4D78", active="#36598A",
+                  padx=12, pady=6).pack(side="left", padx=(14, 0), pady=12)
+        self._stage_head(head, "order")
+        self._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", icon="reset",
+                  padx=12, pady=6).pack(side="right", padx=(6, 18), pady=12)
+        mb = self._menubtn(head, "ბრძანების შაბლონი  ▾", padx=12, pady=6, icon="template")
+        self.template_menu(mb, ["order"])
+        mb.pack(side="right", pady=12)
+
+        # ---------- bottom bar
+        bot = tk.Frame(self.order_root, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        bot.pack(side="bottom", fill="x")
+        self.status = self._status_label(bot, "")
+        self.btn_gen = self._btn(bot, "ბრძანების შექმნა", self.generate, bg=GREEN, active=GREEN_D,
+                                 font=self.f["btn"], padx=26, pady=10)
+        self.btn_gen.pack(side="right", padx=16, pady=10)
+
+        body = tk.Frame(self.order_root, bg=BG); body.pack(fill="both", expand=True, padx=14, pady=12)
+
+        # ---------- left: documents
+        left = tk.Frame(body, bg=BG, width=350); left.pack(side="left", fill="y"); left.pack_propagate(False)
+        c, b, _ = self._card(left, "დოკუმენტები", BLUE)
+        c.pack(fill="both", expand=True)
+        self.drop = tk.Label(b, text=drop_text("ხელშეკრულება, ამონაწერები, თავფურცელი, წერილი, მინდობილობა"),
+                             bg="#EAF1FD", fg=BLUE, font=self.f["base"], cursor="hand2", wraplength=290,
+                             highlightthickness=2, highlightbackground="#9DBCF0", pady=16)
+        self.drop.pack(fill="x", pady=(6, 8))
+        self.drop.bind("<Button-1>", lambda e: self.add_files())
+        self.flist = tk.Frame(b, bg=CARD); self.flist.pack(fill="both", expand=True)
+        if TkinterDnD:
+            for w in (self.drop, self.flist, left):
+                try:
+                    w.drop_target_register(DND_FILES); w.dnd_bind("<<Drop>>", self._on_drop)
+                except Exception:
+                    pass
+        self.docs_foot = DocsFooter(b, self, lambda: [f["path"] for f in self.files], BLUE)
+        self.docs_foot.pack(fill="x")
+        # v43: „დამუშავება ▶“ ღილაკი მოხსნილია — დამუშავება ფაილების დამატებისას ავტომატურად იწყება (სხვა ეკრანებზეც
+        # ასეა). ობიექტი რჩება (ეკრანზე არ ჩანს), რომ process()-ის „მუშავდება…“ მდგომარეობის კოდი არ შეიცვალოს.
+        self.btn_proc = self._btn(b, "დამუშავება  ▶", self.process, font=self.f["btn"], pady=9)
+        # დამუშავების ჟურნალი (OCR: …) ეკრანზე აღარ ჩანს (v36 — მინიმალისტური ინტერფეისი); ჩანაწერები რჩება
+        self.log = tk.Text(b, height=5, wrap="word", bg="#F7F9FC", fg=MUTED, relief="flat", font=self.f["tiny"],
+                           bd=0, padx=8, pady=6)
+
+        # ---------- right: scrollable form
+        right = tk.Frame(body, bg=BG); right.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        self.canvas = cv = ScrollArea(right, BG)
+        cv.pack(fill="both", expand=True)
+        self.form = cv.inner
+        self.scrollables.append(cv)
+
+        F = self.form
+        F.columnconfigure(0, weight=1, uniform="c"); F.columnconfigure(1, weight=1, uniform="c")
+        # გაფრთხილებები — ქვემოთ (BottomBanner)
+        self.banner = self._banner(right, cv)
+        # fee
+        self._build_fee(F).grid(row=1, column=0, columnspan=2, sticky="we", pady=(0, 10))
+        # groups
+        self.vars, self.entries, self.chips, self.tips = {}, {}, {}, {}
+        g = self._group(F, "contract"); g.grid(row=2, column=0, sticky="nsew", padx=(0, 5), pady=(0, 10))
+        g = self._group(F, "property"); g.grid(row=2, column=1, sticky="nsew", padx=(5, 0), pady=(0, 10))
+        g = self._group(F, "app"); g.grid(row=3, column=0, sticky="nsew", padx=(0, 5), pady=(0, 10))
+        col = tk.Frame(F, bg=BG); col.grid(row=3, column=1, sticky="nsew", padx=(5, 0), pady=(0, 10))
+        self._group(col, "registry").pack(fill="x")
+        self._build_point2(col).pack(fill="x", pady=(10, 0))
+        self._build_persons(F).grid(row=4, column=0, columnspan=2, sticky="we", pady=(0, 10))
+        self.reset_form()
+
+    def _build_fee(self, parent):
+        c, b, hdr = self._card(parent, "საფასური", NAVY)
+        self.fee_warn = tk.Label(hdr, text="", bg=CARD, fg="#B42318", font=self.f["smallb"])
+        self.fee_warn.pack(side="left", padx=10)
+        self.fee = tk.StringVar(value="")
+        row = tk.Frame(b, bg=CARD); row.pack(fill="x", pady=(6, 0))
+        for letter, label in render.FEES:
+            rb = self._fee_btn(row, f"{label}\n„{letter}“ ქვეპუნქტი", self.fee, letter, self._fee_changed, 8)
+            rb.pack(side="left", padx=(0, 10), expand=True, fill="x")
+        return c
+
+    def _fee_changed(self):
+        self.fee_warn.configure(text="")
+
+    def _group(self, parent, key):
+        title, color, fields = GROUPS[key]
+        c, b, _ = self._card(parent, title, color)
+        for k, label, width in fields:
+            tk.Label(b, text=label, bg=CARD, fg=MUTED, font=self.f["small"]).pack(anchor="w", pady=(8, 1))
+            row = tk.Frame(b, bg=CARD); row.pack(fill="x")
+            v = tk.StringVar()
+            if k == "oblig_num":
+                e = ttk.Combobox(row, textvariable=v, width=width, font=self.f["entry"], style="empty.TCombobox")
+            else:
+                e = tk.Entry(row, textvariable=v, width=width, font=self.f["entry"], relief="flat", bd=0,
+                             highlightthickness=1, highlightbackground=BORDER, highlightcolor=BLUE, fg=TEXT)
+            chip = tk.Label(row, text="", font=self.f["smallb"], padx=7, pady=2, bg=CARD)
+            if k == "address":          # გრძელი ტექსტი — ველი მთელ სიგანეზე
+                # v39: ლექსიკონის ხატულა — სტატუსის მარჯვნივ (ველი | სტატუსი | ხატულა); ადრე ველსა და სტატუსს შორის იდგა
+                self._lex_slot(row, self)
+                chip.pack(side="right")
+                e.pack(side="left", ipady=4, padx=(0, 8), fill="x", expand=True)
+            else:
+                e.pack(side="left", ipady=4, padx=(0, 8))
+                chip.pack(side="left")
+            self.tips[k] = Tooltip(chip)
+            v.trace_add("write", lambda *a, kk=k: self._edited(kk))
+            self.vars[k], self.entries[k], self.chips[k] = v, e, chip
+            if k == "address":
+                v.trace_add("write", lambda *a: self._lex_soon(self))
+                e.bind("<FocusOut>", lambda ev: self._lex_check(self), add="+")
+            if k == "contract_date":
+                self.crop_side = SideCrop(b, row)          # ხელნაწერი თარიღის სურათი — ველის გვერდით
+        return c
+
+    def _build_point2(self, parent):
+        c, b, _ = self._card(parent, "მე-2 პუნქტი  —  მისასვლელის პირობა", "#C2417A")
+        self.cond_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(b, text="ხელშეკრულებაში არის მისასვლელის პირობა", variable=self.cond_var,
+                       bg=CARD, activebackground=CARD, font=self.f["base"], anchor="w", highlightthickness=0,
+                       command=self._cond_toggle).pack(anchor="w", pady=(6, 2))
+        row = tk.Frame(b, bg=CARD); row.pack(fill="x")
+        tk.Label(row, text="მისასვლელი ნაკვეთის ს.კ.:", bg=CARD, fg=MUTED, font=self.f["small"]).pack(side="left")
+        self.cond_code = tk.StringVar()
+        self.cond_entry = tk.Entry(row, textvariable=self.cond_code, width=FIELD_W, font=self.f["entry"], relief="flat",
+                                   highlightthickness=1, highlightbackground=BORDER, highlightcolor=BLUE)
+        self.cond_entry.pack(side="left", padx=6, ipady=3)
+        self.cond_info = tk.Label(b, text="", bg=CARD, fg=MUTED, font=self.f["small"], wraplength=420, justify="left")
+        self.cond_info.pack(anchor="w", pady=(4, 0))
+        return c
+
+    def _cond_toggle(self):
+        self.cond_entry.configure(state="normal" if self.cond_var.get() else "disabled")
+
+    def _build_persons(self, parent):
+        c, b, _ = self._card(parent, "განმცხადებელი / მესაკუთრეები / წარმომადგენელი", "#D9822B")
+        tk.Label(b, text="სახელი გვარი ; პირადი ნომერი — თითო ხაზზე", bg=CARD, fg=MUTED,
+                 font=self.f["small"]).pack(anchor="w", pady=(6, 2))
+        self.persons = tk.Text(b, height=3, font=self.f["entry"], relief="flat", highlightthickness=1, padx=6, pady=4,
+                               highlightbackground=BORDER, highlightcolor=BLUE, wrap="none",
+                               undo=True, maxundo=-1, autoseparators=True)
+        self.persons.pack(fill="x")
+        self.persons.bind("<<Modified>>", self._persons_mod)
+        self.rep_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(b, text="საქმეს ჰყავს წარმომადგენელი (მინდობილი პირი)", variable=self.rep_var,
+                       bg=CARD, activebackground=CARD, highlightthickness=0, command=self._rep_toggle).pack(anchor="w", pady=(8, 0))
+        self.rep_frame = tk.Frame(b, bg=CARD); self.rep_frame.pack(anchor="w", pady=(2, 0))
+        tk.Label(self.rep_frame, text="სახელი გვარი:", bg=CARD, fg=MUTED, font=self.f["small"]).pack(side="left")
+        self.rep_name = tk.StringVar(); self.rep_pn = tk.StringVar()
+        for var, w in ((self.rep_name, 26), (self.rep_pn, 14)):
+            if var is self.rep_pn:
+                tk.Label(self.rep_frame, text="პირადი ნომერი:", bg=CARD, fg=MUTED, font=self.f["small"]).pack(side="left", padx=(8, 0))
+            tk.Entry(self.rep_frame, textvariable=var, width=w, font=self.f["entry"], relief="flat", highlightthickness=1,
+                     highlightbackground=BORDER, highlightcolor=BLUE).pack(side="left", padx=6, ipady=3)
+            var.trace_add("write", lambda *a: self._preview())
+        self.rep_entries = [w for w in self.rep_frame.winfo_children() if isinstance(w, tk.Entry)]
+        self.rep_cands = ttk.Combobox(self.rep_frame, width=32, state="readonly")
+        self.rep_cands.bind("<<ComboboxSelected>>", self._rep_pick)
+        self.rep_info = tk.Label(b, text="", bg=CARD, fg=MUTED, font=self.f["small"], justify="left", anchor="w")
+        self.rep_crop = tk.Label(b, bg=CARD, bd=0, highlightthickness=1, highlightbackground=BORDER)
+        self._rep_img = None
+        self.preview = tk.Label(b, text="", bg="#F2F6FD", fg=NAVY, wraplength=900, justify="left", anchor="w",
+                                font=self.f["base"], padx=10, pady=6)
+        self.preview.pack(fill="x", pady=(10, 0))
+        return c
+
+    def _legend(self, parent):
+        f = tk.Frame(parent, bg=BG)
+        for k, t in (("ok", "✔ დადასტურდა რამდენიმე დოკუმენტით"), ("single", "⚠ ერთი წყარო — გადახედეთ"),
+                     ("conflict", "⚠ დოკუმენტები არ ემთხვევა"), ("missing", "✖ ვერ მოიძებნა — შეავსეთ"),
+                     ("manual", "✎ შეცვლილია ხელით")):
+            tk.Label(f, text=" " + t + " ", bg=ST[k][1], fg=ST[k][2], font=self.f["tiny"], padx=4, pady=2).pack(side="left", padx=(0, 6))
+        tk.Label(f, text="   (მიიტანეთ მაუსი ნიშანზე — ნახავთ, რომელი დოკუმენტიდანაა)", bg=BG, fg=MUTED,
+                 font=self.f["tiny"]).pack(side="left")
+        return f
+
+    # ------------------------------------------------------------ მთავარი ეკრანი
+    def _build_home(self):
+        """კონფიგურაციის მოხსნის სამი ეტაპი — თანმიმდევრობით, მარცხნიდან მარჯვნივ."""
+        self.home = h = tk.Frame(self, bg=BG)
+        head = tk.Frame(h, bg=NAVY); head.pack(fill="x")
+        tk.Label(head, text="გენერაცია", bg=NAVY, fg="white", font=self.f["h1"]).pack(side="left", padx=(20, 12), pady=14)
+        self._btn(head, "ბრუნვების ლექსიკონი", self.open_lexicon, bg="#2C4D78", active="#36598A",
+                  padx=12, pady=6, icon="book").pack(side="right", padx=18, pady=12)
+        mid = tk.Frame(h, bg=BG); mid.pack(expand=True)
+        # თემატიკა/ადრესატი — სიტყვების ნაცვლად ხატულებით (📝 თემა, 🏛 დაწესებულება, 👤 განმცხადებელი);
+        # ხატულაზე მაუსის მიტანისას ჩანს მინიშნება
+        tiles = [STAGES[k] + (cmd,) for k, cmd in (("letter", self.show_letter), ("order", self.show_order),
+                                                    ("send", self.show_send))]
+        for icon, title, topic, addressee, color, cmd in tiles:
+            def build(t, icon=icon, title=title, topic=topic, addressee=addressee, color=color, cmd=cmd):
+                tk.Frame(t, bg=color, height=8).pack(fill="x")
+                # ხატულები — ხაზოვანი სურათები (icons.py), არა ემოჯი: ყველა ერთი ზომის და სისქისაა
+                tk.Label(t, image=icons.icon(self, icon, 52, color), bg=CARD).pack(pady=(20, 0))
+                tk.Label(t, text=title, bg=CARD, fg=color, font=(self.f["h1"][0], 19, "bold")).pack(pady=(8, 12))
+                info = tk.Frame(t, bg=CARD); info.pack(fill="x", padx=24)
+                # პატარა ტექსტი ყველგან ერთნაირად ნაცრისფერია (თემაც და ადრესატიც)
+                rows = [("📝", "თემატიკა", topic)]
+                if addressee:
+                    rows.append((addressee[0], "ადრესატი", addressee[1]))
+                for i, (ic, tip, val) in enumerate(rows):
+                    if i:
+                        tk.Frame(info, bg=BORDER, height=1).pack(fill="x", pady=8)
+                    r = tk.Frame(info, bg=CARD); r.pack(fill="x", pady=(4, 0))
+                    il = tk.Label(r, image=icons.icon(self, ic, 20, color), bg=CARD)
+                    il.pack(side="left", anchor="n", pady=(1, 0))
+                    Tooltip(il).text = tip
+                    tk.Label(r, text=val, bg=CARD, fg=MUTED, font=self.f["small"], anchor="w", justify="left",
+                             wraplength=262).pack(side="left", fill="x", expand=True, padx=(8, 0))
+                b = self._btn(t, "გახსნა  ▶", cmd, bg=color, active=_mix(color, "#000000", 0.12),
+                              font=self.f["btn"], padx=30, pady=8)
+                b.pack(side="bottom", pady=22)
+            self._lift_tile(mid, 360, 400, build, color, cmd, bg=BG, lift=6).pack(side="left", padx=10, pady=20)
+        tk.Label(h, text="ყველაფერი თქვენს კომპიუტერზე მუშავდება — ფაილები ინტერნეტში არ იგზავნება.",
+                 bg=BG, fg=MUTED, font=self.f["small"]).pack(side="bottom", pady=12)
+
+    def _stage_head(self, head, key):
+        """ეკრანის სათაური — იგივე, რაც ფილაზე: ფერადი ხატულა, სათაური, ქვემოთ 📝 თემა და ადრესატი
+        (პატარა, ნაცრისფერი). სათაურის ქვეშ — ფილის ფერის ზოლი."""
+        icon, title, topic, addressee, color = STAGES[key]
+        f = self.f
+        badge = tk.Label(head, image=icons.icon(self, icon, 22, "#FFFFFF"), bg=color, padx=8, pady=8)
+        badge._round_r = 8                       # მომრგვალებული ფერადი კვადრატი (Rounder)
+        badge.pack(side="left", padx=(18, 10), pady=10)
+        tk.Label(head, text=title, bg=NAVY, fg="white", font=f["h1"]).pack(side="left", padx=(0, 16))
+        info = tk.Frame(head, bg=NAVY); info.pack(side="left", pady=6)
+        rows = [("📝", "თემატიკა", topic)] + ([(addressee[0], "ადრესატი", addressee[1])] if addressee else [])
+        for ic, tip, val in rows:
+            r = tk.Frame(info, bg=NAVY); r.pack(anchor="w")
+            il = tk.Label(r, image=icons.icon(self, ic, 14, "#AFC3DD"), bg=NAVY); il.pack(side="left")
+            Tooltip(il).text = tip
+            tk.Label(r, text=val, bg=NAVY, fg="#AFC3DD", font=f["small"]).pack(side="left", padx=(4, 0))
+        band = self._stage_nav(head.master, key, after=head)
+        tk.Frame(head.master, bg=color, height=3).pack(fill="x", after=band)
+
+    # ------------------------------------------------------------ ეტაპების ზოლი (ფილების მცირე ვერსია)
+    NAV_ORDER = ("letter", "order", "send")
+
+    def _stage_nav(self, parent, key, after):
+        """ეტაპების მენიუ: სამი ეტაპის მცირე ფილა (იგივე ვიზუალი, რაც მთავარ ეკრანზე — ფერადი ზოლი
+        ზემოთ, ხატულა, ფერადი სათაური, ნაცრისფერი განმარტება). მიმდინარე ეტაპი — მთლიანად თავის ფერში.
+        ზოლი მუქია (სათაურის გაგრძელება), რომ მენიუდ იკითხებოდეს და დოკუმენტების ველებში არ აირიოს.
+        ეკრანები არ იშლება — გადასვლისას არაფერი იკარგება, დამუშავება ფონურად გრძელდება."""
+        f = self.f
+        band = tk.Frame(parent, bg=NAV_BAND); band.pack(fill="x", after=after)
+        row = tk.Frame(band, bg=NAV_BAND); row.pack(padx=12, pady=(2, 6), anchor="w")
+        cmds = {"letter": self.show_letter, "order": self.show_order, "send": self.show_send}
+        for k in self.NAV_ORDER:
+            icon, title, topic, _addr, color = STAGES[k]
+            cur = k == key
+
+            def build(t, icon=icon, title=title, topic=topic, color=color, cur=cur):
+                bg = color if cur else CARD
+                t.configure(bg=bg)
+                tk.Frame(t, bg=_mix(color, "#000000", 0.25) if cur else color, height=4).pack(fill="x")
+                r = tk.Frame(t, bg=bg); r.pack(fill="both", expand=True, padx=(10, 8))
+                tk.Label(r, image=icons.icon(self, icon, 22, "#FFFFFF" if cur else color), bg=bg).pack(side="left", padx=(2, 10))
+                tx = tk.Frame(r, bg=bg); tx.pack(side="left", fill="x", expand=True)
+                tk.Label(tx, text=title, bg=bg, fg="white" if cur else color,
+                         font=(f["base"][0], f["base"][1], "bold"), anchor="w").pack(anchor="w", pady=(2, 0))
+                tk.Label(tx, text=topic, bg=bg, fg="#F1F4FA" if cur else MUTED, font=f["tiny"], anchor="w").pack(anchor="w")
+            holder = self._lift_tile(row, 350, 52, build, color, None if cur else cmds[k], bg=NAV_BAND, lift=3,
+                                     selected=cur)
+            holder.pack(side="left", padx=(0, 6))
+        return band
+
+    def _lift_tile(self, parent, w, h, build, color, cmd, bg=BG, lift=4, selected=False):
+        """ფილა „სივრცული“ ქცევით: მაუსის მიტანისას ამოიწევა (ზემოთ გადაადგილდება), ქვეშ ჩრდილი
+        მუქდება და ჩარჩო ფილის ფერს იღებს; დაჭერისას ოდნავ „ჩაიწევა“. გამოიყენება მთავარი ეკრანის
+        ფილებზე და ეკრანების მენიუში — ორივე ერთნაირად იქცევა (ვიზუალური კავშირი)."""
+        holder = tk.Frame(parent, bg=bg, width=w + 9, height=h + lift + 8)
+        holder.pack_propagate(False)
+        shadow = tk.Frame(holder, bg=_mix(bg, "#000000", 0.12))
+        outer = tk.Frame(holder, bg=color if selected else BORDER, cursor="arrow" if cmd is None else "hand2")
+        inner = tk.Frame(outer, bg=CARD); inner.pack(fill="both", expand=True, padx=1, pady=1)
+        inner.pack_propagate(False)
+        build(inner)
+        # მომრგვალებული კუთხეები (Rounder): ფილა, ჩრდილი; ზედა კუთხეებში — ფერადი ზოლის ფერი
+        rad = 12 if h > 100 else 8
+        outer._round_r, outer._rc_inner = rad, inner
+        kids = inner.winfo_children()
+        if kids and isinstance(kids[0], tk.Frame):
+            outer._rc_in = {"nw": kids[0], "ne": kids[0]}
+        outer._rc_outside = {"se": shadow}
+        shadow._round_r = rad
+        st = {"on": False}
+
+        def place(mode):
+            up = {"rest": 0, "hover": lift, "press": max(1, lift // 3)}[mode] if cmd else 0
+            outer.place(x=2, y=lift - up, width=w + 2, height=h + 2)
+            shadow.place(x=4 + up // 2, y=lift + 2 + up, width=w + 2, height=h + 2)
+            shadow.configure(bg=_mix(bg, "#000000", 0.12 + 0.10 * (up > 0)))
+            if cmd:
+                outer.configure(bg=color if mode != "rest" else BORDER)
+            outer.lift()
+            try:
+                self.rounder.relift(outer)
+                self.rounder._paint(outer); self.rounder._paint(shadow)
+            except AttributeError:
+                pass
+        place("rest")
+        if cmd is None:
+            return holder
+
+        def walk(x):
+            yield x
+            for ch in x.winfo_children():
+                yield from walk(ch)
+
+        def inside():
+            # კოორდინატები საკმარისი არ არის: ეკრანები ერთმანეთზეა დადებული და დაფარული ეკრანის ფილაც
+            # „მაუსის ქვეშ“ იქნებოდა — ამოწეული დარჩებოდა. ვამოწმებთ, რომელი ვიჯეტია რეალურად მაუსის ქვეშ.
+            try:
+                w = holder.winfo_containing(*holder.winfo_pointerxy())
+            except (tk.TclError, KeyError):
+                return False
+            while w is not None:
+                if w is holder:
+                    return True
+                w = w.master
+            return False
+
+        def enter(_e=None):
+            if not st["on"]:
+                st["on"] = True; place("hover")
+
+        def leave(_e=None):
+            def chk():
+                if st["on"] and not inside():
+                    st["on"] = False; place("rest")
+            holder.after(30, chk)
+        for x in walk(holder):
+            x._no_hover = isinstance(x, (tk.Frame, tk.Label))
+            x.bind("<Enter>", enter, add="+")
+            x.bind("<Leave>", leave, add="+")
+            if not isinstance(x, (tk.Button, RButton)):
+                x.bind("<ButtonPress-1>", lambda e: place("press"), add="+")
+                x.bind("<ButtonRelease-1>", lambda e, c=cmd: (place("hover"), c()), add="+")
+        return holder
+
+    # ------------------------------------------------------------ ღილაკების რეაქცია მაუსზე (ყველგან)
+    def _hover_setup(self):
+        """ყველა ღილაკი (Button, Menubutton, ფასის Radiobutton, დასაწკაპუნებელი Label) მაუსის მიტანისას
+        ფერს იცვლის (ღია ფერი — მუქდება, მუქი — ნათდება), ჩარჩოიანს ჩარჩო უმუქდება, დაჭერისას — კიდევ
+        უფრო. კოდი, რომელიც ღილაკის ფერს თავად ცვლის (მაგ. არჩეული ფასი), არ ფუჭდება: ფერი აღდგება
+        მხოლოდ მაშინ, თუ ის ჯერ კიდევ ჩვენ მიერ დაყენებულია."""
+        for cls in ("Button", "Menubutton", "Radiobutton", "Label"):
+            self.bind_class(cls, "<Enter>", self._hv_in, add="+")
+            self.bind_class(cls, "<Leave>", self._hv_out, add="+")
+            self.bind_class(cls, "<ButtonPress-1>", lambda e: self._hv_set(e.widget, 2), add="+")
+            self.bind_class(cls, "<ButtonRelease-1>", lambda e: self._hv_set(e.widget, 1), add="+")
+
+    def _hv_ok(self, w):
+        try:
+            if getattr(w, "_no_hover", False) or str(w.cget("state")) == "disabled":
+                return False
+            if w.winfo_class() == "Label" and str(w.cget("cursor")) != "hand2":
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _hv_in(self, e):
+        w = e.widget
+        if not self._hv_ok(w) or scrolling():
+            return
+        if not hasattr(w, "_hv"):
+            hl = int(float(str(w.cget("highlightthickness") or 0)))
+            w._hv = {"bg": str(w.cget("bg")), "fg": str(w.cget("fg")),
+                     "hb": str(w.cget("highlightbackground")) if hl else None}
+        self._hv_set(w, 1)
+
+    def _hv_set(self, w, level):
+        d = getattr(w, "_hv", None)
+        if d is None:
+            return
+        try:
+            base = d["bg"]
+            if not base.startswith("#"):
+                base = "#%02X%02X%02X" % tuple(v // 257 for v in w.winfo_rgb(base))
+            light = _lum(base) > 0.75
+            if light:
+                nb = _mix(base, "#000000", 0.06 * level)
+            else:
+                nb = _mix(base, "#FFFFFF", 0.16) if level == 1 else _mix(base, "#000000", 0.12)
+            d["cur"] = nb
+            w.configure(bg=nb)
+            if d["hb"] is not None and d["hb"].startswith("#"):
+                w.configure(highlightbackground=_mix(d["hb"], "#000000", 0.25))
+            if str(w.cget("text")).startswith("✕"):
+                w.configure(fg="#C0392B")
+            self._round_now(w)
+        except Exception:
+            pass
+
+    def _round_now(self, w):
+        """ფერი შეიცვალა — მომრგვალებული კუთხეები ახლავე. ადრე კუთხეები ძველი ფერით რჩებოდა (Rounder-ის
+        <Enter> ფერის შეცვლამდე ეშვება) და ჩასაგდებ ველზე მაუსის მიტანისას კუთხეებში რკალები ჩანდა."""
+        r = getattr(self, "rounder", None)
+        if r is not None:
+            r.touch(w)
+
+    def _hv_out(self, e):
+        w = e.widget
+        d = getattr(w, "_hv", None)
+        if d is None:
+            return
+        try:
+            if str(w.cget("bg")).upper() == str(d.get("cur")).upper():
+                w.configure(bg=d["bg"])
+            if d["hb"] is not None:
+                w.configure(highlightbackground=d["hb"])
+            if str(w.cget("text")).startswith("✕"):
+                w.configure(fg=d["fg"])
+            self._round_now(w)
+        except Exception:
+            pass
+        try:
+            del w._hv
+        except AttributeError:
+            pass
+
+    # ------------------------------------------------------------ ეკრანებს შორის გადასვლა
+    FADE_MS = 200                        # ძველი ეკრანის „ფოტოს“ გაქრობის ხანგრძლივობა
+
+    def _screens(self):
+        return (self.home, self.letter, self.order_root, self.send)
+
+    def _show(self, frame):
+        """ეკრანის გადართვა.
+        v23-მდე: pack_forget()/pack() — Windows ახალ ეკრანს ყოველ ჯერზე თავიდან ალაგებდა რამდენიმე ნაბიჯად.
+        v24: ეკრანები ერთმანეთზე დადებული + „შემოცურება“ — მაგრამ ეკრანის გადაადგილებისას Windows ველებს
+        თავიდან ხატავდა და ისინი წამიერად თეთრდებოდა.
+        ახლა: ოთხივე ეკრანი ერთმანეთზეა დადებული და ყოველთვის დალაგებულია (არაფერი გადაადგილდება).
+        გადართვამდე ვიღებთ მიმდინარე ეკრანის ფოტოს (wincap) და ზუსტად იმავე ადგილას ვაჩენთ ცალკე უჩარჩოო
+        ფანჯარაში — ვიზუალურად არაფერი იცვლება. მის ქვეშ ახალი ეკრანი სრულად იხატება, შემდეგ ფოტო რბილად
+        ქრება (გადადნობა). შუალედური მდგომარეობა (თეთრი ველები, ნახევრად დახატული ეკრანი) აღარ ჩანს.
+        ფოტოს ვერ გადაღებისას (სხვა სისტემა, ჩაკეცილი ფანჯარა) — უბრალოდ წინ ამოწევა."""
+        if hasattr(self, "findbar") and self.findbar.is_open:
+            self.findbar.close()
+        # v26: ეკრანზე მხოლოდ ხილული ეკრანი დგას. v25-ში ოთხივე ერთმანეთზე იდო და ყოველთვის იხატებოდა —
+        # ჩაკეცილი პროგრამის აკეცვისას Windows ოთხივეს თავიდან ხატავდა და ~1 წამი ფანჯარა შავი ჩანდა.
+        # დამალული ეკრანი ეკრანიდან იხსნება (place_forget) — მისი შიგთავსი და განლაგება ხელუხლებელია.
+        frame.place(x=0, y=0, relwidth=1, relheight=1)
+        prev = self.current
+        if prev is frame:
+            return
+        self.current = frame
+        try:                                         # ფოკუსი დამალულ ეკრანის ველში არ უნდა დარჩეს (აკრეფა იქ წავიდოდა)
+            fw = self.focus_get()
+            if fw is not None and prev is not None and str(fw).startswith(str(prev) + "."):
+                self.focus_set()
+        except Exception:
+            pass
+        cover = self._cover_show() if prev is not None else None
+        frame.lift()
+        if cover is None:
+            self._unmap_others()
+            return
+        try:
+            self.update_idletasks()                  # ახალი ეკრანი იხატება ფოტოს ქვეშ
+        except tk.TclError:
+            pass
+        self.after(30, lambda: self._cover_fade(cover, time.perf_counter()))
+
+    def _cover_show(self):
+        if not ud.IS_WIN or self.state() not in ("zoomed", "normal"):
+            return None
+        self._cover_kill()
+        try:
+            import wincap
+            pic = wincap.capture(self)
+        except Exception:
+            log_error(traceback.format_exc())
+            pic = None
+        if pic is None:
+            return None
+        try:
+            buf = io.BytesIO(); pic.save(buf, "PNG")
+            img = tk.PhotoImage(master=self, data=base64.b64encode(buf.getvalue()).decode())
+            # ახალი უჩარჩოო ფანჯარა (არა ძველის ხელახლა ჩვენება: Windows-ზე ხელახლა ჩვენებისას Tk ფოკუსს
+            # გადაიტანდა და პროგრამის სათაურის ზოლი წამიერად „ჩაქრებოდა“). ჯერ სრულიად გამჭვირვალეა,
+            # დაიხატება და მხოლოდ შემდეგ ხდება ხილული — თვითონ გამოჩენაც შეუმჩნეველია.
+            cov = tk.Toplevel(self)
+            cov.overrideredirect(True)
+            cov.attributes("-alpha", 0.0)
+            cov.transient(self)
+            cov.geometry(f"{self.winfo_width()}x{self.winfo_height()}+{self.winfo_rootx()}+{self.winfo_rooty()}")
+            lb = tk.Label(cov, image=img, bd=0, highlightthickness=0, padx=0, pady=0)
+            lb._no_round = True
+            lb.image = img
+            lb.pack()
+            cov.update_idletasks()
+            cov.update()
+            cov.attributes("-alpha", 1.0)
+            cov.update_idletasks()
+            self._cover = cov
+            return cov
+        except Exception:
+            log_error(traceback.format_exc())
+            self._cover_kill()
+            return None
+
+    def _cover_fade(self, cov, t0):
+        try:
+            if not cov.winfo_exists() or getattr(self, "_cover", None) is not cov:
+                return
+            t = min(1.0, (time.perf_counter() - t0) * 1000 / self.FADE_MS)
+            e = t * t * (3 - 2 * t)                  # რბილი დასაწყისი და დასასრული
+            if t >= 1:
+                self._cover_kill()
+                self._unmap_others()
+                return
+            cov.attributes("-alpha", 1.0 - e)
+            self.after(15, lambda: self._cover_fade(cov, t0))
+        except tk.TclError:
+            self._cover_kill()
+            self._unmap_others()
+
+    def _unmap_others(self):
+        for fr in self._screens():
+            if fr is not self.current:
+                try:
+                    fr.place_forget()
+                except tk.TclError:
+                    pass
+
+    def _cover_kill(self):
+        cov = getattr(self, "_cover", None)
+        self._cover = None
+        if cov is not None:
+            try:
+                cov.destroy()
+            except tk.TclError:
+                pass
+
+    def show_home(self):
+        self._show(self.home)
+
+    def show_order(self):
+        self._show(self.order_root)
+
+    def show_letter(self):
+        self._show(self.letter)
+
+    def show_send(self):
+        self._show(self.send)
+
+    def template_menu(self, mb, keys):
+        menu = tk.Menu(mb, tearoff=0, font=self.f["base"])
+        for k in keys:
+            menu.add_command(label=f"რედაქტირება: {ud.TEMPLATES[k][1]}", command=lambda k=k: self.edit_template(k))
+        menu.add_command(label="შაბლონების საქაღალდის გახსნა", command=lambda: ud.open_path(ud.DATA_DIR))
+        menu.add_separator()
+        for k in keys:
+            menu.add_command(label=f"საწყისის აღდგენა: {ud.TEMPLATES[k][1]}…", command=lambda k=k: self.restore_template(k))
+        menu.add_separator()
+        menu.add_command(label="ბრუნვების ლექსიკონი…", command=self.open_lexicon)
+        mb.configure(menu=menu)
+
+    # ------------------------------------------------------------ ბრუნვების ლექსიკონი (v37)
+    def open_lexicon(self, word=None, gen=None):
+        w = getattr(self, "_lexicon_win", None)
+        if w is not None and w.winfo_exists():
+            w.deiconify(); w.lift(); w.focus_force()
+            if word:
+                w.edit(word, gen)
+            return
+        self._lexicon_win = LexiconDialog(self, word, gen)
+
+    def _lexicon_changed(self):
+        """ლექსიკონი შეიცვალა — პირების ცოცხალი გადახედვა მაშინვე ახლდება (მისამართი — შემდეგ დამუშავებაზე)."""
+        for fn in (getattr(self, "_preview", None), getattr(self.send, "_preview", None) if hasattr(self, "send") else None):
+            try:
+                if fn:
+                    fn()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ ხელით შესწორებული ბრუნვა → ლექსიკონი (v38)
+    # ადრე (v37) ველიდან გასვლისას ეკრანის კუთხეში შეტყობინება ჩნდებოდა „დავამატო ლექსიკონში?“. ახლა ველსა და
+    # სტატუსის ნიშანს შორის რბილად ჩნდება პატარა ხატულა (წიგნი); დაჭერით — ფანჯარა, სადაც ჩანს, რა ჩაიწერება
+    # ლექსიკონში, საჭიროებისას სწორდება და „დამატება“ ღილაკით ინახება. ადგილი ხატულისთვის ყოველთვის
+    # დაჯავშნულია — მისი გამოჩენა ველს არ ავიწროებს (განლაგება არ იძვრის).
+    LEX_BG, LEX_FG = "#EAF1FD", BLUE
+
+    def _lex_slot(self, row, owner):
+        b = self._btn(row, "", lambda: self._lex_open(owner), bg=CARD, active="#DCE6F6", fg=CARD,
+                      padx=6, pady=4, icon="book", state="disabled")
+        b.pack(side="right", padx=(6, 0))
+        b._lex_on = False
+        owner.lex_btn = b
+        owner.lex_tip = Tooltip(b)
+        owner.lex_tip.text = ""
+        owner.lex_pairs = []
+        return b
+
+    def _lex_soon(self, owner):
+        """აკრეფისას — მცირე პაუზის შემდეგ (ყოველ ასოზე არა)."""
+        a = getattr(owner, "_lex_after", None)
+        if a:
+            try:
+                self.after_cancel(a)
+            except Exception:
+                pass
+        owner._lex_after = self.after(700, lambda: self._lex_check(owner))
+
+    def _lex_candidates(self, owner):
+        """ავტომატურად ჩაწერილი და ხელით შესწორებული მისამართის შედარება სიტყვა-სიტყვით: სადაც ერთი სიტყვა
+        მეორით შეიცვალა და ის პროგრამამ თავად გადაიყვანა ნათესაობითში (engine.RECENT_GEN) — [(სიტყვა,
+        ახალი ნათესაობითი)]. თუ საწყისი ფორმა უცნობია, მაგრამ სიტყვა ნათესაობითშია („…ის“), საწყისი ფორმა
+        მიახლოებით გამოიცნობა — ფანჯარაში მაინც შესწორდება."""
+        import difflib
+        import lexicon
+        auto = (getattr(owner, "_auto_addr", "") or "").strip()
+        try:
+            cur = owner.vars["address"].get().strip()
+        except Exception:
+            return []
+        if not auto or not cur or auto == cur:
+            return []
+        clean = lambda t: t.strip(",.;:„“\"()").rpartition(".")[2]
+        a, c = auto.split(), cur.split()
+        out = []
+        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, c, autojunk=False).get_opcodes():
+            if op != "replace" or i2 - i1 != j2 - j1:
+                continue
+            for x, y in zip(a[i1:i2], c[j1:j2]):
+                x, y = clean(x), clean(y)
+                if not x or not y or x == y or not re.fullmatch(r"[ა-ჰ][ა-ჰ\-]*", y):
+                    continue
+                nom = engine.RECENT_GEN.get(x)
+                if not nom and re.search(r"(ის|ს)$", x):
+                    nom = re.sub(r"ის$", "ი", x) if x.endswith("ის") else x[:-1]
+                if not nom or lexicon.lookup(nom) == y or (nom, y) in out:
+                    continue
+                out.append((nom, y))
+        return out
+
+    def _lex_check(self, owner):
+        try:
+            b = getattr(owner, "lex_btn", None)
+            if b is None or not b.winfo_exists():
+                return
+            done = self.__dict__.setdefault("_lex_done", set())
+            pairs = [p for p in self._lex_candidates(owner) if p not in done]
+            owner.lex_pairs = pairs
+            if pairs:
+                owner.lex_tip.text = ("ბრუნვა ხელით შეასწორეთ — დავამატო ლექსიკონში?\n" +
+                                      "\n".join(f"„{n}“ → „{g}“" for n, g in pairs))
+                if not b._lex_on:
+                    b._lex_on = True
+                    b.configure(state="normal", icon="book")
+                    animate(b, {"bg": self.LEX_BG, "fg": self.LEX_FG}, 420)
+            else:
+                self._lex_hide(owner)
+        except Exception:
+            log_error(traceback.format_exc())
+
+    def _lex_hide(self, owner, ok=False):
+        b = getattr(owner, "lex_btn", None)
+        if b is None or not b._lex_on:
+            return
+        b._lex_on = False
+        owner.lex_tip.text = ""
+        b.configure(state="disabled") if not ok else None
+        if ok:                                       # დაემატა — წამით მწვანე ნიშანი, შემდეგ რბილად ქრება
+            b.configure(icon="check", bg="#E3F4EA", fg=GREEN)
+            animate(b, {"bg": CARD, "fg": CARD}, 500, delay=900,
+                    done=lambda: (b.configure(state="disabled", icon="book") if not b._lex_on else None))
+        else:
+            animate(b, {"bg": CARD, "fg": CARD}, 320)
+
+    def _lex_open(self, owner):
+        pairs = list(getattr(owner, "lex_pairs", []) or [])
+        if not pairs:
+            return
+        w = getattr(self, "_lexadd_win", None)
+        if w is not None and w.winfo_exists():
+            w.close()
+        self._lexadd_win = LexAddDialog(self, owner, pairs)
+
+    # ------------------------------------------------------------ კოპირება / ჩასმა / Ctrl+Z / Ctrl+Y
+    # Windows-ზე ქართული განლაგებისას Ctrl+C/V/Z არ მუშაობს (ასოები სხვაა) — ამიტომ ღილაკს
+    # ვცნობთ ფიზიკური კოდით, განლაგების მიუხედავად.
+    _VK_WIN = {67: "copy", 86: "paste", 88: "cut", 65: "all", 90: "undo", 89: "redo"}
+    _VK_X11 = {54: "copy", 55: "paste", 53: "cut", 38: "all", 52: "undo", 29: "redo"}
+
+    # ------------------------------------------------------------ მაუსის რგოლი / თაჩპადის ორი თითი
+    def _wheel_setup(self):
+        self._pending_px, self._pending_ev, self._flush_id, self._diag = 0, None, None, 0
+        self.bind_all("<MouseWheel>", self._on_wheel, add="+")
+        self.bind_all("<Shift-MouseWheel>", lambda e: "break", add="+")
+        try:            # Tk 9 (Python 3.14+): ლეპტოპის თაჩპადის ორი თითი ცალკე მოვლენად მოდის
+            self.bind_all("<TouchpadScroll>", self._on_touchpad, add="+")
+            for cls in ("TCombobox", "Text", "Entry", "Canvas", "Frame", "Label", "TScrollbar", "Scrollbar", "Listbox"):
+                self.bind_class(cls, "<TouchpadScroll>", lambda e: None)
+        except tk.TclError:
+            pass
+        self.bind_all("<Button-4>", lambda e: self._scroll_px(e, -60), add="+")
+        self.bind_all("<Button-5>", lambda e: self._scroll_px(e, 60), add="+")
+        # ჩამოსაშლელ სიაზე რგოლი მნიშვნელობას არ უნდა ცვლიდეს — გვერდი გადაიხვიოს
+        for cls in ("TCombobox", "Text", "Entry", "Radiobutton", "Checkbutton", "Button", "Menubutton", "TScrollbar"):
+            self.bind_class(cls, "<MouseWheel>", lambda e: None)
+
+    def _canvas_under(self, e):
+        try:
+            w = self.winfo_containing(e.x_root, e.y_root)
+        except Exception:
+            w = None
+        while w is not None:
+            if w in self.scrollables:
+                return w
+            if isinstance(w, tk.Text) and w is self.log:
+                return w                         # ჟურნალი — თავისი გადახვევა
+            w = w.master
+        return None
+
+    def _diag_log(self, e, kind):
+        if self._diag < 15:          # პირველი რამდენიმე მოვლენა — დიაგნოსტიკისთვის (scroll.log)
+            self._diag += 1
+            try:
+                with open(os.path.join(ud.DATA_DIR, "scroll.log"), "a", encoding="utf-8") as f:
+                    f.write(f"{kind} delta={getattr(e, 'delta', None)} x={e.x_root} y={e.y_root} tk={tk.TkVersion}\n")
+            except Exception:
+                pass
+
+    def _line_px(self):
+        """ერთი „ხაზის“ გადახვევა პიქსელებში — Chrome-ის (და Claude-ის აპის) წესით: რგოლის ერთი ნაბიჯი (delta 120)
+        = Windows-ის „ხაზების რაოდენობა“ (ჩვეულებრივ 3) × 100/3 px = 100 px. settings.json → "scroll_speed"
+        (1.0 = Chrome-ის სიჩქარე) — სურვილისამებრ დასაზუსტებლად."""
+        v = getattr(self, "_line_px_v", None)
+        if v is None:
+            lines = 3
+            if ud.IS_WIN:
+                try:
+                    import ctypes
+                    n = ctypes.c_uint(3)
+                    if ctypes.windll.user32.SystemParametersInfoW(0x0068, 0, ctypes.byref(n), 0):   # SPI_GETWHEELSCROLLLINES
+                        lines = int(n.value)
+                except Exception:
+                    pass
+            if not 1 <= lines <= 20:             # „მთელი გვერდი“ (0xFFFFFFFF) ან 0 — ჩვეულებრივი მნიშვნელობა
+                lines = 3
+            k = self.settings.get("scroll_speed", 1.0)
+            k = float(k) if isinstance(k, (int, float)) and 0.2 <= k <= 3 else 1.0
+            v = self._line_px_v = lines * 100 / 3 * k
+        return v
+
+    def _on_wheel(self, e):
+        # მაუსის რგოლი — delta=±120 (ერთი ნაბიჯი = 3 ხაზი = 100 px, როგორც Chrome-ში), რბილად.
+        # v43: ადრე 70 px + სწრაფ ტრიალზე 2.4-ჯერადი აჩქარება — გადახვევა ზედმეტად სწრაფი იყო
+        self._diag_log(e, "wheel")
+        self._wacc += -e.delta / 120 * self._line_px()
+        px = int(self._wacc)
+        if px:
+            self._wacc -= px
+            self._scroll_px(e, px)
+        return "break"
+
+    def _on_touchpad(self, e):
+        self._diag_log(e, "touchpad")
+        try:
+            dx, dy = (int(v) for v in self.tk.splitlist(self.tk.call("tk::PreciseScrollDeltas", e.delta)))
+        except Exception:
+            return "break"
+        if dy:
+            # თაჩპადი — თითს უშუალოდ მიჰყვება. v43: delta-ს ერთეული რგოლის 1/120 ნაბიჯია → Chrome-ის მსგავსად
+            # 120 ერთეული = 100 px (ადრე ×2 = 240 px — თითქმის 2.5-ჯერ სწრაფი, ზედმეტად „მგრძნობიარე“)
+            self._scroll_px(e, -dy * self._line_px() / 120, smooth=False)
+        return "break"
+
+    def _scroll_px(self, e, px, smooth=True):
+        """გადახვევას ვაგროვებთ და ეკრანზე ~60-ჯერ წამში ვხატავთ — ჩვენება აღარ „იწელება“."""
+        cv = self._canvas_under(e)
+        if cv is None or not cv.winfo_ismapped():
+            return
+        if isinstance(cv, tk.Text):
+            cv.yview_scroll(1 if px > 0 else -1, "units"); return
+        if isinstance(cv, ScrollArea):
+            cv.scroll_by(px, smooth); return
+        if self._pending_ev is not None and self._pending_ev is not cv:
+            self._pending_px = 0
+        self._pending_ev = cv
+        self._pending_px += px
+        if self._flush_id is None:
+            self._flush_id = self.after(16, self._flush_scroll)
+
+    def _flush_scroll(self):
+        self._flush_id = None
+        cv, px = self._pending_ev, self._pending_px
+        self._pending_px = 0
+        if not cv or not px:
+            return
+        top, bottom = cv.yview()
+        if (px < 0 and top <= 0) or (px > 0 and bottom >= 1):
+            return
+        cv.yview_scroll(px, "units")
+        cv.update_idletasks()        # მაშინვე გადავხატოთ
+
+    def _edit_bindings(self):
+        self._wheel_setup()
+        # Ctrl+F — ძებნა (ქართულ განლაგებაზეც: ფიზიკური კოდით), F3 — შემდეგი
+        self.bind_all("<Control-KeyPress>", self._ctrl_find, add="+")
+        self.bind_all("<F3>", lambda e: self.findbar.step(1) if self.findbar.is_open else self.findbar.open())
+        for cls in ("Entry", "TCombobox", "Text"):
+            self.bind_class(cls, "<Control-KeyPress>", self._ctrl_key)
+            self.bind_class(cls, "<Button-3>", self._ctx_menu)
+        # ქართული ასოები Windows 10-ზე (იხ. _fix_key_char): v39 — Tk-ის ჩასმამდე (ადრე შემდეგ ვასწორებდით)
+        if ud.IS_WIN:
+            for cls in ("Entry", "TEntry", "TCombobox", "Text", "Spinbox", "TSpinbox"):
+                _prepend_class_binding(self, cls, "<KeyPress>", _fix_key_char)
+        for v in list(self.vars.values()) + [self.rep_name, self.rep_pn, self.cond_code]:
+            self.hist[str(v)] = History(v)
+
+    def _ctrl_find(self, e):
+        if (e.keysym or "").lower() == "f" or e.keycode == (70 if ud.IS_WIN else 41):
+            self.findbar.open()
+            return "break"
+        return None
+
+    def _action(self, e):
+        ks = (e.keysym or "").lower()
+        latin = {"c": "copy", "v": "paste", "x": "cut", "a": "all", "z": "undo", "y": "redo"}
+        if ks in latin:
+            return latin[ks]
+        return (self._VK_WIN if ud.IS_WIN else self._VK_X11).get(e.keycode)
+
+    def _ctrl_key(self, e):
+        act = self._action(e)
+        if not act:
+            return None
+        self._do(e.widget, act)
+        return "break"
+
+    def _do(self, w, act):
+        if act in ("copy", "paste", "cut"):
+            w.event_generate({"copy": "<<Copy>>", "paste": "<<Paste>>", "cut": "<<Cut>>"}[act])
+        elif act == "all":
+            if isinstance(w, tk.Text):
+                w.tag_add("sel", "1.0", "end-1c")
+            else:
+                w.select_range(0, "end"); w.icursor("end")
+        elif act in ("undo", "redo"):
+            if isinstance(w, tk.Text):
+                try:
+                    w.edit_undo() if act == "undo" else w.edit_redo()
+                except tk.TclError:
+                    pass
+            else:
+                h = self.hist.get(str(w.cget("textvariable")))
+                if h:
+                    h.undo() if act == "undo" else h.redo()
+
+    def _ctx_menu(self, e):
+        w = e.widget
+        try:
+            w.focus_set()
+        except Exception:
+            pass
+        m = tk.Menu(self, tearoff=0, font=self.f["base"])
+        for label, act, key in (("ამოჭრა", "cut", "Ctrl+X"), ("კოპირება", "copy", "Ctrl+C"),
+                                ("ჩასმა", "paste", "Ctrl+V"), (None, None, None),
+                                ("ყველას მონიშვნა", "all", "Ctrl+A"), (None, None, None),
+                                ("დაბრუნება", "undo", "Ctrl+Z"), ("გამეორება", "redo", "Ctrl+Y")):
+            if label is None:
+                m.add_separator()
+            else:
+                m.add_command(label=label, accelerator=key, command=lambda a=act: self._do(w, a))
+        m.tk_popup(e.x_root, e.y_root)
+        return "break"
+
+    def _reset_history(self):
+        for h in self.hist.values():
+            h.reset()
+        try:
+            self.persons.edit_reset()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ files
+    def _on_drop(self, ev):
+        self._add(self.tk.splitlist(ev.data))
+
+    def add_files(self):
+        init = self.settings.get("last_in") or os.path.expanduser("~")
+        paths = filedialog.askopenfilenames(title="აირჩიეთ ქეისის დოკუმენტები", initialdir=init,
+                                            filetypes=[("PDF / DjVu", "*.pdf *.PDF *.djvu *.DJVU *.djv"), ("ყველა ფაილი", "*.*")])
+        if paths:
+            self.settings["last_in"] = os.path.dirname(paths[0]); ud.save_settings(self.settings)
+            self._add(paths)
+
+    def _add(self, paths):
+        have = {path_key(f["path"]) for f in self.files}
+        new = []
+        for p in expand_paths(paths):
+            if path_key(p) not in have:
+                have.add(path_key(p)); new.append(p)
+        if not new:
+            return
+        # ფაილი სიაში მაშინვე ჩნდება („⏳ ამოცნობა…“), ტიპი კი ფონურად დგინდება
+        self._show_added([(p, "pending") for p in new])
+        self.status.configure(text="ფაილების ტიპის დადგენა…")
+        for p in new:
+            def work(p=p):
+                try:
+                    k = engine.classify_path(p)
+                except Exception as e:
+                    k = "other"; self.q.put(("log", f"შეცდომა {os.path.basename(p)}: {e}"))
+                self.q.put(("kind", (p, k)))
+            self.worker.submit(work, priority=0)
+
+    def _show_added(self, items):
+        for p, k in items:
+            row = tk.Frame(self.flist, bg=CARD); row.pack(fill="x", pady=2)
+            rec = {"path": p, "kind": k, "row": row}
+            self._reg_row(p, row)
+            badge = self._menubtn(row, "", bg=KIND_COLOR[k], activebackground=KIND_COLOR[k], font=self.f["tiny"],
+                                  width=13, padx=6, pady=3)
+            m = tk.Menu(badge, tearoff=0, font=self.f["base"])
+            for kk, nm in engine.KINDS.items():
+                m.add_command(label=nm, command=lambda r=rec, kk=kk: (self._set_kind(r, kk), self.schedule_process()))
+            badge.configure(menu=m)
+            badge.pack(side="left")
+            rec["badge"] = badge
+            name = os.path.basename(p)
+            lbl = tk.Label(row, text=" " + (name if len(name) <= 24 else name[:22] + "…"), bg=CARD, fg=TEXT,
+                           font=self.f["small"], anchor="w")
+            lbl.pack(side="left", fill="x", expand=True)
+            Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
+            for w_ in (row, lbl):
+                w_.bind("<Double-Button-1>", lambda e, pp=p: open_file(pp))
+            x = tk.Label(row, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=self.f["base"])
+            x.pack(side="right"); x.bind("<Button-1>", lambda e, r=rec: self._remove(r))
+            self.files.append(rec)
+            self._set_kind(rec, k)
+        self._log(f"დაემატა {len(items)} ფაილი.")
+        self.update_idletasks()
+
+    def _set_kind(self, rec, k):
+        rec["kind"] = k
+        rec["badge"].configure(text=SHORT_KIND[k] + " ▾", bg=KIND_COLOR[k], activebackground=KIND_COLOR[k])
+
+    def _remove(self, rec):
+        rec["row"].destroy()
+        self.files = [f for f in self.files if f is not rec]
+        self.schedule_process()
+
+    def new_case(self):
+        snap = {"files": [(f["path"], f["kind"]) for f in self.files], "fee": self.fee.get(),
+                "manual": {k: v.get() for k, v in self.vars.items() if self.chips[k].cget("text") == "✎ ხელით"}}
+        self._smooth_clear(self, lambda: (self._new_case(), self._offer_undo(self, snap)))
+
+    def _restore_case(self, snap):
+        self._new_case()
+        self._restore_manual = dict(snap["manual"])
+        self.fee.set(snap["fee"])
+        self._show_added(snap["files"])
+        self.schedule_process(150)
+
+    def _new_case(self):
+        self.gen += 1
+        if self._proc_after:                     # ძველი ქეისის დაგეგმილი დამუშავება აღარ გაეშვას
+            self.after_cancel(self._proc_after); self._proc_after = None
+        for f in self.files:
+            f["row"].destroy()
+        self.files = []
+        self.log.delete("1.0", "end")
+        self.reset_form()
+        self.status.configure(text="ახალი ქეისი — დაამატეთ დოკუმენტები.")
+
+    # ------------------------------------------------------------ processing
+    def process(self):
+        if self._proc_after:
+            self.after_cancel(self._proc_after); self._proc_after = None
+        if not self.files:
+            messagebox.showinfo("ბრძანება", "ჯერ დაამატეთ ქეისის დოკუმენტები.")
+            return
+        self.gen += 1
+        gen = self.gen
+        paths = [f["path"] for f in self.files]
+        kinds = {f["path"]: f["kind"] for f in self.files}
+        self.btn_proc.configure(state="disabled", text="მუშავდება…")
+        self.status.configure(text="დოკუმენტები მუშავდება (სკანის წაკითხვას რამდენიმე წამი სჭირდება)…")
+        self._log("დამუშავება დაიწყო…")
+
+        self._jobs += 1
+
+        def work():
+            # ყოველთვის ვაბრუნებთ პასუხს (თუნდაც „skip“) — ადრე მოძველებული დამუშავება უხმოდ წყდებოდა
+            # და ღილაკი „მუშავდება…“ სამუდამოდ გათიშული რჩებოდა (მაგ. ფაილის წაშლის შემდეგ)
+            if gen != self.gen:          # ამასობაში ახალი ფაილები დაემატა — ეს დამუშავება აღარ გვჭირდება
+                self.q.put(("skip", gen)); return
+            try:
+                fld, extra = engine.process(paths, kinds, log=lambda m: self.q.put(("log", m)))
+                self.q.put(("done", (fld, extra, gen)))
+            except Exception:
+                tb = traceback.format_exc(); log_error(tb)
+                self.q.put(("error", (tb, gen)))
+        self.worker.submit(work)
+
+    def _job_finished(self):
+        self._jobs = max(0, self._jobs - 1)
+        if self._jobs == 0:
+            self.btn_proc.configure(state="normal", text="დამუშავება  ▶")
+
+    def schedule_process(self, delay=900):
+        """ავტომატური დამუშავება: ფაილების დამატებიდან ~1 წამში (რამდენიმე ჩაგდება → ერთი დამუშავება)."""
+        if self._proc_after:
+            self.after_cancel(self._proc_after); self._proc_after = None
+        self.gen += 1
+        if any(f["kind"] == "pending" for f in self.files):
+            return                               # ჯერ ყველა ფაილის ტიპი უნდა დადგინდეს
+        if self.files:
+            self.status.configure(text="დამუშავება იწყება…")
+            self._proc_after = self.after(delay, self.process)
+
+    def _poll(self):
+        try:
+            while True:
+                kind, data = self.q.get_nowait()
+                if kind == "log":
+                    self._log(data)
+                elif kind == "added":
+                    self._show_added(data)
+                elif kind == "kind":
+                    p, k = data
+                    for rec in self.files:
+                        if rec["path"] == p and rec["kind"] == "pending":
+                            self._set_kind(rec, k)
+                    self.schedule_process()
+                elif kind == "skip":
+                    self._job_finished()
+                elif kind == "done":
+                    fld, extra, gen = data
+                    self._job_finished()
+                    if gen != self.gen:
+                        continue
+                    self._fill(fld, extra)
+                    self._log("მზადაა.")
+                    self.status.configure(text="მზადაა — გადახედეთ ფერად ველებს, აირჩიეთ საფასური და დააჭირეთ „ბრძანების შექმნა“.")
+                elif kind == "error":
+                    tb, gen = data
+                    self._job_finished()
+                    self._log("შეცდომა:\n" + tb)
+                    if gen == self.gen:
+                        messagebox.showerror("შეცდომა", tb[-800:])
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+    def _log(self, m):
+        self.log.insert("end", m + "\n"); self.log.see("end")
+
+    # ------------------------------------------------------------ form
+    def _set_status(self, k, st, tip=""):
+        n = len(self._sources.get(k, [])) if hasattr(self, "_sources") else 0
+        txt = {"ok": f"✔ {n} წყარო", "single": "⚠ 1 წყარო", "conflict": "⚠ განსხვავება",
+               "missing": "✖ შეავსეთ", "manual": "✎ ხელით", "empty": ""}[st]
+        status_anim(self.entries[k], self.chips[k], st, txt)
+        self.tips[k].text = tip
+
+    def reset_form(self):
+        self._filling = True
+        self._sources = {}
+        for k, v in self.vars.items():
+            v.set("")
+            self._set_status(k, "empty")
+        self.entries["oblig_num"].configure(values=[])
+        self.fee.set(""); self.fee_warn.configure(text="")
+        self.persons.delete("1.0", "end")
+        self.rep_var.set(False); self.rep_name.set(""); self.rep_pn.set("")
+        self.rep_cands.configure(values=[])
+        self.rep_info.configure(text=""); self._rep_img = None; self.rep_crop.configure(image="")
+        for e in self.rep_entries:
+            e.configure(bg="white")
+        self.cond_var.set(False); self.cond_code.set(""); self.cond_info.configure(text="")
+        self._cond_toggle()
+        self.crop_side.hide()
+        self.banner.hide(); self.extra = {}
+        self._filling = False
+        self._rep_toggle()
+        self._reset_history()
+
+    def _fill(self, fld, extra):
+        fee = self.fee.get()
+        manual = {k: v.get() for k, v in self.vars.items() if self.chips[k].cget("text") == "✎ ხელით"}
+        manual.update(self.__dict__.pop("_restore_manual", None) or {})   # „დაბრუნება“ (ახალი ქეისის გაუქმება)
+        self.reset_form()
+        self.fee.set(fee)
+        self._filling = True
+        self.extra = extra
+        for k, f in fld.items():
+            if k not in self.vars:
+                continue
+            self.vars[k].set(fix_symbols(f.best() or ""))
+            if k == "address":
+                self._auto_addr = self.vars[k].get()           # (ლექსიკონი: ხელით შესწორების ამოცნობა)
+            self._sources[k] = f.cands
+            tip = "\n".join(f"{s}:  {v}" for v, s in f.cands) or "ვერცერთ დოკუმენტში ვერ მოიძებნა"
+            self._set_status(k, f.status(), tip)
+        cands = extra.get("oblig_cands") or []
+        self.entries["oblig_num"].configure(values=cands)
+        if self.vars["oblig_num"].get() and not extra.get("oblig_verified"):
+            self._set_status("oblig_num", "conflict",
+                             "ნომრით (ხელშეკრულება / საკუთრების მოწმობა) ვერ დადასტურდა.\n"
+                             + "\n".join(f"{s}:  {v}" for v, s in fld["oblig_num"].cands))
+            self.chips["oblig_num"].configure(text="⚠ დაადასტურეთ")
+        crop = extra.get("date_crop")
+        if crop is not None:
+            self.crop_side.show(crop)
+        self.cond_var.set(bool(extra.get("cond")))
+        self.cond_code.set(fld["cond_code"].best() or "")
+        self.cond_info.configure(text="✔ პირობა ნაპოვნია" if extra.get("cond")
+                                 else "პირობა ვერ მოიძებნა — მე-2 პუნქტი ამოიშლება")
+        self._cond_toggle()
+        pc = extra.get("poa_cands") or []
+        has_poa = bool(extra.get("has_poa"))
+        self.rep_var.set(has_poa)
+        if pc:
+            self.rep_name.set(pc[0][0]); self.rep_pn.set(pc[0][1])
+            self.rep_cands.configure(values=[f"{c[0]} ; {c[1]}" for c in pc])
+        if has_poa:
+            for e in self.rep_entries:
+                e.configure(bg=ST["single" if pc else "missing"][0])
+            self.rep_info.configure(text=("მინდობილობიდან — შეადარეთ სურათს" if pc
+                                          else "მინდობილი პირი ვერ მოიძებნა — შეიყვანეთ ხელით"))
+        crop = extra.get("poa_crop")
+        if crop is not None:
+            try:
+                from PIL import ImageTk
+                c = crop.copy(); c.thumbnail((900, 120))
+                self._rep_img = ImageTk.PhotoImage(c)
+                self.rep_crop.configure(image=self._rep_img)
+            except Exception:
+                self._rep_img = None
+        self._filling = False
+        self._rep_toggle()
+        w = extra.get("warnings") or []
+        if w:
+            self.banner.show("⚠  " + "\n⚠  ".join(w))
+        for k, val in manual.items():          # ხელით შეცვლილი ველები ხელახალი დამუშავებისას არ იკარგება
+            self._filling = True; self.vars[k].set(val); self._filling = False
+            self._set_status(k, "manual", "შეცვლილია ხელით (ხელახალი დამუშავებისას შენარჩუნდა)")
+        self.canvas.yview_moveto(0)
+        self._reset_history()
+
+    def _edited(self, key):
+        if self._filling:
+            return
+        self._set_status(key, "manual", "შეცვლილია ხელით")
+
+    # ------------------------------------------------------------ persons
+    def _rep_toggle(self):
+        self.rep_info.pack_forget(); self.rep_crop.pack_forget()
+        if self.rep_var.get():
+            self.rep_frame.pack(anchor="w", pady=(2, 0), before=self.preview)
+            if self.rep_cands.cget("values"):
+                self.rep_cands.pack(side="left", padx=6)
+            if self.rep_info.cget("text"):
+                self.rep_info.pack(anchor="w", pady=(4, 0), before=self.preview)
+            if self._rep_img is not None:
+                self.rep_crop.pack(anchor="w", pady=(4, 0), before=self.preview)
+            default = self.extra.get("owners") or self.extra.get("applicants") or []
+        else:
+            self.rep_frame.pack_forget()
+            default = self.extra.get("applicants") or self.extra.get("owners") or []
+        self._set_persons(default)
+
+    def _rep_pick(self, _e):
+        n, p = [x.strip() for x in self.rep_cands.get().split(";")]
+        self.rep_name.set(n); self.rep_pn.set(p)
+
+    def _set_persons(self, lst):
+        self.persons.delete("1.0", "end")
+        self.persons.insert("1.0", "\n".join(f"{n} ; {p}" for n, p in lst))
+        self._preview()
+
+    def _persons_mod(self, _e):
+        self.persons.edit_modified(False)
+        self._preview()
+
+    def _get_persons(self):
+        out = []
+        for line in self.persons.get("1.0", "end").splitlines():
+            if not line.strip():
+                continue
+            parts = re.split(r"[;,\t]", line, maxsplit=1)
+            name = parts[0].strip()
+            pn = re.sub(r"\D", "", parts[1]) if len(parts) > 1 else ""
+            m = re.search(r"(\d{9,11})\s*$", name)
+            if not pn and m:
+                pn = m.group(1); name = name[:m.start()].strip()
+            out.append((name, pn))
+        return out
+
+    def _preview(self):
+        rep = (self.rep_name.get().strip(), re.sub(r"\D", "", self.rep_pn.get())) if self.rep_var.get() else None
+        s = render.persons_phrase(self._get_persons(), rep)
+        self.preview.configure(text=("ბრძანებაში ჩაიწერება:  „…ასევე, " + s + " … განცხადებისა…“") if s else
+                               "აქ გამოჩნდება, როგორ ჩაიწერება პირები ბრძანებაში (ბრუნვაში).")
+
+    # ------------------------------------------------------------ template
+    def edit_template(self, key="order"):
+        if not self.settings.get("tpl_help_shown"):
+            messagebox.showinfo("შაბლონის რედაქტირება",
+                                "შაბლონი Word-ში გაიხსნება.\n\n"
+                                "• ჩვეულებრივი ტექსტი შეცვალეთ თავისუფლად.\n"
+                                "• {{ ორმაგ ფრჩხილებში }} ჩაწერილი სიტყვები ცვლადებია — ნუ შეცვლით.\n"
+                                "  {%p … %} ხაზები (მაგ. მე-2 პუნქტი, წერილში — კონფიგურაციების ჩამონათვალი) ნუ წაშლით.\n"
+                                "• შეინახეთ (Ctrl+S) და დახურეთ Word.\n\n"
+                                "ამის შემდეგ ყველა ახალი დოკუმენტი შეცვლილი შაბლონით შეიქმნება.\n"
+                                "თუ რამე აირია: შაბლონის მენიუ ▾ → „საწყისის აღდგენა“.")
+            self.settings["tpl_help_shown"] = True; ud.save_settings(self.settings)
+        ud.open_path(ud.user_tpl(key))
+
+    def restore_template(self, key="order"):
+        if messagebox.askyesno("საწყისი შაბლონი", f"დავაბრუნო საწყისი შაბლონი ({ud.TEMPLATES[key][1]})?\n\nთქვენი ამჟამინდელი შაბლონის ასლი შეინახება შაბლონის საქაღალდეში."):
+            try:
+                b = ud.restore_default(key)
+                messagebox.showinfo("მზადაა", "საწყისი შაბლონი აღდგენილია.\nძველი ასლი: " + b)
+            except OSError:
+                messagebox.showerror("შეცდომა", "შაბლონი Word-შია ღია. დახურეთ და სცადეთ თავიდან.")
+
+    def _startup_checks(self):
+        # ახალ ვერსიას შაბლონში ახალი ცვლადი თუ დაემატა — შევთავაზოთ განახლება
+        if self.settings.get("tpl_checked_v") != VERSION:
+            for key in ud.TEMPLATES:
+                new = render.template_variables(ud.default_tpl(key)) or set()
+                mine = render.template_variables(ud.user_tpl(key))
+                if mine is not None and new - mine:
+                    miss = ", ".join(sorted(new - mine))
+                    if messagebox.askyesno("შაბლონი", f"„{ud.TEMPLATES[key][1]}“ — პროგრამის ახალ ვერსიაში დაემატა ველ(ებ)ი:\n" + miss +
+                                           "\n\nგამოვიყენო ახალი შაბლონი? (თქვენი შაბლონის ასლი შეინახება — "
+                                           "საჭიროების შემთხვევაში თქვენი ცვლილებები მასში ხელახლა შეიტანეთ.)"):
+                        try:
+                            ud.restore_default(key)
+                        except OSError:
+                            messagebox.showerror("შაბლონი", "შაბლონი ვერ განახლდა — სავარაუდოდ Word-შია ღია.\n"
+                                                 "დახურეთ Word და გამოიყენეთ „საწყისის აღდგენა“ შაბლონის მენიუდან.")
+            self.settings["tpl_checked_v"] = VERSION; ud.save_settings(self.settings)
+        exe = ud._pythonw() if ud.IS_WIN else None
+        # ხატულა არ არის (მაგ. ადრე შეზღუდულმა PowerShell-მა ვერ შექმნა) → ახლა ვქმნით
+        no_lnk = ud.IS_WIN and not os.path.exists(os.path.join(ud.desktop_dir(), ud.SHORTCUT_NAME))
+        if ud.IS_WIN and (no_lnk or self.settings.get("shortcut_v") != VERSION or self.settings.get("shortcut_exe") != exe):
+            threading.Thread(target=lambda: ud.create_shortcut(force=True), daemon=True).start()
+            self.settings["shortcut_v"] = VERSION; self.settings["shortcut_exe"] = exe
+            ud.save_settings(self.settings)
+
+    # ------------------------------------------------------------ generate
+    def values(self):
+        v = {k: self.vars[k].get() for k in self.vars}
+        v["persons"] = self._get_persons()
+        v["rep"] = (self.rep_name.get().strip(), re.sub(r"\D", "", self.rep_pn.get())) if self.rep_var.get() else None
+        v["cond"] = self.cond_var.get()
+        v["cond_code"] = self.cond_code.get()
+        v["fee"] = self.fee.get()
+        return v
+
+    def validate(self, v):
+        probs = []
+        for key, label in ALL_FIELDS:
+            val = v[key].strip()
+            if not val:
+                probs.append(f"„{label}“ ცარიელია")
+            elif key in DATE_KEYS and not parse_date(val):
+                probs.append(f"„{label}“ — თარიღი ვერ ამოვიცანი (ფორმატი: 25.05.2026)")
+        for name, pn in v["persons"]:
+            if pn and len(pn) not in (9, 11):
+                probs.append(f"{name}: პირადი ნომერი {len(pn)}-ნიშნაა")
+        if not v["persons"]:
+            probs.append("განმცხადებელი მითითებული არ არის")
+        if (v["oblig_num"].strip() and self.extra and not self.extra.get("oblig_verified")
+                and self.chips["oblig_num"].cget("text") != "✎ ხელით"):
+            probs.append("სარეგისტრაციო ნომერი ხელშეკრულების/მოწმობის ნომრით ვერ დადასტურდა — გადაამოწმეთ ამონაწერში")
+        if self.extra.get("has_poa") and not v["rep"]:
+            probs.append("ჩაგდებულია მინდობილობა, მაგრამ „წარმომადგენელი“ მონიშნული არ არის")
+        if v["rep"] and (not v["rep"][0] or len(v["rep"][1]) != 11):
+            probs.append("წარმომადგენლის სახელი ან პირადი ნომერი (11 ციფრი) არასრულია")
+        if v["cond"] and not engine.CAD_RE.fullmatch(render.num(v["cond_code"])):
+            probs.append("მე-2 პუნქტის საკადასტრო კოდი არასწორია")
+        for k in ("old_code", "new_code"):
+            if v[k].strip() and not engine.CAD_RE.fullmatch(render.num(v[k])):
+                probs.append(f"საკადასტრო კოდი „{v[k]}“ არასწორი ფორმატისაა")
+        if v["oblig_num"].strip() and not re.fullmatch(r"8[89]\d{10}", v["oblig_num"].strip()):
+            probs.append("სარეგისტრაციო ნომერი 88-ით ან 89-ით დაწყებული 12 ციფრი უნდა იყოს")
+        return probs
+
+    def _out_dir(self):
+        """ხელშეკრულების საქაღალდიდან ერთი დონით ზემოთ → „4. სააგენტოს ბრძანება“."""
+        contract = next((f["path"] for f in self.files if f["kind"] == "contract"), None)
+        if contract:
+            cdir = os.path.dirname(contract)
+            parent = os.path.dirname(cdir)
+            for base in (parent, cdir):
+                try:
+                    subs = sorted(e for e in os.listdir(base) if os.path.isdir(os.path.join(base, e)))
+                except Exception:
+                    continue
+                for e in subs:
+                    if re.match(r"^\s*4\s*[.)\-_ ]", e):
+                        return os.path.join(base, e)
+                for e in subs:
+                    if "ბრძანებ" in e:
+                        return os.path.join(base, e)
+            return parent or cdir
+        return self.settings.get("out_dir") or os.path.join(os.path.expanduser("~"), "Documents")
+
+    def generate(self):
+        if self._jobs or self._proc_after or any(f["kind"] == "pending" for f in self.files):
+            messagebox.showinfo("ბრძანება", "დოკუმენტები ჯერ კიდევ მუშავდება — მოიცადეთ რამდენიმე წამი.")
+            return
+        v = self.values()
+        if not v["fee"]:
+            self.fee_warn.configure(text="◀ აირჩიეთ საფასური!")
+            self.canvas.yview_moveto(0)
+            messagebox.showwarning("საფასური", "აირჩიეთ საფასური (უფასო / 100 / 200 / 400 / 800 ₾).")
+            return
+        probs = self.validate(v)
+        if probs and not messagebox.askyesno("გადაამოწმეთ", "ყურადღება:\n\n• " + "\n• ".join(probs) +
+                                             "\n\nმაინც შევქმნა ბრძანება?"):
+            return
+        for k in DATE_KEYS:
+            t = parse_date(v[k])
+            if t:
+                v[k] = date_dmy(t)
+        outdir = self._out_dir()
+        safe = re.sub(r'[\\/:*?"<>|]', "_", f"ბრძანება - {v['old_code'] or 'ს.კ'}")
+        path = filedialog.asksaveasfilename(title="ბრძანების შენახვა", initialdir=outdir, initialfile=safe + ".docx",
+                                            defaultextension=".docx", filetypes=[("Word", "*.docx")])
+        if not path:
+            return
+        self.settings["out_dir"] = os.path.dirname(path); ud.save_settings(self.settings)
+        try:
+            render.render(ud.USER_TEMPLATE, path, v)
+        except render.TemplateError as e:
+            messagebox.showerror("შაბლონის შეცდომა",
+                                 "შაბლონში {{ }} ან {% %} ჩანაწერი დაზიანებულია (სავარაუდოდ რედაქტირებისას).\n\n"
+                                 f"დეტალები: {e}\n\nგაასწორეთ შაბლონი ან აღადგინეთ საწყისი შაბლონი.")
+            return
+        except PermissionError:
+            messagebox.showerror("შეცდომა", "ფაილი ვერ შეინახა — შესაძლოა Word-ში უკვე ღიაა. დახურეთ და სცადეთ თავიდან.")
+            return
+        except Exception:
+            messagebox.showerror("შეცდომა", traceback.format_exc()[-800:])
+            return
+        self.status.configure(text="✔ შენახულია: " + path)
+        ud.open_path(path)
+
+
+# ======================================================================== წერილი ურბანულ სააგენტოში
+SLOT_FIELDS = [
+    ("contract_date", "ხელშეკრულების თარიღი", FIELD_W),
+    ("contract_num", "ხელშეკრულების ნომერი  (ე-…)", FIELD_W),
+    ("address", "მისამართი", FIELD_W),
+    ("area", "ფართობი, კვ.მ.", FIELD_W),
+    ("old_code", "თავდაპირველი საკადასტრო კოდი", FIELD_W),
+]
+LETTER_COLOR = "#7A4FD6"
+SEND_COLOR = "#C2417A"
+
+# ეტაპები: ერთი წყარო ფილისთვისაც და ეკრანის სათაურისთვისაც (ტექსტი ერთმანეთს არ უნდა დაშორდეს)
+#   key: (ხატულა, სათაური, თემატიკა, (ადრესატის ხატულა, ადრესატი) ან None, ფერი)
+STAGES = {
+    "letter": ("✉", "კორესპონდენცია", "პოზიციის გამოთხოვა კონფიგურაციის მოხსნაზე",
+               ("🏛", "სსიპ - ქალაქ თბილისის მუნიციპალიტეტის ტრანსპორტისა და ურბანული განვითარების სააგენტო"),
+               LETTER_COLOR),
+    "order": ("📄", "ბრძანება", "კონფიგურაციის მოხსნის თაობაზე", None, BLUE),
+    "send": ("✉", "კორესპონდენცია", "ბრძანების გაგზავნა", ("👤", "განმცხადებელი"), SEND_COLOR),
+}
+
+
+class Slot:
+    """ერთი კონფიგურაცია = ერთი ხელშეკრულება (+ ძველი/ახალი ამონაწერი, განცხადება)."""
+
+    def __init__(self, view, parent, idx):
+        self.view, self.app, self.idx = view, view.app, idx
+        A = self.app
+        self.files, self.result = [], None
+        self.gen, self._after = 0, None
+        self.outer, body, hdr = A._card(parent, "", LETTER_COLOR)
+        self.title = hdr.winfo_children()[0]
+        self.rm = tk.Label(hdr, text="✕ წაშლა", bg=CARD, fg="#B0B8C4", cursor="hand2", font=A.f["small"])
+        self.rm.pack(side="right")
+        self.rm.bind("<Button-1>", lambda e: view.remove_slot(self))
+        self.state = tk.Label(hdr, text="", bg=CARD, fg=MUTED, font=A.f["small"])   # (v36: არ ჩანს)
+        row = tk.Frame(body, bg=CARD); row.pack(fill="both", expand=True)
+        left = tk.Frame(row, bg=CARD, width=320); left.pack(side="left", fill="y", padx=(0, 16)); left.pack_propagate(False)
+        self.drop = tk.Label(left, text=drop_text("ხელშეკრულება, ამონაწერები, თავფურცელი"),
+                             bg="#F2ECFD", fg=LETTER_COLOR, font=A.f["base"], cursor="hand2", wraplength=290,
+                             highlightthickness=2, highlightbackground="#C9B6F2", pady=16)
+        self.drop.pack(fill="x", pady=(6, 6))
+        self.drop.bind("<Button-1>", lambda e: self.pick())
+        self.flist = tk.Frame(left, bg=CARD); self.flist.pack(fill="both", expand=True)
+        self.docs_foot = DocsFooter(left, A, lambda: [f["path"] for f in self.files], LETTER_COLOR)
+        self.docs_foot.pack(fill="x", side="bottom")
+        if TkinterDnD:
+            for w in (self.drop, self.flist, left):
+                try:
+                    w.drop_target_register(DND_FILES); w.dnd_bind("<<Drop>>", lambda ev: self.add(A.tk.splitlist(ev.data)))
+                except Exception:
+                    pass
+        # გაფრთხილებები აქ აღარ ჩანს — ისინი ეკრანის ზედა ყვითელ ზოლში გადადის (refresh_shared), როგორც
+        # ბრძანების და მესამე ეტაპის ეკრანზე (ადრე აქ, ფაილების ქვეშ, პატარა ნარინჯისფერი ტექსტით ჩანდა)
+        self.warn_list = []
+        right = tk.Frame(row, bg=CARD); right.pack(side="left", fill="both", expand=True)
+        self.vars, self.entries, self.chips, self.tips = {}, {}, {}, {}
+        for k, label, width in SLOT_FIELDS:
+            tk.Label(right, text=label, bg=CARD, fg=MUTED, font=A.f["small"]).pack(anchor="w", pady=(6, 1))
+            r = tk.Frame(right, bg=CARD); r.pack(fill="x")
+            v = tk.StringVar()
+            e = tk.Entry(r, textvariable=v, width=width, font=A.f["entry"], relief="flat", bd=0,
+                         highlightthickness=1, highlightbackground=BORDER, highlightcolor=BLUE, fg=TEXT)
+            chip = tk.Label(r, text="", font=A.f["smallb"], padx=7, pady=2, bg=CARD)
+            if k == "address":
+                A._lex_slot(r, self); chip.pack(side="right")          # ველი | სტატუსი | ლექსიკონის ხატულა
+                e.pack(side="left", ipady=4, padx=(0, 8), fill="x", expand=True)
+            else:
+                e.pack(side="left", ipady=4, padx=(0, 8)); chip.pack(side="left")
+            self.tips[k] = Tooltip(chip)
+            v.trace_add("write", lambda *a, kk=k: self._edited(kk))
+            A.hist[str(v)] = History(v)
+            self.vars[k], self.entries[k], self.chips[k] = v, e, chip
+            if k == "address":
+                v.trace_add("write", lambda *a: A._lex_soon(self))
+                e.bind("<FocusOut>", lambda ev: A._lex_check(self), add="+")
+            if k == "contract_date":
+                self.crop = SideCrop(right, r)             # ხელნაწერი თარიღი — ველის გვერდით
+        self._filling = False
+        self.renumber(idx)
+        self.clear_fields()
+
+    def destroy(self):
+        """კონფიგურაციის წაშლა: დაგეგმილი დამუშავება უქმდება, მიმდინარე შედეგი აღარ ჩაიწერება."""
+        self.gen += 1
+        if self._after:
+            try:
+                self.app.after_cancel(self._after)
+            except Exception:
+                pass
+            self._after = None
+        for v in self.vars.values():
+            self.app.hist.pop(str(v), None)
+        self.outer.destroy()
+
+    def reset(self):
+        """„ახალი ქეისი“ (v36): კონფიგურაცია ადგილზე სუფთავდება. ადრე ყველა კონფიგურაცია იშლებოდა და
+        ახალი იქმნებოდა — ათობით ვიჯეტი თავიდან შენდებოდა და ეკრანი თითქოს „თავიდან იტვირთებოდა“."""
+        self.gen += 1
+        if self._after:
+            try:
+                self.app.after_cancel(self._after)
+            except Exception:
+                pass
+            self._after = None
+        for rec in self.files:
+            rec["row"].destroy()
+        self.files, self.result = [], None
+        self.clear_fields()
+
+    def renumber(self, idx):
+        self.idx = idx
+        self.title.configure(text=f"კონფიგურაცია №{idx}")
+
+    def pick(self):
+        A = self.app
+        init = A.settings.get("last_in") or os.path.expanduser("~")
+        paths = filedialog.askopenfilenames(title=f"კონფიგურაცია №{self.idx} — დოკუმენტები", initialdir=init,
+                                            filetypes=[("PDF / DjVu", "*.pdf *.PDF *.djvu *.DJVU *.djv"), ("ყველა ფაილი", "*.*")])
+        if paths:
+            A.settings["last_in"] = os.path.dirname(paths[0]); ud.save_settings(A.settings)
+            self.add(paths)
+
+    def add(self, paths):
+        have = {path_key(f["path"]) for f in self.files}
+        new = []
+        for p in expand_paths(paths):
+            if path_key(p) not in have:
+                have.add(path_key(p)); new.append(p)
+        if not new:
+            return
+        self.state.configure(text="ფაილების ამოცნობა…")
+        self._show_added([(p, "pending") for p in new])
+        for p in new:
+            def job(put, p=p):
+                try:
+                    k = engine.classify_path(p)
+                except Exception:
+                    k = "other"
+                put(lambda: self._kind_ready(p, k))
+            self.view.run(job, priority=0)
+
+    def _kind_ready(self, p, k):
+        if not self.outer.winfo_exists():
+            return
+        for rec in self.files:
+            if rec["path"] == p and rec["kind"] == "pending":
+                self._set_kind(rec, k)
+        self.schedule()
+
+    def _show_added(self, items):
+        A = self.app
+        for p, k in items:
+            row = tk.Frame(self.flist, bg=CARD); row.pack(fill="x", pady=2)
+            rec = {"path": p, "kind": k, "row": row}
+            A._reg_row(p, row)
+            badge = A._menubtn(row, "", font=A.f["tiny"], width=13, padx=6, pady=3)
+            m = tk.Menu(badge, tearoff=0, font=A.f["base"])
+            for kk, nm in engine.KINDS.items():
+                m.add_command(label=nm, command=lambda r=rec, kk=kk: self._set_kind(r, kk, reprocess=True))
+            badge.configure(menu=m); badge.pack(side="left"); rec["badge"] = badge
+            name = os.path.basename(p)
+            lbl = tk.Label(row, text=" " + (name if len(name) <= 22 else name[:20] + "…"), bg=CARD, fg=TEXT, font=A.f["small"], anchor="w")
+            lbl.pack(side="left", fill="x", expand=True); Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
+            for w_ in (row, lbl):
+                w_.bind("<Double-Button-1>", lambda e, pp=p: open_file(pp))
+            x = tk.Label(row, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=A.f["base"])
+            x.pack(side="right"); x.bind("<Button-1>", lambda e, r=rec: self._remove(r))
+            self.files.append(rec)
+            self._set_kind(rec, k)
+        self.app.update_idletasks()
+
+    def _set_kind(self, rec, k, reprocess=False):
+        rec["kind"] = k
+        rec["badge"].configure(text=SHORT_KIND[k] + " ▾", bg=KIND_COLOR[k], activebackground=KIND_COLOR[k])
+        if reprocess:
+            self.schedule()
+
+    def _remove(self, rec):
+        rec["row"].destroy()
+        self.files = [f for f in self.files if f is not rec]
+        self.schedule()
+
+    def schedule(self, delay=900):
+        """რამდენიმე ჩაგდება ზედიზედ → ერთი დამუშავება (ბოლო ჩაგდებიდან ~1 წამში)."""
+        if self._after:
+            self.app.after_cancel(self._after)
+        self.gen += 1
+        self._after = None
+        if any(f["kind"] == "pending" for f in self.files):
+            return
+        self.state.configure(text="⏳ დამუშავება იწყება…")
+        self._after = self.app.after(delay, self.process)
+
+    def process(self):
+        self._after = None
+        if not self.outer.winfo_exists():
+            return
+        if not self.files:
+            self.result = None; self.clear_fields(); self.state.configure(text=""); self.view.refresh_shared(); return
+        gen = self.gen
+        paths = [f["path"] for f in self.files]
+        kinds = {f["path"]: f["kind"] for f in self.files}
+        self.state.configure(text="⏳ რიგშია…")
+
+        def job(put):
+            if gen != self.gen or not self.outer.winfo_exists():
+                return
+            put(lambda: self.state.configure(text="⏳ მუშავდება…"))
+            try:
+                fld, extra = engine.process(paths, kinds, log=lambda m: put(lambda m=m: self.state.configure(text="⏳ " + m[:50])))
+                put(lambda: self.fill(fld, extra) if gen == self.gen and self.outer.winfo_exists() else None)
+            except Exception:
+                tb = traceback.format_exc()
+                put(lambda: (self.state.configure(text="✖ შეცდომა"), messagebox.showerror("შეცდომა", tb[-800:])))
+        self.view.run(job)
+
+    def clear_fields(self):
+        self._filling = True
+        for k, v in self.vars.items():
+            v.set(""); self._status(k, "empty", "")
+        self.crop.hide()
+        self.warn_list = []
+        self._filling = False
+        for v in self.vars.values():
+            self.app.hist[str(v)].reset()
+
+    def fill(self, fld, extra):
+        self.result = (fld, extra)
+        manual = {k: v.get() for k, v in self.vars.items() if self.chips[k].cget("text") == "✎ ხელით"}
+        manual.update(self.__dict__.pop("_restore_manual", None) or {})   # „დაბრუნება“ (ახალი ქეისის გაუქმება)
+        self.clear_fields()
+        self._filling = True
+        for k in self.vars:
+            f = fld[k]
+            self.vars[k].set(fix_symbols(f.best() or ""))
+            if k == "address":
+                self._auto_addr = self.vars[k].get()
+            tip = "\n".join(f"{s}:  {v}" for v, s in f.cands) or "ვერცერთ დოკუმენტში ვერ მოიძებნა"
+            self._status(k, f.status(), tip, len(f.cands))
+        crop = extra.get("date_crop")
+        if crop is not None:
+            self.crop.show(crop)
+        self._filling = False
+        for k, val in manual.items():
+            self._filling = True; self.vars[k].set(val); self._filling = False
+            self._status(k, "manual", "შეცვლილია ხელით (ხელახალი დამუშავებისას შენარჩუნდა)")
+        for v in self.vars.values():
+            self.app.hist[str(v)].reset()
+        kinds = {f["kind"] for f in self.files}
+        miss = [n for k, n in (("contract", "ხელშეკრულება"), ("extract", "ამონაწერი")) if k not in kinds]
+        w = [x for x in extra.get("warnings", []) if "სარეგისტრაციო ნომერი" not in x and "ვალდებულ" not in x]
+        if miss:
+            w.insert(0, "აკლია: " + ", ".join(miss))
+        self.warn_list = w
+        self.state.configure(text="✔ დამუშავდა" if not miss else "⚠ არასრულია")
+        self.view.refresh_shared()
+
+    def _status(self, k, st, tip, n=0):
+        txt = {"ok": f"✔ {n} წყარო", "single": "⚠ 1 წყარო", "conflict": "⚠ განსხვავება",
+               "missing": "✖ შეავსეთ", "manual": "✎ ხელით", "empty": ""}[st]
+        status_anim(self.entries[k], self.chips[k], st, txt)
+        self.tips[k].text = tip
+
+    def _edited(self, k):
+        if not self._filling:
+            self._status(k, "manual", "შეცვლილია ხელით")
+
+    def values(self):
+        return {k: v.get() for k, v in self.vars.items()}
+
+    def contract_path(self):
+        return next((f["path"] for f in self.files if f["kind"] == "contract"), None)
+
+
+class LetterView(tk.Frame):
+    def __init__(self, app):
+        super().__init__(app, bg=BG)
+        self.app = A = app
+        self.q = queue.Queue()
+        self.slots = []
+        self._busy = 0
+        f = A.f
+        # ---------- header
+        head = tk.Frame(self, bg=NAVY); head.pack(fill="x")
+        A._btn(head, "⌂  მთავარი", A.show_home, bg="#2C4D78", active="#36598A", padx=12, pady=6).pack(side="left", padx=(14, 0), pady=12)
+        A._stage_head(head, "letter")
+        A._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", padx=12, pady=6, icon="reset").pack(side="right", padx=(6, 18), pady=12)
+        mb = A._menubtn(head, "წერილის შაბლონები  ▾", padx=12, pady=6, icon="template")
+        A.template_menu(mb, ["letter1", "letterN"]); mb.pack(side="right", pady=12)
+        # ---------- bottom
+        bot = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER); bot.pack(side="bottom", fill="x")
+        self.status = A._status_label(bot, "ჩააგდეთ თითო კონფიგურაციის დოკუმენტები თავის ველში.")
+        A._btn(bot, "წერილის შექმნა", self.generate, bg=GREEN, active=GREEN_D, font=f["btn"], padx=26, pady=10).pack(side="right", padx=16, pady=10)
+        # ---------- scrollable body
+        wrap = tk.Frame(self, bg=BG); wrap.pack(fill="both", expand=True, padx=14, pady=12)
+        self.canvas = cv = ScrollArea(wrap, BG)
+        cv.pack(fill="both", expand=True)
+        self.body = cv.inner
+        app.scrollables.append(cv)
+
+        B = self.body
+        self.banner = A._banner(wrap, cv)
+        # --- shared: fee + deadline + application + new code
+        c, b, _ = A._card(B, "საფასური, განცხადება და პასუხის ვადა", NAVY); c.pack(fill="x", pady=(0, 10))
+        self.shared_card = c
+        self.fee = tk.StringVar(value="")
+        fr = tk.Frame(b, bg=CARD); fr.pack(fill="x", pady=(6, 4))
+        for letter, label in render.FEES:
+            n = workdays.FEE_DAYS[letter]
+            A._fee_btn(fr, f"{label}\n{n} სამუშაო დღე", self.fee, letter, self.recalc, 6).pack(
+                side="left", padx=(0, 10), expand=True, fill="x")
+        # v39: ოთხი თანაბარი სვეტი — თარიღი | ნომერი | ს.კ. | პასუხის ვადა. ველები სვეტის მთელ სიგანეს იკავებს,
+        # სტატუსის ნიშანს ფიქსირებული ადგილი აქვს — ამიტომ ველები სიმეტრიულია. ადრე სამი ველი მარცხნივ იყო
+        # მიჯრილი (მარჯვნივ სიცარიელე), ვადას კი ცალკე, მთელ სიგანეზე გაწელილი ყუთი ეკავა.
+        grid = tk.Frame(b, bg=CARD); grid.pack(fill="x", pady=(10, 0))
+        for i in range(4):
+            grid.columnconfigure(i, weight=1, uniform="shared")
+        self.sv, self.sentries, self.schips, self.stips = {}, {}, {}, {}
+        for col, (k, label) in enumerate((("cover_date", "განცხადების თარიღი"),
+                                          ("qn", "განცხადების ნომერი  (QN… ან …-61)"),
+                                          ("new_code", "ამჟამინდელი საკადასტრო კოდი"))):
+            cell = tk.Frame(grid, bg=CARD); cell.grid(row=0, column=col, sticky="new", padx=(0, 18))
+            tk.Label(cell, text=label, bg=CARD, fg=MUTED, font=f["small"], anchor="w").pack(fill="x")
+            r = tk.Frame(cell, bg=CARD); r.pack(fill="x")
+            hold = tk.Frame(r, bg=CARD, width=104, height=30); hold.pack(side="right"); hold.pack_propagate(False)
+            v = tk.StringVar()
+            e = tk.Entry(r, textvariable=v, width=8, font=f["entry"], relief="flat", highlightthickness=1,
+                         highlightbackground=BORDER, highlightcolor=BLUE, fg=TEXT)
+            e.pack(side="left", ipady=4, padx=(0, 6), fill="x", expand=True)
+            chip = tk.Label(hold, text="", font=f["smallb"], padx=6, pady=2, bg=CARD); chip.pack(side="left", pady=(2, 0))
+            self.stips[k] = Tooltip(chip)
+            v.trace_add("write", lambda *a, kk=k: self._s_edited(kk))
+            A.hist[str(v)] = History(v)
+            self.sv[k], self.sentries[k], self.schips[k] = v, e, chip
+        cell = tk.Frame(grid, bg=CARD); cell.grid(row=0, column=3, sticky="new", padx=(0, 18))
+        tk.Label(cell, text="პასუხის ვადა", bg=CARD, fg=NAVY, font=f["smallb"], anchor="w").pack(fill="x")
+        dl = tk.Frame(cell, bg=CARD); dl.pack(fill="x")
+        hold = tk.Frame(dl, bg=CARD, width=104, height=30); hold.pack(side="right"); hold.pack_propagate(False)
+        # v43: მხოლოდ-ხატულიანი, კვადრატული ღილაკი (padx = pady); ხატულა ზუსტად ცენტრშია (RButton._gap)
+        hb = A._btn(hold, "", self.holidays_dialog, bg="#EEF3FB", active="#DCE6F6", fg=BLUE, padx=4, pady=4,
+                    icon="calendar")
+        hb.pack(side="left", pady=(1, 0))          # ველის სიგანე = დანარჩენი სამი ველისა (სიმეტრია)
+        Tooltip(hb).text = "უქმე დღეები (ვადის დათვლისას არ ითვლება)"
+        self.deadline = tk.StringVar()
+        self.dl_entry = tk.Entry(dl, textvariable=self.deadline, width=8, font=f["entry"], relief="flat",
+                                 highlightthickness=1, highlightbackground=BORDER, highlightcolor=BLUE, fg=TEXT)
+        self.dl_entry.pack(side="left", ipady=4, padx=(0, 8), fill="x", expand=True)
+        A.hist[str(self.deadline)] = History(self.deadline)
+        self.deadline.trace_add("write", lambda *a: self._dl_edited())
+        self.dl_info = tk.Label(cell, text="", bg=CARD, fg=MUTED, font=f["tiny"], justify="left", anchor="w")
+        self.dl_info.pack(fill="x", pady=(3, 0))
+        cell.bind("<Configure>", lambda e: self.dl_info.configure(wraplength=max(120, e.width - 4)), add="+")
+        self._dl_manual = False
+        self._sfilling = False
+        # --- template mode line
+        self.mode = tk.Label(B, text="", bg=BG, fg=LETTER_COLOR, font=f["smallb"], anchor="w")
+        self.mode.pack(fill="x", pady=(0, 6))
+        self.slot_box = tk.Frame(B, bg=BG); self.slot_box.pack(fill="x")
+        addb = A._btn(B, "＋  კონფიგურაციის დამატება", self.add_slot, bg="#EDE6FB", active="#E1D6F8", fg=LETTER_COLOR,
+                      font=f["btn"], pady=8)
+        addb.pack(fill="x", pady=(0, 20))
+        self.add_slot()
+        self.after(150, self._poll)
+
+    # ---------------------------------------------------------------- infra
+    def run(self, job, priority=1):
+        """ფონური სამუშაო; job(put) — put(callable) ასრულებს callable-ს მთავარ ნაკადში."""
+        self._busy += 1
+        def wrap():
+            try:
+                job(self.q.put)
+            except Exception:
+                log_error(traceback.format_exc())
+            finally:
+                self.q.put(lambda: setattr(self, "_busy", self._busy - 1))
+        self.app.worker.submit(wrap, priority)
+
+    def _poll(self):
+        try:
+            while True:
+                self.q.get_nowait()()
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+    # ---------------------------------------------------------------- slots
+    def add_slot(self):
+        s = Slot(self, self.slot_box, len(self.slots) + 1)
+        s.outer.pack(fill="x", pady=(0, 10))
+        self.slots.append(s)
+        self._update_mode()
+
+    def remove_slot(self, s):
+        if len(self.slots) == 1:
+            for f in list(s.files):
+                f["row"].destroy()
+            s.files = []
+            s.gen += 1                    # მიმდინარე დამუშავების შედეგი გასუფთავებულ ველებს აღარ შეავსებს
+            if s._after:
+                self.app.after_cancel(s._after); s._after = None
+            s.process(); return
+        s.destroy()
+        self.slots.remove(s)
+        for i, x in enumerate(self.slots, 1):
+            x.renumber(i)
+        self._update_mode(); self.refresh_shared()
+
+    def active_slots(self):
+        return [s for s in self.slots if s.files or any(v.get().strip() for v in s.vars.values())]
+
+    def _update_mode(self):
+        n = max(1, len(self.active_slots()))
+        self.mode.configure(text=("შაბლონი: ერთი კონფიგურაცია" if n == 1 else f"შაბლონი: რამდენიმე კონფიგურაცია ({n})"))
+        st = "normal" if len(self.slots) > 1 else "disabled"
+        for s in self.slots:
+            s.rm.configure(text="✕ წაშლა" if len(self.slots) > 1 else "✕ გასუფთავება")
+
+    def new_case(self):
+        snap = {"slots": [{"files": [(f["path"], f["kind"]) for f in s.files],
+                           "manual": {k: v.get() for k, v in s.vars.items() if s.chips[k].cget("text") == "✎ ხელით"}} for s in self.slots],
+                "fee": self.fee.get(),
+                "shared": {k: v.get() for k, v in self.sv.items() if self.schips[k].cget("text") == "✎ ხელით"},
+                "deadline": self.deadline.get() if self._dl_manual else None}
+        self.app._smooth_clear(self, lambda: (self._new_case(), self.app._offer_undo(self, snap)))
+
+    def _restore_case(self, snap):
+        self._new_case()
+        for i, ss in enumerate(snap["slots"]):
+            if i:
+                self.add_slot()
+            sl = self.slots[i]
+            sl._restore_manual = dict(ss["manual"])
+            if ss["files"]:
+                sl._show_added(ss["files"])
+                sl.schedule(150)
+        self.fee.set(snap["fee"])
+        for k, val in snap["shared"].items():            # ხელით შეცვლილი საერთო ველები („✎ ხელით“)
+            self.sv[k].set(val)
+        if snap["deadline"] is not None:
+            self.deadline.set(snap["deadline"]); self._dl_manual = True
+        self.recalc()
+
+    def _new_case(self):
+        for s in list(self.slots[1:]):
+            s.destroy()
+        self.slots = self.slots[:1]
+        if self.slots:
+            self.slots[0].reset()
+            self.slots[0].renumber(1)
+            self._update_mode()
+        else:
+            self.add_slot()
+        self.fee.set(""); self._sfilling = True
+        for k, v in self.sv.items():
+            v.set(""); self._s_status(k, "empty", "")
+        self.deadline.set(""); self._sfilling = False; self._dl_manual = False
+        self.dl_info.configure(text=""); self.banner.hide()
+        for v in list(self.sv.values()) + [self.deadline]:
+            self.app.hist[str(v)].reset()
+        self.status.configure(text="ახალი ქეისი — ჩააგდეთ დოკუმენტები.")
+
+    # ---------------------------------------------------------------- shared fields
+    def refresh_shared(self):
+        """განცხადება და ახალი ს.კ. — ყველა კონფიგურაციის შედეგებიდან."""
+        self._update_mode()
+        covers, qns, codes, warns = [], [], [], []
+        for s in self.slots:
+            if not s.result:
+                continue
+            fld, extra = s.result
+            for v, src in fld["cover_date"].cands:
+                covers.append((v, f"კონფ. №{s.idx} — {src}"))
+            for v, src in fld["qn"].cands:
+                qns.append((v, f"კონფ. №{s.idx} — {src}"))
+            for v, src in fld["new_code"].cands:
+                if src == "ახალი ამონაწერი":
+                    codes.append((v, f"კონფ. №{s.idx}"))
+        self._sfilling = True
+        # განცხადების თარიღი: რამდენიმე განცხადებისას ვადა უადრესიდან აითვლება
+        if covers and self.schips["cover_date"].cget("text") != "✎ ხელით":
+            earliest = min(covers, key=lambda c: (parse_date(c[0]) or (9999, 1, 1)))
+            self.sv["cover_date"].set(earliest[0])
+            st = "single" if len({c[0] for c in covers}) == 1 else "ok"
+            self._s_status("cover_date", st, "\n".join(f"{s}: {v}" for v, s in covers) +
+                           ("\n(ვადა აითვლება უადრესი განცხადებიდან)" if len({c[0] for c in covers}) > 1 else ""))
+        if qns and self.schips["qn"].cget("text") != "✎ ხელით":
+            self.sv["qn"].set(qns[0][0])
+            self._s_status("qn", "single" if len({q[0] for q in qns}) == 1 else "conflict", "\n".join(f"{s}: {v}" for v, s in qns))
+        if codes and self.schips["new_code"].cget("text") != "✎ ხელით":
+            vals = {c[0] for c in codes}
+            self.sv["new_code"].set(fix_symbols(codes[0][0]))
+            self._s_status("new_code", "conflict" if len(vals) > 1 else ("ok" if len(codes) > 1 else "single"),
+                           "\n".join(f"{s}: {v}" for v, s in codes))
+            if len(vals) > 1:
+                warns.append("კონფიგურაციების ახალ ამონაწერებში სხვადასხვა საკადასტრო კოდია: " + ", ".join(sorted(vals)))
+        self._sfilling = False
+        for s in self.slots:
+            if s.result:
+                oc, nc = s.vars["old_code"].get().strip(), self.sv["new_code"].get().strip()
+                if oc and nc and oc == nc:
+                    warns.append(f"კონფ. №{s.idx}: ძველი და ახალი საკადასტრო კოდი ერთნაირია — წერილში წერია „გაერთიანების შედეგად მოექცა …“; გადაამოწმეთ.")
+        many = len(self.slots) > 1
+        slot_w = [(f"კონფ. №{s.idx}: " if many else "") + x for s in self.slots for x in getattr(s, "warn_list", [])]
+        warns = slot_w + warns
+        if warns:
+            self.banner.show("⚠  " + "\n⚠  ".join(warns))
+        else:
+            self.banner.hide()
+        self.recalc()
+        done = sum(1 for s in self.slots if s.result)
+        self.status.configure(text=f"დამუშავებულია {done} კონფიგურაცია. აირჩიეთ საფასური, გადახედეთ ველებს და დააჭირეთ „წერილის შექმნა“.")
+
+    def _s_status(self, k, st, tip):
+        txt = {"ok": "✔ დადასტურდა", "single": "⚠ 1 წყარო", "conflict": "⚠ განსხვავება", "missing": "✖ შეავსეთ",
+               "manual": "✎ ხელით", "empty": ""}[st]
+        status_anim(self.sentries[k], self.schips[k], st, txt)
+        self.stips[k].text = tip
+
+    def _s_edited(self, k):
+        if not self._sfilling:
+            self._s_status(k, "manual", "შეცვლილია ხელით")
+            if k == "cover_date":
+                self.recalc()
+
+    # ---------------------------------------------------------------- deadline
+    def _dl_edited(self):
+        if not getattr(self, "_dl_setting", False):
+            self._dl_manual = True
+            self.dl_entry.configure(bg=ST["manual"][0])
+
+    def recalc(self):
+        t = parse_date(self.sv["cover_date"].get())
+        fee = self.fee.get()
+        if not t or not fee:
+            self.dl_info.configure(text="")
+            return
+        import datetime as _dt
+        extra = self.extra_holidays()
+        last, letter_day = workdays.letter_deadline(_dt.date(*t), fee, extra)
+        n = workdays.FEE_DAYS[fee]
+        self.dl_info.configure(text=f"{n}-ე სამუშაო დღე: {last:%d.%m.%Y}  →  წერილში: {letter_day:%d.%m.%Y}"
+                                    + (f"   (✎ ხელით; ავტომატური: {letter_day:%d.%m.%Y})" if self._dl_manual else ""))
+        if not self._dl_manual:
+            self._dl_setting = True
+            self.deadline.set(f"{letter_day:%d.%m.%Y}")
+            self._dl_setting = False
+            self.dl_entry.configure(bg=ST["ok"][0])
+            self.app.hist[str(self.deadline)].reset()
+
+    def extra_holidays(self):
+        import datetime as _dt
+        out = []
+        for x in self.app.settings.get("extra_holidays", []):
+            t = parse_date(x)
+            if t:
+                out.append(_dt.date(*t))
+        return out
+
+    def holidays_dialog(self):
+        import datetime as _dt
+        A = self.app
+        d = tk.Toplevel(self); d.title("უქმე და არასამუშაო დღეები"); d.configure(bg=CARD); d.transient(self)
+        y = _dt.date.today().year
+        names = {(1, 1): "ახალი წელი", (1, 2): "ახალი წელი", (1, 7): "შობა", (1, 19): "ნათლისღება", (3, 3): "დედის დღე",
+                 (3, 8): "ქალთა დღე", (4, 9): "ეროვნული ერთიანობის დღე", (5, 9): "ფაშიზმზე გამარჯვების დღე",
+                 (5, 12): "ანდრია პირველწოდებულის დღე", (5, 17): "ოჯახის სიწმინდის დღე", (5, 26): "დამოუკიდებლობის დღე",
+                 (8, 28): "მარიამობა", (10, 14): "მცხეთობა", (11, 23): "გიორგობა"}
+        lines = []
+        for yy in (y, y + 1):
+            e = workdays.orthodox_easter(yy)
+            ev = {e - _dt.timedelta(days=2): "დიდი პარასკევი", e - _dt.timedelta(days=1): "დიდი შაბათი", e: "აღდგომა",
+                  e + _dt.timedelta(days=1): "მიცვალებულთა მოხსენიება"}
+            for day in sorted(workdays.holidays(yy)):
+                lines.append(f"{day:%d.%m.%Y}  —  {names.get((day.month, day.day)) or ev.get(day, '')}")
+        tk.Label(d, text=f"კანონით დადგენილი უქმე დღეები ({y}–{y + 1}) — ავტომატურად ითვლება; შაბათ-კვირაც არასამუშაოა:",
+                 bg=CARD, fg=NAVY, font=A.f["smallb"]).pack(anchor="w", padx=14, pady=(12, 4))
+        t1 = tk.Text(d, height=12, width=56, font=A.f["small"], bg="#F7F9FC", relief="flat", bd=0, padx=8, pady=6); t1.pack(padx=14)
+        t1.insert("1.0", "\n".join(lines)); t1.configure(state="disabled")
+        tk.Label(d, text="დამატებითი დასვენების დღეები (მაგ. მთავრობის დადგენილებით) — თითო ხაზზე, ფორმატი 25.12.2026:",
+                 bg=CARD, fg=NAVY, font=A.f["smallb"], wraplength=520, justify="left").pack(anchor="w", padx=14, pady=(12, 4))
+        t2 = tk.Text(d, height=5, width=56, font=A.f["entry"], relief="flat", highlightthickness=1, highlightbackground=BORDER, padx=6, pady=4,
+                     undo=True)
+        t2.pack(padx=14)
+        t2.insert("1.0", "\n".join(A.settings.get("extra_holidays", [])))
+
+        def save():
+            vals = []
+            for line in t2.get("1.0", "end").splitlines():
+                tt = parse_date(line.strip())
+                if tt:
+                    vals.append(date_dmy(tt))
+            A.settings["extra_holidays"] = vals; ud.save_settings(A.settings)
+            d.destroy(); self.recalc()
+        A._btn(d, "შენახვა", save, padx=20, pady=6).pack(pady=12)
+
+    # ---------------------------------------------------------------- generate
+    def generate(self):
+        if self._busy or any(s._after or any(f["kind"] == "pending" for f in s.files) for s in self.slots):
+            messagebox.showinfo("წერილი", "დოკუმენტები ჯერ კიდევ მუშავდება — მოიცადეთ რამდენიმე წამი.")
+            return
+        slots = self.active_slots()
+        if not slots:
+            messagebox.showinfo("წერილი", "ჯერ ჩააგდეთ კონფიგურაციის დოკუმენტები.")
+            return
+        multi = len(slots) > 1
+        probs = []
+        for s in slots:
+            for k, label, _ in SLOT_FIELDS:
+                val = s.vars[k].get().strip()
+                if not val:
+                    probs.append(f"კონფ. №{s.idx}: „{label}“ ცარიელია")
+                elif k == "contract_date" and not parse_date(val):
+                    probs.append(f"კონფ. №{s.idx}: ხელშეკრულების თარიღი ვერ ამოვიცანი")
+                elif k == "old_code" and not engine.CAD_RE.fullmatch(render.num(val)):
+                    probs.append(f"კონფ. №{s.idx}: საკადასტრო კოდი არასწორი ფორმატისაა")
+        if not self.sv["new_code"].get().strip():
+            probs.append("ამჟამინდელი (გაერთიანებული) საკადასტრო კოდი ცარიელია")
+        if not multi:
+            if not parse_date(self.sv["cover_date"].get()):
+                probs.append("განცხადების თარიღი ცარიელია ან არასწორია")
+            if not self.sv["qn"].get().strip():
+                probs.append("განცხადების ნომერი ცარიელია")
+        if not parse_date(self.deadline.get()):
+            if not self.fee.get():
+                messagebox.showwarning("საფასური", "აირჩიეთ საფასური — მისით დაითვლება პასუხის ვადა.")
+                return
+            probs.append("წერილში მისათითებელი თარიღი ცარიელია")
+        if probs and not messagebox.askyesno("გადაამოწმეთ", "ყურადღება:\n\n• " + "\n• ".join(probs) + "\n\nმაინც შევქმნა წერილი?"):
+            return
+        import datetime as _dt
+        v = {"slots": [s.values() for s in slots], "new_code": self.sv["new_code"].get(), "cover_date": self.sv["cover_date"].get(),
+             "qn": self.sv["qn"].get(), "deadline": self.deadline.get(), "year": _dt.date.today().year}
+        outdir = self._out_dir(slots)
+        safe = re.sub(r'[\\/:*?"<>|]', "_", f"წერილი ურბანულს - {fix_symbols(v['new_code']).lstrip('№') or 'ს.კ'}")
+        path = filedialog.asksaveasfilename(title="წერილის შენახვა", initialdir=outdir, initialfile=safe + ".docx",
+                                            defaultextension=".docx", filetypes=[("Word", "*.docx")])
+        if not path:
+            return
+        A = self.app
+        A.settings["letter_out_dir"] = os.path.dirname(path); ud.save_settings(A.settings)
+        try:
+            render.render_letter(ud.user_tpl("letterN" if multi else "letter1"), path, v)
+        except render.TemplateError as e:
+            messagebox.showerror("შაბლონის შეცდომა", "შაბლონში {{ }} ან {% %} ჩანაწერი დაზიანებულია.\n\n"
+                                 f"დეტალები: {e}\n\nგაასწორეთ შაბლონი ან აღადგინეთ საწყისი.")
+            return
+        except PermissionError:
+            messagebox.showerror("შეცდომა", "ფაილი ვერ შეინახა — შესაძლოა Word-ში უკვე ღიაა. დახურეთ და სცადეთ თავიდან.")
+            return
+        except Exception:
+            messagebox.showerror("შეცდომა", traceback.format_exc()[-800:])
+            return
+        self.status.configure(text="✔ შენახულია: " + path)
+        ud.open_path(path)
+
+    def _out_dir(self, slots):
+        contract = next((s.contract_path() for s in slots if s.contract_path()), None)
+        if contract:
+            cdir = os.path.dirname(contract); parent = os.path.dirname(cdir)
+            for base in (parent, cdir):
+                try:
+                    subs = sorted(e for e in os.listdir(base) if os.path.isdir(os.path.join(base, e)))
+                except Exception:
+                    continue
+                for e in subs:
+                    if "ურბანულ" in e or "წერილ" in e:
+                        return os.path.join(base, e)
+            return parent or cdir
+        return self.app.settings.get("letter_out_dir") or os.path.join(os.path.expanduser("~"), "Documents")
+
+
+# ====================================================================== მესამე ეტაპი
+SEND_FIELDS = {
+    "order": ("ხელმოწერილი ბრძანება", SEND_COLOR, [
+        ("order_date", "ბრძანების თარიღი", FIELD_W),
+        ("order_num", "ბრძანების ნომერი  (ბ61.…)", FIELD_W)]),
+    "app": ("განცხადება", LETTER_COLOR, [
+        ("cover_date", "განცხადების თარიღი", FIELD_W),
+        ("qn", "განცხადების ნომერი  (QN… ან …-61)", FIELD_W)]),
+}
+
+
+class DocflowProgress(tk.Toplevel):
+    """docflow-ის მომზადების მიმდინარეობა — პროგრამის შიგნით (Chrome ამ დროს ფონურად მუშაობს).
+    დასრულებისას: ხმა, ფანჯრის გამოჩენა/ციმციმი და რამდენიმე წამში Chrome-ის გახსნა."""
+    REVEAL_SEC = 2                     # ადრე 5 — ზედმეტი ლოდინი; „არა, მოგვიანებით“ ისევ შეიძლება
+
+    def __init__(self, app, number, steps):
+        super().__init__(app, bg=CARD)
+        self.app, self.f = app, app.f
+        self.title(f"docflow — {number}")
+        self.number = number
+        self.transient(app)                      # პროგრამის ჩაკეცვისას ესეც იკეცება
+        self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", self.withdraw)   # დახურვა = ფონურად გაგრძელება
+        self.on_stop = None
+        self.on_restart = None
+        self._after = None
+        f = self.f
+        self.head = tk.Frame(self, bg=BLUE); self.head.pack(fill="x")
+        self.title_lbl = tk.Label(self.head, text=f"🌐  docflow-ში მზადდება: {number}", bg=BLUE, fg="white",
+                                  font=f["h2"], padx=16, pady=10, anchor="w")
+        self.title_lbl.pack(fill="x")
+        body = tk.Frame(self, bg=CARD); body.pack(fill="both", padx=18, pady=12)
+        self.rows = []
+        for i, t in enumerate(steps):
+            r = tk.Frame(body, bg=CARD); r.pack(fill="x", pady=2)
+            ic = tk.Label(r, text="○", bg=CARD, fg=MUTED, font=f["base"], width=2); ic.pack(side="left")
+            lb = tk.Label(r, text=t, bg=CARD, fg=MUTED, font=f["base"], anchor="w"); lb.pack(side="left")
+            self.rows.append((ic, lb))
+        self.bar = RProgress(body, bg=CARD, color=BLUE); self.bar.pack(fill="x", pady=(12, 6))
+        self.bar.start(12)
+        self.msg = tk.Label(body, text="იწყება…", bg=CARD, fg=MUTED, font=f["small"], anchor="w", justify="left", wraplength=420)
+        self.msg.pack(fill="x")
+        self.note = tk.Label(body, text="შეგიძლიათ პროგრამა ჩაკეცოთ და სხვა საქმე გააკეთოთ — დასრულებისას შეგატყობინებთ.",
+                             bg=CARD, fg=MUTED, font=f["tiny"], anchor="w", justify="left", wraplength=420)
+        self.note.pack(fill="x", pady=(6, 0))
+        self.btns = tk.Frame(self, bg=CARD); self.btns.pack(fill="x", padx=18, pady=(0, 14))
+        self._set_buttons([("⏬  ჩაკეცვა", self._minimize, "#2C4D78"), ("↻  თავიდან", self._restart, "#2C4D78"),
+                           ("■  შეჩერება", self._stop, "#9AA9BC")])
+        self.cur = -1
+        self.update_idletasks()
+        x = app.winfo_rootx() + (app.winfo_width() - self.winfo_reqwidth()) // 2
+        y = app.winfo_rooty() + (app.winfo_height() - self.winfo_reqheight()) // 3
+        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+    def refocus(self):
+        """უხილავმა Chrome-მა ფოკუსი წაიღო → ვაბრუნებთ (თორემ აკრეფილი ტექსტი უხილავ ფანჯარაში წავა).
+        თუ მომხმარებელმა პროგრამა ჩაკეცა — არ ვაამოწმებთ, სხვა საქმეს არ ვუშლით ხელს."""
+        try:
+            if not self.winfo_exists() or self.app.state() == "iconic" or self.state() == "withdrawn":
+                return
+            self.lift(); self.focus_force()
+            if ud.IS_WIN:
+                import ctypes
+                ctypes.windll.user32.SetForegroundWindow(int(self.wm_frame(), 16))
+        except Exception:
+            pass
+
+    def _set_buttons(self, items):
+        for w in self.btns.winfo_children():
+            w.destroy()
+        for text, cmd, bg in items:
+            self.app._btn(self.btns, text, cmd, bg=bg, active=bg, padx=14, pady=6).pack(side="right", padx=(8, 0))
+
+    def _minimize(self):
+        self.app.iconify()
+
+    def _stop(self):
+        if self.on_stop:
+            self.on_stop()
+        self.msg.configure(text="ვაჩერებ…")
+
+    def _restart(self):
+        if self.on_restart:
+            self.on_restart()
+
+    def step(self, i):
+        if not self.winfo_exists():
+            return
+        for j, (ic, lb) in enumerate(self.rows):
+            if j < i:
+                ic.configure(text="✔", fg=GREEN); lb.configure(fg=TEXT, font=self.f["base"])
+            elif j == i:
+                ic.configure(text="⏳", fg=BLUE); lb.configure(fg=NAVY, font=(self.f["base"][0], self.f["base"][1], "bold"))
+        self.cur = i
+
+    def message(self, m):
+        if not self.winfo_exists():
+            return
+        if m.startswith("LOGIN:"):               # საჭიროა მომხმარებელი — ყურადღება
+            self.msg.configure(text="👉 " + m[6:], fg="#B4232A")
+            self._attention(sound=True)
+        else:
+            self.msg.configure(text=m, fg=MUTED)
+
+    def _attention(self, sound=True):
+        """ყურადღების მიპყრობა: პროგრამა ჩაკეცილია → ამოდის, ამ ფანჯარას წინ სწევს, Windows-ზე taskbar ციმციმებს."""
+        A = self.app
+        try:
+            if A.state() == "iconic":
+                A.deiconify()
+            if self.state() == "withdrawn":
+                self.deiconify()
+            self.lift(); self.attributes("-topmost", True)
+            self.after(2500, lambda: self.winfo_exists() and self.attributes("-topmost", False))
+        except Exception:
+            pass
+        if sound:
+            try:
+                import winsound
+                winsound.MessageBeep(0x40)
+            except Exception:
+                A.bell()
+        if ud.IS_WIN:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class FLASHWINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", wintypes.UINT), ("hwnd", wintypes.HWND), ("dwFlags", wintypes.DWORD),
+                                ("uCount", wintypes.UINT), ("dwTimeout", wintypes.DWORD)]
+                hwnd = int(A.wm_frame(), 16)
+                fi = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x3 | 0xC, 0, 0)   # FLASHW_ALL | FLASHW_TIMERNOFG
+                ctypes.windll.user32.FlashWindowEx(ctypes.byref(fi))
+            except Exception:
+                pass
+
+    def _finish(self, color, title):
+        self.bar.stop(); self.bar.pack_forget()
+        self.head.configure(bg=color); self.title_lbl.configure(bg=color, text=title)
+
+    def _user_here(self):
+        """მომხმარებელი ახლა პროგრამას უყურებს? (პროგრამის ან ამ ფანჯრის ფოკუსი; ჩაკეცილი — არა)."""
+        try:
+            if self.app.state() == "iconic":
+                return False
+            if ud.IS_WIN:
+                import ctypes
+                fg = ctypes.windll.user32.GetForegroundWindow()
+                return fg in (int(self.app.wm_frame(), 16), int(self.wm_frame(), 16))
+            return self.app.focus_displayof() is not None
+        except Exception:
+            return True
+
+    def _sound_flash(self):
+        try:
+            import winsound
+            winsound.MessageBeep(0x40)
+        except Exception:
+            self.app.bell()
+        if ud.IS_WIN:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class FLASHWINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", wintypes.UINT), ("hwnd", wintypes.HWND), ("dwFlags", wintypes.DWORD),
+                                ("uCount", wintypes.UINT), ("dwTimeout", wintypes.DWORD)]
+                fi = FLASHWINFO(ctypes.sizeof(FLASHWINFO), int(self.app.wm_frame(), 16), 0x3 | 0xC, 0, 0)
+                ctypes.windll.user32.FlashWindowEx(ctypes.byref(fi))
+            except Exception:
+                pass
+
+    def done(self, report, reveal):
+        """დასრულება. მომხმარებელი პროგრამაშია → მოკლე ათვლა და Chrome თავად იხსნება (ათვლის გაუქმება
+        შეიძლება). სხვა საქმითაა დაკავებული (პროგრამა ჩაკეცილია/სხვა ფანჯარაშია) → ეკრანის კუთხეში
+        შეტყობინება „გახსნა“ ღილაკით: Chrome მხოლოდ მისი სურვილით იხსნება და მუშაობას არ აწყვეტინებს."""
+        if not self.winfo_exists():
+            return
+        self.step(len(self.rows))
+        self._finish(GREEN, "✔  docflow მზადაა")
+        self.msg.pack_forget()                      # ანგარიშის ტექსტი ფანჯარაში აღარ ჩანს (სტატუსის ზოლშია)
+        self._reveal_fn = reveal
+        self._count = self.REVEAL_SEC
+        self._sound_flash()
+        if self._user_here():
+            self._set_buttons([("არა, მოგვიანებით", self._cancel_count, "#9AA9BC"), ("🌐  Chrome ახლავე", self._reveal, BLUE)])
+            self._tick()
+        else:
+            self.note.configure(text="Chrome გაიხსნება, როცა „გახსნას“ დააჭერთ.", fg=MUTED)
+            self._set_buttons([("დახურვა", self.destroy, "#9AA9BC"), ("🌐  Chrome-ში გახსნა", self._reveal, BLUE)])
+            Toast(self.app, "✔  docflow მზადაა", f"{self.number} — შეამოწმეთ და „დაფიქსირება“ თავად დააჭირეთ.",
+                  GREEN, "🌐  გახსნა", self._reveal)
+
+    def _cancel_count(self):
+        if self._after:
+            self.after_cancel(self._after); self._after = None
+        self.note.configure(text="Chrome-ს მაშინ გავხსნი, როცა „Chrome ახლავე“-ს დააჭერთ.", fg=MUTED)
+        self._set_buttons([("დახურვა", self.destroy, "#9AA9BC"), ("🌐  Chrome ახლავე", self._reveal, BLUE)])
+
+    def _tick(self):
+        if not self.winfo_exists():
+            return
+        if self._count <= 0:
+            self._reveal(); return
+        self.note.configure(text=f"Chrome გაიხსნება {self._count} წამში…", fg=BLUE)
+        self._count -= 1
+        self._after = self.after(1000, self._tick)
+
+    def _reveal(self):
+        if self._after:
+            self.after_cancel(self._after); self._after = None
+        if not self.winfo_exists():
+            return
+        self.note.configure(text="Chrome-ის ფანჯარა გაიხსნა.", fg=MUTED)
+        self._set_buttons([("დახურვა", self.destroy, "#9AA9BC"), ("🌐  Chrome ახლავე", self._reveal, BLUE)])
+        fn = self._reveal_fn
+        if ud.IS_WIN:
+            # Windows აქტიურ ფანჯარას სხვა პროგრამას ფოკუსის წართმევის უფლებას არ აძლევს — ჩვენ ვრთავთ,
+            # თორემ Chrome „იხსნება“, მაგრამ პროგრამის უკან რჩება
+            try:
+                import ctypes
+                ctypes.windll.user32.AllowSetForegroundWindow(-1)    # ASFW_ANY
+            except Exception:
+                pass
+
+        def run():
+            try:
+                fn()
+            except Exception as e:                  # e=e: ადრე lambda-ში e უკვე წაშლილი იყო (NameError, errors.log)
+                self.app.after(0, lambda e=e: self.winfo_exists() and self.note.configure(text=f"Chrome ვერ გამოვაჩინე: {e}", fg="#B4232A"))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _show_me(self):
+        try:
+            if self.app.state() == "iconic":
+                self.app.deiconify()
+            if self.state() == "withdrawn":
+                self.deiconify()
+            self.lift(); self.focus_force()
+        except Exception:
+            pass
+
+    def failed(self, err, reveal):
+        if not self.winfo_exists():
+            return
+        if self.cur >= 0:
+            self.rows[self.cur][0].configure(text="✖", fg="#B4232A")
+        self._finish("#B4232A", "✖  docflow — ვერ დასრულდა")
+        self.msg.configure(text=err, fg="#B4232A")
+        self.note.configure(text="Chrome-ის ფანჯარაში შეგიძლიათ ნახოთ, სად გაჩერდა.", fg=MUTED)
+        self._reveal_fn = reveal
+        self.note.configure(text="„თავიდან“ — Chrome ითიშება და მომზადება სუფთად იწყება (პროგრამის დახურვა საჭირო არ არის).",
+                            fg=MUTED)
+        self._set_buttons([("დახურვა", self.destroy, "#9AA9BC"), ("🌐  Chrome-ის ჩვენება", self._reveal, "#2C4D78"),
+                           ("↻  თავიდან", self._restart, BLUE)])
+        self._sound_flash()
+        if self._user_here():
+            self._show_me()
+        else:
+            Toast(self.app, "✖  docflow — ვერ დასრულდა", f"{self.number} — დეტალები პროგრამაშია.",
+                  "#B4232A", "ნახვა", self._show_me)
+
+
+class LexAddDialog(tk.Toplevel):
+    """ხელით შესწორებული ბრუნვის ლექსიკონში დამატება (v38). ჩანს, რა ჩაიწერება: სიტყვა (სახელობითი) →
+    ნათესაობითი და როგორ გამოჩნდება დოკუმენტში. თუ პროგრამამ საწყისი ფორმა არასწორად ამოიცნო — იქვე სწორდება.
+    „დამატება“ ინახავს; ლექსიკონის ფანჯარა (თუ ღიაა) მაშინვე ახლდება."""
+    W = 560
+
+    def __init__(self, app, owner, pairs):
+        super().__init__(app, bg=BG)
+        hidden_toplevel(self)
+        self.app, self.owner, self.pairs = app, owner, pairs
+        A, f = app, app.f
+        self.title("ლექსიკონში დამატება")
+        self.transient(app)
+        self.resizable(False, False)
+        try:
+            self.iconbitmap(ud.ICON)
+        except Exception:
+            pass
+        head = tk.Frame(self, bg=NAVY); head.pack(fill="x")
+        badge = tk.Label(head, image=icons.icon(A, "book", 22, "#FFFFFF"), bg=BLUE, padx=8, pady=8)
+        badge._round_r = 8
+        badge.pack(side="left", padx=(18, 10), pady=12)
+        tk.Label(head, text="ლექსიკონში დამატება", bg=NAVY, fg="white", font=f["h1"]).pack(side="left")
+        bot = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER); bot.pack(side="bottom", fill="x")
+        A._btn(bot, "დამატება", self.submit, bg=GREEN, active=GREEN_D, font=f["btn"], padx=22, pady=8,
+               icon="plus").pack(side="right", padx=14, pady=10)
+        A._btn(bot, "გაუქმება", self.close, bg="#E6EBF2", active="#D5DCE6", fg=TEXT, padx=14, pady=6).pack(side="right", pady=10)
+        body = tk.Frame(self, bg=BG); body.pack(fill="both", expand=True, padx=14, pady=12)
+        c, b, _ = A._card(body, "რა ჩაიწერება ლექსიკონში", BLUE); c.pack(fill="x")
+        tk.Label(b, text="შემდეგში პროგრამა ამ სიტყვას თავად დაწერს ასე. თუ საწყისი ფორმა არასწორადაა ამოცნობილი, "
+                         "შეასწორეთ.", bg=CARD, fg=MUTED, font=f["small"], wraplength=self.W - 70, justify="left",
+                 anchor="w").pack(fill="x", pady=(6, 4))
+        self.rows = []
+        for i, (nom, gen) in enumerate(pairs):
+            if i:
+                tk.Frame(b, bg=BORDER, height=1).pack(fill="x", pady=(8, 2))
+            row = tk.Frame(b, bg=CARD); row.pack(fill="x", pady=(4, 0))
+            use = tk.BooleanVar(value=True)
+            if len(pairs) > 1:
+                tk.Checkbutton(row, variable=use, bg=CARD, activebackground=CARD, highlightthickness=0,
+                               command=lambda: self._refresh()).pack(side="left", anchor="s", pady=(0, 4))
+            wv, gv = tk.StringVar(value=nom), tk.StringVar(value=gen)
+            ents = []
+            for j, (var, lbl) in enumerate(((wv, "სიტყვა (ვინ? რა?)"), (gv, "ნათესაობითი (ვისი? რისი?)"))):
+                if j:
+                    tk.Label(row, text="→", bg=CARD, fg=MUTED, font=f["h2"]).pack(side="left", anchor="s", padx=8, pady=(0, 4))
+                col = tk.Frame(row, bg=CARD); col.pack(side="left")
+                tk.Label(col, text=lbl, bg=CARD, fg=MUTED, font=f["small"]).pack(anchor="w", pady=(0, 1))
+                e = tk.Entry(col, textvariable=var, width=20, font=f["entry"], relief="flat", bd=0, highlightthickness=1,
+                             highlightbackground=BORDER, highlightcolor=BLUE, fg=TEXT)
+                e.pack(ipady=4)
+                e.bind("<Return>", lambda ev: self.submit())
+                A.hist[str(var)] = History(var)
+                ents.append(e)
+                var.trace_add("write", lambda *a: self._refresh())
+            note = tk.Label(b, text=" ", bg=CARD, fg="#B54708", font=f["small"], anchor="w")
+            note.pack(fill="x", pady=(4, 0))
+            prev = tk.Label(b, text=" ", bg="#F2F6FD", fg=NAVY, font=f["base"], anchor="w", justify="left",
+                            padx=10, pady=6, wraplength=self.W - 70)
+            prev.pack(fill="x", pady=(4, 0))
+            self.rows.append({"use": use, "w": wv, "g": gv, "ents": ents, "note": note, "prev": prev})
+        self._refresh()
+        self.bind("<Escape>", lambda e: self.close())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.update_idletasks()
+        h = self.winfo_reqheight()
+        x = app.winfo_rootx() + (app.winfo_width() - self.W) // 2
+        y = app.winfo_rooty() + (app.winfo_height() - h) // 2
+        self.geometry(f"{self.W}x{h}+{max(0, x)}+{max(0, y)}")
+        show_built(self, 180)
+        self.grab_set()
+        self.after(60, lambda: self.rows[0]["ents"][1].focus_set() if self.rows else None)
+
+    def _refresh(self):
+        import lexicon
+        for r in self.rows:
+            w, g = r["w"].get().strip(), r["g"].get().strip()
+            old = lexicon.lookup(w) if w else None
+            r["note"].configure(text=f"ლექსიკონში ახლა წერია „{old}“ — შეიცვლება." if old and old != g else " ")
+            on = r["use"].get()
+            r["prev"].configure(text=(f"დოკუმენტში:  „{g} ქუჩის №5-ში“  ·  „{g} ქუჩაზე“" if g and on else " "),
+                                fg=NAVY if on else MUTED)
+
+    def submit(self):
+        import lexicon
+        todo = []
+        for r in self.rows:
+            if not r["use"].get():
+                continue
+            w, g = r["w"].get().strip(), r["g"].get().strip()
+            if not re.fullmatch(r"[ა-ჰ][ა-ჰ\-]*", w) or not re.fullmatch(r"[ა-ჰ][ა-ჰ\-]*", g):
+                e = r["ents"][0 if not re.fullmatch(r"[ა-ჰ][ა-ჰ\-]*", w) else 1]
+                e.focus_set()
+                e.configure(highlightbackground="#D92D20")
+                animate(e, {"highlightbackground": BORDER}, 900, 700)
+                return
+            todo.append((w, g))
+        for w, g in todo:
+            lexicon.put(w, g)
+        done = self.app.__dict__.setdefault("_lex_done", set())
+        done.update(self.pairs)                  # იგივე შეთავაზება ამ სესიაში აღარ გამოჩნდება
+        done.update(todo)
+        if todo:
+            self.app._lexicon_changed()
+            lw = getattr(self.app, "_lexicon_win", None)
+            if lw is not None and lw.winfo_exists():
+                lw.rebuild(flash=todo[-1][0])
+        self.app._lex_hide(self.owner, ok=bool(todo))
+        self.close()
+
+    def close(self):
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        if getattr(self.app, "_lexadd_win", None) is self:
+            self.app._lexadd_win = None
+        fade_window(self, 1.0, 0.0, 140, self.destroy)
+
+
+class LexiconDialog(tk.Toplevel):
+    """ბრუნვების ლექსიკონი (v37) — სიტყვა → ნათესაობითი. ლექსიკონის ფორმა წესზე მაღლა დგას (lexicon.py).
+    ზედა ბარათში — დამატება/შესწორება (ახალ სიტყვაზე პროგრამა წესით სთავაზობს ფორმას, საჭიროა მხოლოდ
+    შესწორება), ქვემოთ — ჩანაწერები ძებნით; თითო სტრიქონზე ✎ (შესწორება) და ნაგვის ყუთი (წაშლა; 10 წამი
+    „დაბრუნება“). ცვლილება მაშინვე ინახება. სტილი — პროგრამის ბარათები, ღილაკები და ხატულები."""
+    W, H = 820, 720
+
+    def __init__(self, app, word=None, gen=None):
+        super().__init__(app, bg=BG)
+        hidden_toplevel(self)                    # (იხ. hidden_toplevel — ადრე ფანჯარა წამიერად ქრებოდა და ჩნდებოდა)
+        self.app, A, f = app, app, app.f
+        self.title("ბრუნვების ლექსიკონი")
+        self.transient(app)
+        try:
+            self.iconbitmap(ud.ICON)
+        except Exception:
+            pass
+        # პროგრამის ცენტრში, მაგრამ ყოველთვის ეკრანის ფარგლებში (ფანჯარა ეკრანის კიდესთან რომ იყოს)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        H = min(self.H, sh - 90)
+        x = app.winfo_rootx() + (app.winfo_width() - self.W) // 2
+        y = app.winfo_rooty() + (app.winfo_height() - H) // 2
+        x = max(0, min(x, sw - self.W))
+        y = max(0, min(y, sh - H - 60))
+        self.geometry(f"{self.W}x{H}+{x}+{y}")
+        self.minsize(560, 480)
+        # სათაური
+        head = tk.Frame(self, bg=NAVY); head.pack(fill="x")
+        badge = tk.Label(head, image=icons.icon(A, "book", 22, "#FFFFFF"), bg=BLUE, padx=8, pady=8)
+        badge._round_r = 8
+        badge.pack(side="left", padx=(18, 10), pady=12)
+        tk.Label(head, text="ბრუნვების ლექსიკონი", bg=NAVY, fg="white", font=f["h1"]).pack(side="left")
+        # ქვედა ზოლი
+        bot = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER); bot.pack(side="bottom", fill="x")
+        self.bot = bot
+        A._btn(bot, "დახურვა", self.close, font=f["btn"], padx=22, pady=8).pack(side="right", padx=14, pady=10)
+        A._btn(bot, "საწყისის აღდგენა", self.restore_seed, bg="#E6EBF2", active="#D5DCE6", fg=TEXT,
+               padx=12, pady=6, icon="undo").pack(side="right", pady=10)
+        # v39: ლექსიკონის გაზიარება — ექსპორტი ფაილში / იმპორტი (კოლეგის ლექსიკონი ემატება, არ ცვლის მთლიანად)
+        A._btn(bot, "ექსპორტი…", self.export, bg="#E6EBF2", active="#D5DCE6", fg=TEXT, padx=12, pady=6,
+               icon="upload").pack(side="left", padx=(14, 6), pady=10)
+        A._btn(bot, "იმპორტი…", self.import_, bg="#E6EBF2", active="#D5DCE6", fg=TEXT, padx=12, pady=6,
+               icon="download").pack(side="left", pady=10)
+
+        body = tk.Frame(self, bg=BG); body.pack(fill="both", expand=True, padx=14, pady=12)
+        # დამატება / შესწორება
+        c, b, _ = A._card(body, "დამატება", BLUE); c.pack(fill="x")
+        row = tk.Frame(b, bg=CARD); row.pack(fill="x", pady=(6, 2))
+        self.word, self.gen, self.loc = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self._gen_auto = True
+        self._editing = None
+        # v39: სიტყვა შეიძლება რამდენიმესიტყვიანი იყოს („დავით აღმაშენებელი“); ადგილობითი — არასავალდებულო
+        for i, (var, lbl) in enumerate(((self.word, "სიტყვა ან სახელი (ვინ? რა?)"), (self.gen, "ნათესაობითი (ვისი?)"),
+                                        (self.loc, "ადგილობითი (სად?) — თუ საჭიროა"))):
+            col = tk.Frame(row, bg=CARD); col.pack(side="left", padx=(0, 10))
+            tk.Label(col, text=lbl, bg=CARD, fg=MUTED, font=f["small"]).pack(anchor="w", pady=(0, 1))
+            e = tk.Entry(col, textvariable=var, width=19, font=f["entry"], relief="flat", bd=0, highlightthickness=1,
+                         highlightbackground=BORDER, highlightcolor=BLUE, fg=TEXT)
+            e.pack(ipady=4)
+            e.bind("<Return>", lambda ev: self.submit())
+            A.hist[str(var)] = History(var)
+            (self.__setattr__("e_word", e) if i == 0 else self.__setattr__("e_gen", e) if i == 1
+             else self.__setattr__("e_loc", e))
+        self.btn_add = A._btn(row, "დამატება", self.submit, padx=14, pady=6, icon="plus")
+        self.btn_add.pack(side="left", anchor="s", pady=(0, 1))
+        self.btn_cancel = A._btn(row, "", self.cancel_edit, bg="#E6EBF2", active="#D5DCE6", fg=TEXT, padx=8, pady=6, icon="x")
+        self.preview = tk.Label(b, text=" ", bg=CARD, fg=MUTED, font=f["small"], anchor="w")
+        self.preview.pack(fill="x", pady=(6, 0))
+        self.word.trace_add("write", lambda *a: self._word_changed())
+        self.gen.trace_add("write", lambda *a: self._gen_changed())
+        # ჩანაწერები
+        c2, b2, hdr2 = A._card(body, "ჩანაწერები", NAVY); c2.pack(fill="both", expand=True, pady=(10, 0))
+        # რაოდენობა — სათაურის გვერდით (ადრე ქვედა ზოლში იყო და ექსპორტი/იმპორტის ღილაკებთან არ ეტეოდა)
+        self.count = tk.Label(hdr2, text="", bg=CARD, fg=MUTED, font=f["small"])
+        self.count.pack(side="left", padx=(10, 0))
+        sf = tk.Frame(hdr2, bg=CARD); sf.pack(side="right")
+        tk.Label(sf, image=icons.icon(A, "search", 14, MUTED), bg=CARD).pack(side="left", padx=(0, 4))
+        self.q = tk.StringVar()
+        qe = tk.Entry(sf, textvariable=self.q, width=18, font=f["base"], relief="flat", bd=0, highlightthickness=1,
+                      highlightbackground=BORDER, highlightcolor=BLUE, fg=TEXT)
+        qe.pack(side="left", ipady=3)
+        self.q.trace_add("write", lambda *a: self._filter())
+        self.sa = ScrollArea(b2, CARD); self.sa.pack(fill="both", expand=True, pady=(6, 0))
+        A.scrollables.append(self.sa)
+        self.rows = {}
+        self._undo = None
+        self.bind("<Escape>", lambda e: self.close())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.rebuild()
+        if word:
+            self.edit(word, gen)
+        show_built(self, 200)
+        self.after(60, self.e_word.focus_set)
+
+    # ---------------------------------------------------------- სია
+    def rebuild(self, flash=None):
+        import lexicon
+        keep = self.sa.off                               # წაშლისას სია ადგილზე რჩება (თავში აღარ ხტება)
+        for r in self.rows.values():
+            r.destroy()
+        self.rows = {}
+        F = self.sa.inner
+        for w, g, lc in lexicon.items3():
+            r = tk.Frame(F, bg=CARD)
+            tk.Label(r, text=w, bg=CARD, fg=TEXT, font=self.app.f["entry"], width=22, anchor="w").pack(side="left", padx=(4, 0))
+            tk.Label(r, text="→", bg=CARD, fg=MUTED, font=self.app.f["base"]).pack(side="left", padx=8)
+            tk.Label(r, text=g, bg=CARD, fg=NAVY, font=self.app.f["entry"], width=22, anchor="w").pack(side="left")
+            tk.Label(r, text=lc, bg=CARD, fg=MUTED, font=self.app.f["base"], anchor="w").pack(side="left", padx=(6, 0))
+            self.app._btn(r, "", lambda w=w: self.delete(w), bg="#F3F5F9", active="#FBE4E4", fg="#B42318",
+                          padx=7, pady=4, icon="trash").pack(side="right", padx=(4, 6), pady=2)
+            self.app._btn(r, "", lambda w=w, g=g, lc=lc: self.edit(w, g, lc), bg="#F3F5F9", active="#E4ECFB", fg=BLUE,
+                          padx=7, pady=4, icon="edit").pack(side="right", pady=2)
+            r._key = w
+            self.rows[w] = r
+        self._filter(reset=False)
+        self.update_idletasks()
+        self.sa.scroll_to(keep, smooth=False)
+        try:
+            import quchebi
+            extra = f"  ·  + ქუჩების ცნობარი: {quchebi.count()}"
+        except Exception:
+            extra = ""
+        self.count.configure(text=f"{len(self.rows)} ჩანაწერი" + extra)
+        if flash and flash in self.rows:
+            r = self.rows[flash]
+            self.after(30, lambda: (self.sa.scroll_into_view(r), self._flash(r)) if r.winfo_exists() else None)
+
+    def _flash(self, r):
+        """ახალი/შესწორებული სტრიქონი წამიერად ფერდება და რბილად ქრება."""
+        for w in [r] + [c for c in r.winfo_children() if isinstance(c, tk.Label)]:
+            try:
+                w.configure(bg="#DCE8FD")
+                animate(w, {"bg": CARD}, 1200, 300)
+            except tk.TclError:
+                pass
+
+    def _filter(self, reset=True):
+        q = self.q.get().strip()
+        for r in self.rows.values():
+            r.pack_forget()
+        for w, r in self.rows.items():                  # ანბანის რიგით
+            if not q or q in w or q in r.winfo_children()[2].cget("text") or q in r.winfo_children()[3].cget("text"):
+                r.pack(fill="x", pady=1)
+        if reset:
+            self.sa.yview_moveto(0)
+
+    # ---------------------------------------------------------- დამატება / შესწორება
+    def _word_changed(self):
+        import lexicon
+        import quchebi
+        w = self.word.get().strip()
+        if self._gen_auto:
+            # რამდენიმე სიტყვა — ბრუნდება ბოლო; ჯერ ქუჩების ცნობარი, მერე წესი
+            parts = w.split()
+            lw = parts[-1] if parts else ""
+            gl = (quchebi.genitive(lw) or engine.street_gen_rule(lw)) if lw else ""
+            g = lexicon.lookup(w) or (" ".join(parts[:-1] + [gl]) if lw else "")
+            self._setting_gen = True
+            self.gen.set(g)
+            self._setting_gen = False
+        exists = bool(w) and lexicon.lookup(w) is not None
+        self.btn_add.configure(text="შენახვა" if (exists or self._editing) else "დამატება",
+                               icon="check" if (exists or self._editing) else "plus")
+        self._preview()
+
+    def _gen_changed(self):
+        if not getattr(self, "_setting_gen", False):
+            self._gen_auto = not self.gen.get().strip()
+        self._preview()
+
+    def _preview(self):
+        g = self.gen.get().strip()
+        lc = self.loc.get().strip()
+        # სტრიქონი ყოველთვის დგას (ცარიელიც) — ტექსტის გაჩენა ქვემოთ სიას აღარ წევს
+        t = f"დოკუმენტში:  „{g} ქუჩის №5-ში“  ·  „გიორგი {g} (პ.ნ.: …)“" if g else " "
+        if g and lc:
+            t += f"  ·  „ქ. თბილისში, {lc}, …“"
+        self.preview.configure(text=t)
+
+    def edit(self, w, g=None, lc=None):
+        import lexicon
+        self._editing = w
+        self._gen_auto = False
+        self.word.set(w)
+        self._setting_gen = True
+        self.gen.set(g or lexicon.lookup(w) or "")
+        self._setting_gen = False
+        self.loc.set(lc if lc is not None else (lexicon.lookup_loc(w) or ""))
+        self.btn_add.configure(text="შენახვა", icon="check")
+        if not self.btn_cancel.winfo_manager():
+            self.btn_cancel.pack(side="left", anchor="s", pady=(0, 1), padx=(6, 0))
+        for k, r in self.rows.items():
+            r.configure(bg="#EEF4FF" if k == w else CARD)
+            for c in r.winfo_children():
+                if isinstance(c, tk.Label):
+                    c.configure(bg="#EEF4FF" if k == w else CARD)
+        self.e_gen.focus_set(); self.e_gen.icursor("end")
+
+    def cancel_edit(self):
+        self._editing = None
+        self._gen_auto = True
+        self.word.set(""); self.gen.set(""); self.loc.set("")
+        self.btn_cancel.pack_forget()
+        for r in self.rows.values():
+            r.configure(bg=CARD)
+            for c in r.winfo_children():
+                if isinstance(c, tk.Label):
+                    c.configure(bg=CARD)
+        self._word_changed()
+        self.e_word.focus_set()
+
+    def submit(self):
+        import lexicon
+        w, g, lc = (re.sub(r"\s+", " ", x.get().strip()) for x in (self.word, self.gen, self.loc))
+        if not w or not g:
+            (self.e_word if not w else self.e_gen).focus_set()
+            return
+        ok = lambda x: re.fullmatch(r"[ა-ჰ][ა-ჰ\-. ]*", x)
+        if not ok(w) or not ok(g) or (lc and not ok(lc)):
+            messagebox.showinfo("ლექსიკონი", "ჩაწერეთ ქართული ასოებით.", parent=self)
+            return
+        if self._editing and self._editing != w:
+            lexicon.remove(self._editing)
+        lexicon.put(w, g, lc)
+        self.cancel_edit()
+        self.rebuild(flash=w)
+        self.app._lexicon_changed()
+
+    def export(self):
+        import lexicon
+        p = filedialog.asksaveasfilename(parent=self, title="ლექსიკონის ექსპორტი", defaultextension=".json",
+                                         initialfile="ბრუნვების ლექსიკონი.json",
+                                         initialdir=os.path.join(os.path.expanduser("~"), "Documents"),
+                                         filetypes=[("ლექსიკონი", "*.json")])
+        if not p:
+            return
+        try:
+            n = lexicon.export_to(p)
+        except OSError as e:
+            messagebox.showerror("ექსპორტი", f"ფაილი ვერ შეინახა:\n{e}", parent=self)
+            return
+        Toast(self.app, "ლექსიკონი შენახულია", f"{n} ჩანაწერი → {os.path.basename(p)}\n"
+              "ფაილი კოლეგას გაუგზავნეთ — მან „იმპორტი…“-ით დაამატოს.", GREEN, auto_close=8)
+
+    def import_(self):
+        import lexicon
+        p = filedialog.askopenfilename(parent=self, title="ლექსიკონის იმპორტი", filetypes=[("ლექსიკონი", "*.json")])
+        if not p:
+            return
+        try:
+            rows = lexicon.read_import(p)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("იმპორტი", f"ფაილი ვერ წავიკითხე — ბრუნვების ლექსიკონი არ არის.\n\n{e}", parent=self)
+            return
+        cur = {a: b for a, b, _c in lexicon.items3()}
+        new = sum(1 for a, _b, _c in rows if a not in cur)
+        chg = sum(1 for a, b, _c in rows if a in cur and cur[a] != b)
+        if not new and not chg:
+            messagebox.showinfo("იმპორტი", "ახალი ან განსხვავებული ჩანაწერი ფაილში არ არის.", parent=self)
+            return
+        if not messagebox.askyesno("იმპორტი", f"დაემატება: {new}\nშეიცვლება: {chg} (ფაილის ფორმით)\n\nგავაგრძელო?",
+                                   parent=self):
+            return
+        added, changed = lexicon.merge(rows)
+        self.rebuild()
+        self.app._lexicon_changed()
+        Toast(self.app, "ლექსიკონი განახლდა", f"დაემატა {added}, შეიცვალა {changed}.", GREEN, auto_close=6)
+
+    def delete(self, w):
+        import lexicon
+        g = lexicon.lookup(w)
+        lc = lexicon.lookup_loc(w)
+        lexicon.remove(w)
+        if self._editing == w:
+            self.cancel_edit()
+        self.rebuild()
+        self.app._lexicon_changed()
+        self._offer_undo(w, g, lc)
+
+    def _offer_undo(self, w, g, lc=None):
+        """წაშლის შემდეგ 10 წამი — „დაბრუნება“ (როგორც „ახალი ქეისის“ შემდეგ)."""
+        if self._undo is not None:
+            try:
+                self._undo.destroy()
+            except tk.TclError:
+                pass
+        left = [10]
+
+        def restore():
+            import lexicon
+            lexicon.put(w, g, lc or "")
+            kill()
+            self.rebuild(flash=w)
+            self.app._lexicon_changed()
+
+        btn = self.app._btn(self.bot, f"დაბრუნება ({left[0]})", restore, bg=CARD, active="#D5DCE6", fg=CARD,
+                            padx=12, pady=6, icon="undo")
+        btn.pack(side="right", padx=(0, 8), pady=10)
+        self._undo = btn
+        animate(btn, {"bg": "#E6EBF2", "fg": NAVY}, 360)
+
+        def kill():
+            if self._undo is btn:
+                self._undo = None
+            try:
+                btn.destroy()
+            except tk.TclError:
+                pass
+
+        def tick():
+            if self._undo is not btn:
+                return
+            if left[0] <= 0:
+                animate(btn, {"bg": CARD, "fg": CARD}, 300, done=kill)
+                return
+            try:
+                btn.configure(text=f"დაბრუნება ({left[0]})")
+            except tk.TclError:
+                return
+            left[0] -= 1
+            self.after(1000, tick)
+        tick()
+
+    def restore_seed(self):
+        import lexicon
+        if not messagebox.askyesno("ლექსიკონი", "ლექსიკონი დაუბრუნდეს საწყის ჩანაწერებს?\n"
+                                   "თქვენ მიერ დამატებული და შესწორებული ჩანაწერები წაიშლება.", parent=self):
+            return
+        lexicon.reset_to_seed()
+        self.cancel_edit()
+        self.rebuild()
+        self.app._lexicon_changed()
+
+    def close(self):
+        try:
+            self.app.scrollables.remove(self.sa)
+        except ValueError:
+            pass
+        self.app._lexicon_win = None
+        fade_window(self, 1.0, 0.0, 150, self.destroy)
+
+
+class Toast(tk.Toplevel):
+    """ეკრანის ქვედა მარჯვენა კუთხის შეტყობინება (Windows-ის შეტყობინებების მსგავსი): ამოცურდება,
+    ფოკუსს არ იპარავს, რჩება მანამ, სანამ მომხმარებელი არ დააჭერს. სხვა საქმეს არ აწყვეტინებს."""
+    W, H = 380, 112
+
+    def __init__(self, app, title, text, color, action_text=None, action=None, auto_close=0):
+        super().__init__(app, bg=color)
+        self.overrideredirect(True)
+        try:
+            self.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
+        try:
+            self.attributes("-topmost", True)
+        except Exception:
+            pass
+        f = app.f
+        # მომრგვალებული შეტყობინება: ფანჯრის ფონი გამჭვირვალეა, ჩარჩო — ფერადი, მომრგვალებული კუთხეებით
+        holder = self
+        if ui.rounded_popup(self, ud.IS_WIN):
+            holder = tk.Frame(self, bg=color); holder.pack(fill="both", expand=True)
+        body = tk.Frame(holder, bg=CARD); body.pack(fill="both", expand=True, padx=1, pady=1)
+        if holder is not self:
+            holder._round_r, holder._rc_inner = 12, body
+        top = tk.Frame(body, bg=CARD); top.pack(fill="x", padx=12, pady=(10, 2))
+        tk.Label(top, text=title, bg=CARD, fg=color, font=f["h2"], anchor="w").pack(side="left")
+        x = tk.Label(top, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=f["base"])
+        x.pack(side="right"); x.bind("<Button-1>", lambda e: self.close())
+        tk.Label(body, text=text, bg=CARD, fg=MUTED, font=f["small"], anchor="w", justify="left",
+                 wraplength=self.W - 40).pack(fill="x", padx=12)
+        btns = tk.Frame(body, bg=CARD); btns.pack(fill="x", padx=12, pady=(6, 10))
+        if action_text and action:
+            app._btn(btns, action_text, lambda: (self.close(), action()), bg=color, active=_mix(color, "#000000", 0.12),
+                     padx=14, pady=4).pack(side="right")
+            app._btn(btns, "მოგვიანებით", self.close, bg="#E6EBF2", active="#D5DCE6", fg=TEXT, padx=10, pady=4).pack(side="right", padx=(0, 8))
+        else:
+            app._btn(btns, "კარგი", self.close, bg="#E6EBF2", active="#D5DCE6", fg=TEXT, padx=14, pady=4).pack(side="right")
+        if auto_close:
+            self.after(int(auto_close * 1000), self.close)
+        self.geometry(f"{self.W}x10+-3000+-3000")
+        self.update_idletasks()
+        h = max(self.H, self.winfo_reqheight())         # სიმაღლე — ტექსტის მიხედვით (შრიფტი Windows-ზე დიდია)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self._x, self._y = sw - self.W - 18, sh - h - 64
+        self.geometry(f"{self.W}x{h}+{self._x}+{sh}")
+        self._slide(sh)
+        fade_window(self, 0.0, 1.0, 220)
+
+    def _slide(self, y):
+        if not self.winfo_exists():
+            return
+        # ამოცურება შენელებით (ადრე თანაბარი 24 px ბიჯით — ბოლოს „ჯახით“ ჩერდებოდა)
+        y = max(self._y, y - max(2, int((y - self._y) * 0.22)))
+        self.geometry(f"+{self._x}+{y}")
+        if y > self._y:
+            self.after(12, self._slide, y)
+
+    def close(self):
+        if getattr(self, "_closing", False):
+            return
+        self._closing = True
+
+        def kill():
+            try:
+                self.withdraw()                  # ჯერ დამალვა — დაშლისას კუთხეები არ უნდა „ციმციმებდეს“
+                self.destroy()
+            except Exception:
+                pass
+        try:
+            fade_window(self, float(self.attributes("-alpha")), 0.0, 160, kill)
+        except Exception:
+            kill()
+
+
+# ---------------------------------------------------------------- ქართული ასოები ველებში (Windows)
+# Windows 10/11-ში ჩართულია „Beta: Use Unicode UTF-8 for worldwide language support“ (სისტემის კოდირება
+# 65001). ამ დროს Tk 9 ქართულ განლაგებაზე აკრეფილ ასოს არასწორად კითხულობს: „ა“-ს ნაცვლად ველში
+# იწერება „áƒ“ (ასოს UTF-8 ბაიტები, Windows-1252-ით წაკითხული). ეს Tk-ის შეცდომაა, პროგრამის კოდი არ
+# მონაწილეობს; ამ პარამეტრის გარეშე (ჩვეულებრივ Windows 11-ზე) ყველაფერი სწორად მუშაობდა.
+# გამოსავალი: კლავიშის დაჭერისას სწორ ასოს Windows-ს თავად ვეკითხებით (ToUnicodeEx — მიმდინარე
+# განლაგება, Shift/CapsLock) და, თუ Tk-მ სხვა ჩასვა, ვცვლით. Windows-ის პარამეტრების შეცვლა საჭირო არ არის.
+_CP1252_HIGH = set(bytes(range(0x80, 0x100)).decode("cp1252", errors="ignore"))
+
+
+def _vk_char(vk):
+    """ვირტუალური კლავიშის კოდი → ასო მიმდინარე განლაგებით (ან None)."""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        u.GetKeyboardLayout.restype = ctypes.c_void_p
+        hkl = u.GetKeyboardLayout(0)
+        state = (ctypes.c_ubyte * 256)()
+        if not u.GetKeyboardState(state):
+            return None
+        u.MapVirtualKeyExW.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
+        sc = u.MapVirtualKeyExW(vk, 0, hkl)
+        buf = ctypes.create_unicode_buffer(8)
+        u.ToUnicodeEx.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int,
+                                  ctypes.c_uint, ctypes.c_void_p]
+        n = u.ToUnicodeEx(vk, sc, state, buf, 8, 4, hkl)      # 4 = კლავიატურის მდგომარეობა არ შეიცვალოს
+        return buf.value[:n] if n > 0 else None
+    except Exception:
+        return None
+
+
+def _fix_key_char(e):
+    """v39: გაეშვება Tk-ის ჩასმამდე (იხ. _prepend_class_binding) — სწორ ასოს თავად ვსვამთ და „break“-ით Tk-ის
+    ჩასმას ვაჩერებთ. ადრე ჯერ Tk „მოჯიბაკეს“ (áƒ…) სვამდა, შემდეგ ვასწორებდით — ეს შუალედური მდგომარეობა
+    ისტორიაში ჩაიწერებოდა: Ctrl+Z-ზე აკრეფილი ასოები ჯერ უცნაურ სიმბოლოებად იქცეოდა და მხოლოდ მეორედ ქრებოდა."""
+    ch = e.char or ""
+    # მხოლოდ მაშინ, როცა Tk ასოს „მოჯიბაკედ“ კითხულობს (Windows-1252-ის 0x80–0xFF სიმბოლოები: á, ƒ, Ã…)
+    if not ch or not all(c in _CP1252_HIGH for c in ch):
+        return None
+    good = _vk_char(e.keycode)
+    if not good or good == ch or not good.isprintable():
+        return None
+    w = e.widget
+    try:
+        if str(w.cget("state")) in ("disabled", "readonly"):
+            return "break"
+    except Exception:
+        pass
+    try:
+        if isinstance(w, tk.Text):
+            if w.tag_ranges("sel"):
+                w.delete("sel.first", "sel.last")
+            w.insert("insert", good)
+            w.see("insert")
+        else:
+            try:
+                if w.selection_present():
+                    w.delete("sel.first", "sel.last")
+            except Exception:
+                pass
+            i = w.index("insert")
+            w.insert(i, good)
+            w.icursor(i + len(good))
+            try:
+                w.xview("insert")
+            except Exception:
+                pass
+    except Exception:
+        log_error(traceback.format_exc())
+    return "break"
+
+
+def _prepend_class_binding(root, cls, seq, func):
+    """კლასის ბმული, რომელიც Tk-ის საკუთარ ბმულამდე სრულდება (bind_class(add="+") ბოლოში ამატებს)."""
+    root.bind_class(cls, seq, func, add="+")
+    script = str(root.tk.call("bind", cls, seq))
+    lines = script.split("\n")
+    name = getattr(func, "__name__", "")
+    mine = [l for l in lines if name and name in l]
+    if not mine:
+        return
+    rest = [l for l in lines if l not in mine]
+    root.tk.call("bind", cls, seq, "\n".join(mine + rest))
+
+
+class Round2:
+    """docflow — მეორე წრე. პირველი წრის (თანხმობა + ტექსტი + ბრძანება) დაფიქსირების შემდეგ წერილი უფროსთან
+    მიდის; ხელმოწერისას docflow-ის „დოკუმენტებში“ ამ განცხადების სტრიქონი ყვითლდება და იგივე უნდა
+    გაკეთდეს მეორედ (წერილი მაშინ განმცხადებელთან მიდის).
+
+    პროგრამა პირველი წრის მომზადებისას განცხადებას „მოლოდინის“ სიაში ამატებს (settings.json →
+    docflow_pending) და ყოველ ~1.5 წუთში ფონურად ამოწმებს (docflow.check_signed — ეკრანზე არაფერი იცვლება).
+    ყვითელი სტრიქონი გამოჩნდა →
+      • Chrome დამალულია/დახურულია → მეორე წრე ჩუმად მზადდება და შეტყობინება ამბობს „მზადაა“;
+      • Chrome ეკრანზეა (მომხმარებელი მასში მუშაობს) → მის ეკრანს არ ვეხებით: შეტყობინება „მოვამზადო?“.
+    „დაფიქსირება“ — ორივე წრეზე მხოლოდ მომხმარებელი. გამორთვა: settings.json-ში "docflow_round2": false."""
+    POLL_SEC = 90
+    EXPIRE_DAYS = 14
+    ASK_AGAIN_SEC = 900                  # „მოგვიანებით“/შეცდომა → ავტომატურად 15 წუთში ისევ
+
+    def __init__(self, app):
+        self.app = app
+        self.busy = False                # მეორე წრე ახლა მზადდება
+        self.checking = False
+        self.asked = {}                  # ნომერი → დრო (ბოლოს ვკითხეთ/ვერ მომზადდა)
+        self.last_check = None           # ბოლო შემოწმების დრო (R2Popup-ში ჩანს)
+        self.last_res = None             # ბოლო შედეგი: {ნომერი: ხელმოწერილია?} ან None (docflow მიუწვდომელი)
+        self.profile = os.path.join(ud.DATA_DIR, "docflow_chrome")
+        app.after(300, lambda: _safe(app.send._r2_show))
+        if ud.IS_WIN:
+            # „--signed“ — პროგრამა ფონურმა შემოწმებამ გახსნა (ხელი მოეწერა): მაშინვე ვამოწმებთ
+            app.after(3000 if "--signed" in sys.argv else 15000, self._tick)
+
+    def enabled(self):
+        return self.app.settings.get("docflow_round2", True) is not False
+
+    # ------------------------------------------------ სია
+    def items(self):
+        it = self.app.settings.get("docflow_pending")
+        return [x for x in it if isinstance(x, dict) and x.get("n")] if isinstance(it, list) else []
+
+    def _save(self, items):
+        self.app.settings["docflow_pending"] = items
+        ud.save_settings(self.app.settings)
+        try:
+            self.app.send._r2_show()
+        except Exception:
+            pass
+
+    def add(self, number, text, order):
+        if not self.enabled():
+            return
+        items = [x for x in self.items() if x["n"] != number]
+        items.append({"n": number, "text": text, "order": order, "t": time.time()})
+        self.asked.pop(number, None)
+        self._save(items)
+
+    def remove(self, number):
+        self.asked.pop(number, None)
+        self._save([x for x in self.items() if x["n"] != number])
+
+    def restore(self, item):
+        """„შეწყვეტის“ გაუქმება (10 წამი) — ჩანაწერი ბრუნდება იგივე სახით (დამატების დროც)."""
+        if not isinstance(item, dict) or not item.get("n"):
+            return
+        items = [x for x in self.items() if x["n"] != item["n"]]
+        items.append(item)
+        items.sort(key=lambda x: float(x.get("t", 0)))
+        self._save(items)
+
+    def _put(self, fn):
+        self.app.send.q.put(fn)
+
+    # ------------------------------------------------ შემოწმება
+    def _tick(self):
+        try:
+            self.check()
+        except Exception:
+            log_error(traceback.format_exc())
+        sec = self.app.settings.get("docflow_poll_sec", self.POLL_SEC)
+        self.app.after(int(max(30, sec if isinstance(sec, (int, float)) else self.POLL_SEC) * 1000), self._tick)
+
+    def check(self, force=False):
+        if not ud.IS_WIN or not self.enabled() or self.checking or self.busy or self.app.send._df_busy:
+            return
+        now = time.time()
+        items = self.items()
+        keep = [x for x in items if now - float(x.get("t", now)) < self.EXPIRE_DAYS * 86400]
+        if len(keep) != len(items):
+            self._save(keep)
+        nums = [x["n"] for x in keep if force or now - self.asked.get(x["n"], 0) > self.ASK_AGAIN_SEC]
+        if not nums:
+            return
+        import docflow
+        self.checking = True
+        _safe(self.app.send._r2_show)            # ფანჯარაში „მოწმდება…“
+
+        def run():
+            res = None
+            try:
+                res = docflow.check_signed(self.profile, nums, refocus=lambda: self._put(self.app.send._refocus_app))
+            except Exception:
+                log_error(traceback.format_exc())
+            finally:
+                self._put(lambda: self._checked(res, force))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _checked(self, res, force=False):
+        self.checking = False
+        self.last_check, self.last_res = time.time(), res
+        _safe(self.app.send._r2_show)            # შედეგი ჩანს R2Popup-ში (ქვედა ზოლში ტექსტი აღარ იწერება)
+        if res is None:
+            return
+        signed = [n for n, ok in res.items() if ok]
+        if signed:
+            self._signed(signed[0])          # დანარჩენი — შემდეგ შემოწმებაზე (ერთდროულად მხოლოდ ერთი)
+
+    def _signed(self, number):
+        import docflow
+        it = next((x for x in self.items() if x["n"] == number), None)
+        if not it or self.busy:
+            return
+        if not os.path.isfile(it.get("order", "")):
+            self.remove(number)
+            Toast(self.app, "✍  დოკუმენტი ხელმოწერილია",
+                  f"{number}: ხელმძღვანელმა განმცხადებლისთვის გასაგზავნ წერილს ხელი მოაწერა, თუმცა ბრძანების "
+                  f"ფაილი ({os.path.basename(it.get('order', ''))}) აღარ მოიძებნა. მეორე წრე გთხოვთ, ხელით შეასრულოთ.",
+                  "#D9822B")
+            return
+        self._flash()
+        if not docflow._port_from(self.profile) or docflow.is_hidden(self.profile):
+            # Chrome არ ჩანს — ჯერ ვაცნობებთ, რომ მეორე წრე იწყება, შემდეგ ჩუმად ვამზადებთ (მზადყოფნაზე — მეორე
+            # შეტყობინება). ადრე პირველი შეტყობინება არ იყო: ჩანდა მხოლოდ საბოლოო „მზადაა“
+            Toast(self.app, "✍  დოკუმენტი ხელმოწერილია",
+                  f"{number}: ხელმძღვანელმა განმცხადებლისთვის გასაგზავნ წერილს ხელი მოაწერა. პროგრამა იწყებს "
+                  "მეორე წრის მომზადებას: თანხმობის მონიშვნას, წერილის ტექსტის ჩასმასა და ბრძანების დართვას.",
+                  BLUE, auto_close=12)
+            self.run(it, interactive=False)
+        else:
+            self.asked[number] = time.time()
+            Toast(self.app, "✍  დოკუმენტი ხელმოწერილია",
+                  f"{number}: ხელმძღვანელმა განმცხადებლისთვის გასაგზავნ წერილს ხელი მოაწერა. მოვამზადო მეორე წრე "
+                  "(თანხმობის მონიშვნა, წერილის ტექსტის ჩასმა, ბრძანების დართვა)? „დაფიქსირებას“ თქვენ დააჭერთ.",
+                  BLUE, "მომზადება", lambda: self.run(it, interactive=True))
+
+    def _flash(self):
+        """დავალებების ზოლში პროგრამის ხატულა ანათებს, სანამ პროგრამას არ გახსნით (ჩაკეცილისას შესამჩნევად)."""
+        if not ud.IS_WIN:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class FLASHWINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.UINT), ("hwnd", wintypes.HWND), ("dwFlags", wintypes.DWORD),
+                            ("uCount", wintypes.UINT), ("dwTimeout", wintypes.DWORD)]
+            hwnd = int(self.app.wm_frame(), 16)
+            fi = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x3 | 0xC, 0, 0)   # FLASHW_ALL | FLASHW_TIMERNOFG
+            ctypes.windll.user32.FlashWindowEx(ctypes.byref(fi))
+        except Exception:
+            pass
+
+    # ------------------------------------------------ მომზადება
+    def run(self, it, interactive):
+        import docflow
+        A, S = self.app, self.app.send
+        number = it["n"]
+        if self.busy or S._df_busy:
+            if interactive:
+                messagebox.showinfo("docflow", "docflow ახლა დაკავებულია — სცადეთ რამდენიმე წამში.")
+            return
+        self.busy = True
+        S.status.configure(text=f"🌐 {number} — მეორე წრე მზადდება docflow-ში…")
+        put = self._put
+
+        def reveal():
+            if ud.IS_WIN:
+                try:
+                    import ctypes
+                    ctypes.windll.user32.AllowSetForegroundWindow(-1)
+                except Exception:
+                    pass
+            threading.Thread(target=lambda: _safe(lambda: docflow.reveal(self.profile)), daemon=True).start()
+
+        def ok(rep):
+            self.busy = False
+            self.remove(number)
+            tm = next((l for l in rep.splitlines() if l.startswith("⏱")), "")
+            S.status.configure(text=f"✔ {number} — მეორე წრე მზადაა. შეამოწმეთ და „დაფიქსირება“ თავად დააჭირეთ.  {tm}")
+            if interactive:
+                reveal()
+            else:
+                Toast(A, "✔  მეორე წრე მომზადებულია", f"{number}: თანხმობა მონიშნულია, წერილის ტექსტი ჩასმულია, "
+                      "ბრძანება დართულია. გთხოვთ, გადაამოწმოთ და „დაფიქსირებას“ თავად დააჭიროთ.", GREEN, "🌐  გახსნა", reveal)
+
+        def fail(err):
+            self.busy = False
+            self.asked[number] = time.time()
+            S.status.configure(text=f"✖ {number} — მეორე წრე: {err[:120]}")
+            Toast(A, "✖  მეორე წრე ვერ მომზადდა", f"{number}: {err[:160]}", "#B4232A", "ხელახლა",
+                  lambda: self.run(it, interactive=True))
+
+        def job():
+            try:
+                rep = docflow.fill(self.profile, number, it.get("text", ""), it["order"], log=lambda m: None,
+                                   step=lambda i: None, refocus=lambda: put(S._refocus_app), round2=True,
+                                   attach=A.settings.get("docflow_attach", True) is not False)
+                put(lambda: ok(rep))
+            except docflow.DocflowError as e:
+                put(lambda e=e: fail(str(e)))
+            except Exception:
+                tb = traceback.format_exc(); log_error(tb)
+                put(lambda: fail("მოულოდნელი შეცდომა (დეტალები errors.log-ში)"))
+        threading.Thread(target=job, daemon=True).start()
+
+
+class R2Popup(tk.Toplevel):
+    """ხელმოწერის მოლოდინში მყოფი განცხადებები (Round2) — პატარა ფანჯარა ღილაკის თავზე.
+    თითო განცხადება: ნომერი, როდის დაემატა, ბოლო შემოწმების შედეგი და „შეწყვეტა“ (10 წამი „დაბრუნება“).
+    ქვემოთ: ბოლო შემოწმების დრო და „ახლავე შემოწმება“. იხურება: ✕, Esc, ფანჯრის გარეთ დაწკაპუნება, ღილაკი."""
+    W = 440
+    UNDO_SEC = 10
+
+    def __init__(self, app, anchor):
+        super().__init__(app, bg=BLUE)
+        self.app, self.anchor = app, anchor
+        self.overrideredirect(True)
+        try:
+            self.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
+        f = app.f
+        holder = self
+        if ui.rounded_popup(self, ud.IS_WIN):
+            holder = tk.Frame(self, bg="#C9D6EA"); holder.pack(fill="both", expand=True)
+        self.body = body = tk.Frame(holder, bg=CARD); body.pack(fill="both", expand=True, padx=1, pady=1)
+        if holder is not self:
+            holder._round_r, holder._rc_inner = 12, body
+        top = tk.Frame(body, bg=CARD); top.pack(fill="x", padx=14, pady=(12, 4))
+        tk.Label(top, image=icons.icon(app, "clock", 18, BLUE), bg=CARD).pack(side="left", padx=(0, 8))
+        tk.Label(top, text="ხელმოწერის მოლოდინი", bg=CARD, fg=NAVY, font=f["h2"]).pack(side="left")
+        x = tk.Label(top, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=f["base"])
+        x.pack(side="right"); x.bind("<Button-1>", lambda e: self.close())
+        tk.Label(body, text="ხელმოწერისთანავე პროგრამა მეორე წრეს თავად მოამზადებს. პროგრამის დახურვის\n"
+                            "შემდეგაც ამოწმებს — ყოველ 30 წუთში (ხელმოწერისას პროგრამა თავად გაიხსნება).",
+                 bg=CARD, fg=MUTED, font=f["small"], anchor="w", justify="left").pack(fill="x", padx=14)
+        self.list = tk.Frame(body, bg=CARD); self.list.pack(fill="x", padx=14, pady=(8, 2))
+        tk.Frame(body, bg=BORDER, height=1).pack(fill="x", padx=14, pady=(6, 0))
+        foot = tk.Frame(body, bg=CARD); foot.pack(fill="x", padx=14, pady=(8, 12))
+        self.when = tk.Label(foot, text="", bg=CARD, fg=MUTED, font=f["small"], anchor="w", justify="left")
+        self.when.pack(side="left", fill="x", expand=True)
+        self.btn_check = app._btn(foot, "ახლავე შემოწმება", self._check_now, padx=12, pady=6, icon="search")
+        self.btn_check.pack(side="right")
+        self.rows = {}               # ნომერი → სტრიქონის Frame
+        self.stopped = {}            # ნომერი → (ჩანაწერი, დარჩენილი წამი) — „დაბრუნება“-ს მოლოდინში
+        self.refresh()
+        self.bind("<Escape>", lambda e: self.close())
+        self._click_id = app.bind_all("<Button-1>", self._outside, add="+")
+        # გარეთ დაწკაპუნება ყოველთვის „all“-მდე არ აღწევს (ზოგი ველი/გადახვევის არე დაწკაპუნებას „ჭამს“) —
+        # ამიტომ ვიჭერთ ფოკუსის დაკარგვასაც: ფანჯრის გარეთ დაწკაპუნებისას ფოკუსი მთავარ ფანჯარაზე გადადის
+        self.bind("<FocusOut>", lambda e: self.after(60, self._focus_lost), add="+")
+        self._conf_id = app.bind("<Configure>", lambda e: self._place() if e.widget is app else None, add="+")
+        self._place(first=True)
+        fade_window(self, 0.0, 1.0, 180)
+        self.after(1000, self._tick)
+        self.focus_force()
+
+    # ------------------------------------------------ მდებარეობა: ღილაკის თავზე, მარცხენა კიდით
+    def _place(self, first=False):
+        try:
+            self.update_idletasks()
+            h = self.body.winfo_reqheight() + 2
+            a = self.anchor
+            x = a.winfo_rootx()
+            y = a.winfo_rooty() - h - 8
+            sw = self.winfo_screenwidth()
+            x = max(4, min(x, sw - self.W - 4))
+            self._y_final = max(4, y)
+            if first:                                    # პირველად — 10px-ით ქვემოდან ამოცურდება
+                self.geometry(f"{self.W}x{h}+{x}+{self._y_final + 10}")
+                self._x = x
+                self._slide(self._y_final + 10)
+            else:
+                self._x = x
+                self.geometry(f"{self.W}x{h}+{x}+{self._y_final}")
+        except tk.TclError:
+            pass
+
+    def _slide(self, y):
+        if not self.winfo_exists():
+            return
+        y = max(self._y_final, y - max(1, int((y - self._y_final) * 0.3)))
+        self.geometry(f"+{self._x}+{y}")
+        if y > self._y_final:
+            self.after(12, self._slide, y)
+
+    # ------------------------------------------------ სია
+    def refresh(self):
+        if not self.winfo_exists():
+            return
+        R = self.app.round2
+        f = self.app.f
+        items = R.items()
+        live = {x["n"] for x in items}
+        allit = items + [it for n, (it, _l) in self.stopped.items() if n not in live]
+        shown = [x["n"] for x in sorted(allit, key=lambda x: float(x.get("t", 0)))]   # შეწყვეტილი ადგილზე რჩება
+        # ხელახლა ვაშენებთ მხოლოდ მაშინ, როცა შემადგენლობა შეიცვალა (წამების მთვლელი ცალკე ახლდება)
+        key = tuple(shown) + tuple(sorted(self.stopped))
+        if key != getattr(self, "_key", None):
+            self._key = key
+            for r in self.rows.values():
+                r.destroy()
+            self.rows = {}
+            by = {x["n"]: x for x in items}
+            for n in shown:
+                self.rows[n] = self._row(n, by.get(n) or self.stopped[n][0], n in self.stopped)
+            if not shown:
+                r = tk.Label(self.list, text="სია ცარიელია — შესამოწმებელი განცხადება აღარ არის.", bg=CARD, fg=MUTED,
+                             font=f["small"], anchor="w")
+                r.pack(fill="x", pady=4)
+                self.rows[None] = r
+        # შედეგები და ბოლო შემოწმება
+        res = R.last_res or {}
+        for n, r in self.rows.items():
+            st = getattr(r, "_state", None)
+            if st is not None and n not in self.stopped:
+                if R.checking:
+                    st.configure(text="მოწმდება…", fg=MUTED)
+                elif n in res:
+                    st.configure(text="ხელმოწერილია ✔" if res[n] else "ჯერ ხელმოუწერელია", fg=GREEN if res[n] else MUTED)
+        bg = self.app.settings.get("docflow_bg_last") if isinstance(self.app.settings.get("docflow_bg_last"), dict) else {}
+        if R.checking:
+            t = "docflow-ში მოწმდება…"
+        elif not R.last_check and bg.get("t"):
+            t = "ბოლო შემოწმება (პროგრამა დახურული იყო): " + time.strftime("%d.%m %H:%M", time.localtime(bg["t"]))
+        elif R.last_check:
+            t = "ბოლო შემოწმება: " + time.strftime("%H:%M", time.localtime(R.last_check))
+            if R.last_res is None:
+                t += "\ndocflow მიუწვდომელი იყო — ცოტა ხანში ისევ შევამოწმებ"
+        else:
+            sec = self.app.settings.get("docflow_poll_sec", R.POLL_SEC)
+            sec = sec if isinstance(sec, (int, float)) else R.POLL_SEC
+            t = f"მოწმდება ავტომატურად, ყოველ {max(30, sec) / 60:g} წუთში"
+        self.when.configure(text=t)
+        busy = R.checking or R.busy or not items
+        self.btn_check.configure(state="disabled" if busy else "normal",
+                                 text="მოწმდება…" if R.checking else "ახლავე შემოწმება")
+        self._place()
+
+    def _row(self, n, item, stopped):
+        f = self.app.f
+        r = tk.Frame(self.list, bg=CARD); r.pack(fill="x", pady=3)
+        left = tk.Frame(r, bg=CARD); left.pack(side="left", fill="x", expand=True)
+        num = tk.Label(left, text=n, bg=CARD, fg=MUTED if stopped else TEXT, font=f["entry"], anchor="w")
+        num.pack(anchor="w")
+        if stopped:
+            tk.Label(left, text="შემოწმება შეწყდა", bg=CARD, fg="#B42318", font=f["small"], anchor="w").pack(anchor="w")
+            b = self.app._btn(r, f"დაბრუნება ({self.stopped[n][1]})", lambda n=n: self._undo(n), bg="#E6EBF2",
+                              active="#D5DCE6", fg=NAVY, padx=10, pady=5, icon="undo")
+            b.pack(side="right", anchor="center")
+            r._undo_btn = b
+        else:
+            t = item.get("t")
+            sub = tk.Frame(left, bg=CARD); sub.pack(anchor="w")
+            tk.Label(sub, text="დაემატა " + time.strftime("%d.%m %H:%M", time.localtime(float(t))) if t else "",
+                     bg=CARD, fg=MUTED, font=f["small"]).pack(side="left")
+            tk.Label(sub, text="  ·  ", bg=CARD, fg=MUTED, font=f["small"]).pack(side="left")
+            r._state = tk.Label(sub, text="ჯერ არ შემოწმებულა", bg=CARD, fg=MUTED, font=f["small"])
+            r._state.pack(side="left")
+            b = self.app._btn(r, "შეწყვეტა", lambda n=n: self._stop(n), bg="#F3F5F9", active="#FBE4E4",
+                              fg="#B42318", padx=10, pady=5, icon="x")
+            b.pack(side="right", anchor="center")
+            Tooltip(b).text = "ამ განცხადების შემოწმება წყდება — მეორე წრეს ხელით გააკეთებთ"
+        return r
+
+    # ------------------------------------------------ შეწყვეტა / დაბრუნება
+    def _stop(self, n):
+        R = self.app.round2
+        item = next((x for x in R.items() if x["n"] == n), None)
+        if item is None:
+            return
+        self.stopped[n] = (item, self.UNDO_SEC)
+        R.remove(n)                                      # → send._r2_show → refresh
+
+    def _undo(self, n):
+        item = self.stopped.pop(n, (None,))[0]
+        if item:
+            self.app.round2.restore(item)                # → refresh
+
+    def _tick(self):
+        if not self.winfo_exists() or getattr(self, "_closing", False):
+            return
+        try:                                             # სხვა ეკრანზე გადასვლა / ჩაკეცვა — ფანჯარა იხურება
+            if self.app.current is not self.app.send or self.app.state() == "iconic":
+                self.close()
+                return
+        except tk.TclError:
+            pass
+        changed = False
+        for n in list(self.stopped):
+            item, left = self.stopped[n]
+            left -= 1
+            if left <= 0:
+                del self.stopped[n]
+                changed = True
+                continue
+            self.stopped[n] = (item, left)
+            b = getattr(self.rows.get(n), "_undo_btn", None)
+            if b is not None:
+                try:
+                    b.configure(text=f"დაბრუნება ({left})")
+                except tk.TclError:
+                    pass
+        if changed:
+            self.refresh()
+            if not self.app.round2.items() and not self.stopped:
+                self.after(900, self.close)           # ბოლო ჩანაწერიც მოიხსნა — ფანჯარა რბილად იხურება
+        self.after(1000, self._tick)
+
+    def _check_now(self):
+        self.app.round2.check(force=True)
+        self.refresh()
+
+    # ------------------------------------------------ დახურვა
+    def _outside(self, e):
+        try:
+            w = e.widget
+            if not self.winfo_exists():
+                return
+            if isinstance(w, str) or w.winfo_toplevel() is self:
+                return
+            a = self.anchor
+            while w is not None:                         # ღილაკზე დაწკაპუნებას თავად ღილაკი ამუშავებს (toggle)
+                if w is a:
+                    return
+                w = w.master
+        except (tk.TclError, AttributeError, KeyError):
+            return
+        self.close()
+
+    def _focus_lost(self):
+        try:
+            if getattr(self, "_closing", False) or not self.winfo_exists():
+                return
+            f = self.focus_get()
+            if f is not None and f.winfo_toplevel() is self:
+                return
+            # ღილაკზე დაწკაპუნება (toggle) — თვითონ დახურავს; აქ მხოლოდ დანარჩენი შემთხვევები
+            a = self.anchor
+            px, py = self.winfo_pointerxy()
+            if a.winfo_rootx() <= px < a.winfo_rootx() + a.winfo_width() and \
+                    a.winfo_rooty() <= py < a.winfo_rooty() + a.winfo_height():
+                return
+        except (tk.TclError, KeyError, AttributeError):
+            pass
+        self.close()
+
+    def close(self):
+        if getattr(self, "_closing", False):
+            return
+        self._closing = True
+        try:
+            # bind_all-ის ჩვენი ბმული — მხოლოდ ჩვენი (სხვების ბმულები რჩება)
+            _unbind(self.app, "all", "<Button-1>", self._click_id)
+            _unbind(self.app, str(self.app), "<Configure>", self._conf_id)
+        except Exception:
+            pass
+        for n in list(self.stopped):                    # დაბრუნების ვადა ჯერ არ გასულა — შეწყვეტა საბოლოოა
+            self.stopped.pop(n, None)
+
+        def kill():
+            try:
+                self.withdraw(); self.destroy()
+            except Exception:
+                pass
+        try:
+            fade_window(self, float(self.attributes("-alpha")), 0.0, 140, kill)
+        except Exception:
+            kill()
+        try:
+            self.app.send._r2_show()
+        except Exception:
+            pass
+
+
+def _unbind(w, tag, seq, funcid):
+    """ერთი კონკრეტული ბმულის მოხსნა (tkinter-ის unbind ყველას შლის)."""
+    if not funcid:
+        return
+    script = w.tk.call("bind", tag, seq)
+    keep = "\n".join(l for l in str(script).split("\n") if funcid not in l)
+    w.tk.call("bind", tag, seq, keep)
+    try:
+        w.deletecommand(funcid)
+    except tk.TclError:
+        pass
+
+
+def _safe(fn):
+    try:
+        fn()
+    except Exception:
+        pass
+
+
+class SendView(tk.Frame):
+    """წერილი განმცხადებელს — ხელმოწერილი ბრძანების გაგზავნა (ბრძანება წერილის დანართია).
+    ყველა მონაცემი ბრძანების PDF-იდან აიღება; თავფურცელი — არასავალდებულო, დასადასტურებლად."""
+
+    def __init__(self, app):
+        super().__init__(app, bg=BG)
+        self.app = A = app
+        self.q = queue.Queue()
+        self.files, self.result = [], None
+        self.gen, self._after, self._busy = 0, None, 0
+        self._filling = False
+        f = A.f
+        # ---------- header
+        head = tk.Frame(self, bg=NAVY); head.pack(fill="x")
+        A._btn(head, "⌂  მთავარი", A.show_home, bg="#2C4D78", active="#36598A", padx=12, pady=6).pack(side="left", padx=(14, 0), pady=12)
+        A._stage_head(head, "send")
+        A._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", padx=12, pady=6, icon="reset").pack(side="right", padx=(6, 18), pady=12)
+        mb = A._menubtn(head, "წერილის შაბლონი  ▾", padx=12, pady=6, icon="template")
+        A.template_menu(mb, ["send"]); mb.pack(side="right", pady=12)
+        # ---------- bottom
+        bot = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER); bot.pack(side="bottom", fill="x")
+        self.status = A._status_label(bot, "ჩააგდეთ ხელმოწერილი ბრძანება (PDF).")
+        # მეორე წრის მოლოდინში მყოფი განცხადებები (იხ. Round2) — ღილაკი ქვედა ზოლის მარცხნივ; დაჭერით
+        # იშლება პატარა ფანჯარა (R2Popup): განცხადებების სია, თითოეულზე „შეწყვეტა“, „ახლავე შემოწმება“.
+        # v38: ადრე აქ წარწერა იყო, რომელიც სტატუსის წინ იდებოდა (pack before=status). v36-ში სტატუსი ზოლიდან
+        # მოიხსნა — ამის გამო წარწერის ჩადებაც ჩუმად ვარდებოდა და ფუნქცია ეკრანიდან გაქრა.
+        # v39: docflow-ის დრო — რამდენ ხანში მოამზადა პროგრამამ docflow ღილაკის დაჭერიდან. ადგილი დაჯავშნულია
+        # (ზოლის მარცხენა კიდე), ამიტომ გამოჩენა/განახლება სხვა ღილაკებს არ ძრავს
+        self.tm_slot = tk.Frame(bot, bg=CARD, width=250, height=40)
+        self.tm_slot.pack(side="left", padx=(14, 0)); self.tm_slot.pack_propagate(False)
+        self.tm_lbl = tk.Label(self.tm_slot, text="", bg=CARD, fg=CARD, font=f["smallb"], padx=10, pady=4,
+                               compound="left", anchor="w")
+        self.tm_lbl.pack(side="left")
+        self.tm_tip = Tooltip(self.tm_lbl)
+        self._tm = None                   # {"t0": დაწყება, "state": "run"|"done"|"fail", "secs": …}
+        self.r2_btn = A._btn(bot, "", self._r2_toggle, bg=CARD, active="#DCE6F6", fg=CARD, font=f["smallb"],
+                             padx=12, pady=8, icon="clock")
+        self.r2_tip = Tooltip(self.r2_btn)
+        self.r2_tip.text = "ხელმოწერის მოლოდინში მყოფი განცხადებები"
+        self._r2_pop = None
+        A._btn(bot, "წერილის შექმნა", self.generate, bg=GREEN, active=GREEN_D, font=f["btn"], padx=26, pady=10).pack(side="right", padx=16, pady=10)
+        self._df_busy = False
+        self.df_btn = A._btn(bot, "docflow-ში მომზადება", self.docflow, bg=BLUE, active=BLUE_D, font=f["btn"], padx=20, pady=10,
+                             icon="upload")
+        self.df_btn.pack(side="right", padx=(16, 0), pady=10)
+        # მზადაა-მდგომარეობაში ჩნდება: docflow-ის ხელახლა მომზადება (ძირითადი ღილაკი მაშინ „ნახვაა“)
+        self.df_again = A._btn(bot, "↻", self._docflow_again, bg="#2C4D78", active="#36598A", font=f["btn"], padx=10, pady=10)
+        Tooltip(self.df_again).text = ("docflow-ში თავიდან მომზადება: Chrome ითიშება და თავიდან ირთვება\n"
+                                       "(იგივე, რაც პროგრამის დახურვა და ხელახლა გახსნა)")
+        self._df_ready = None          # (განცხადების ნომერი) — docflow მზადაა, Chrome ეკრანს მიღმაა
+        self._df_profile = None
+        self._df_watching = False
+        Tooltip(self.df_btn).text = ("ხსნის docflow-ს ცალკე Chrome-ის ფანჯარაში, პოულობს განცხადებას, ირჩევს „თანხმობას“,\n"
+                             "კომენტარში წერს წერილის ტექსტს და ურთავს ხელმოწერილ ბრძანებას.\n"
+                             "გაგზავნას პროგრამა არ აკეთებს — შეამოწმეთ და „დაფიქსირება“ თავად დააჭირეთ.")
+        # ---------- body
+        body = tk.Frame(self, bg=BG); body.pack(fill="both", expand=True, padx=14, pady=12)
+        left = tk.Frame(body, bg=BG, width=350); left.pack(side="left", fill="y"); left.pack_propagate(False)
+        c, b, _ = A._card(left, "დოკუმენტები", SEND_COLOR); c.pack(fill="both", expand=True)
+        self.drop = tk.Label(b, text=drop_text("ხელმოწერილი ბრძანება, თავფურცელი"),
+                             bg="#FBEAF1", fg=SEND_COLOR, font=f["base"], cursor="hand2", wraplength=290,
+                             highlightthickness=2, highlightbackground="#EBB3CB", pady=16)
+        self.drop.pack(fill="x", pady=(6, 8))
+        self.drop.bind("<Button-1>", lambda e: self.pick())
+        self.flist = tk.Frame(b, bg=CARD); self.flist.pack(fill="both", expand=True)
+        self.docs_foot = DocsFooter(b, A, lambda: [f["path"] for f in self.files], SEND_COLOR)
+        self.docs_foot.pack(fill="x")
+        if TkinterDnD:
+            for w in (self.drop, self.flist, left):
+                try:
+                    w.drop_target_register(DND_FILES); w.dnd_bind("<<Drop>>", lambda ev: self.add(A.tk.splitlist(ev.data)))
+                except Exception:
+                    pass
+        self.state = tk.Label(b, text="", bg=CARD, fg=MUTED, font=f["small"], anchor="w")   # (v36: არ ჩანს)
+
+        right = tk.Frame(body, bg=BG); right.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        self.canvas = cv = ScrollArea(right, BG); cv.pack(fill="both", expand=True)
+        A.scrollables.append(cv)
+        F = cv.inner
+        F.columnconfigure(0, weight=1, uniform="s"); F.columnconfigure(1, weight=1, uniform="s")
+        self.banner = A._banner(right, cv)
+        self.vars, self.entries, self.chips, self.tips = {}, {}, {}, {}
+        for col, key in enumerate(("order", "app")):
+            title, color, fields = SEND_FIELDS[key]
+            c, b, _ = A._card(F, title, color)
+            c.grid(row=1, column=col, sticky="nsew", padx=(0, 5) if col == 0 else (5, 0), pady=(0, 10))
+            for k, label, width in fields:
+                tk.Label(b, text=label, bg=CARD, fg=MUTED, font=f["small"]).pack(anchor="w", pady=(8, 1))
+                row = tk.Frame(b, bg=CARD); row.pack(fill="x")
+                v = tk.StringVar()
+                e = tk.Entry(row, textvariable=v, width=width, font=f["entry"], relief="flat", bd=0,
+                             highlightthickness=1, highlightbackground=BORDER, highlightcolor=BLUE, fg=TEXT)
+                e.pack(side="left", ipady=4, padx=(0, 8))
+                chip = tk.Label(row, text="", font=f["smallb"], padx=7, pady=2, bg=CARD); chip.pack(side="left")
+                self.tips[k] = Tooltip(chip)
+                v.trace_add("write", lambda *a, kk=k: self._edited(kk))
+                A.hist[str(v)] = History(v)
+                self.vars[k], self.entries[k], self.chips[k] = v, e, chip
+            if key == "app":
+                tk.Label(b, text="სხვა განცხადებები  (თარიღი ; ნომერი — თითო ხაზზე)",
+                         bg=CARD, fg=MUTED, font=f["small"], wraplength=420, justify="left").pack(anchor="w", pady=(10, 1))
+                self.more = tk.Text(b, height=3, width=34, font=f["entry"], relief="flat", highlightthickness=1, padx=6, pady=4,
+                                    highlightbackground=BORDER, highlightcolor=BLUE, undo=True, wrap="none")
+                self.more.pack(anchor="w")
+                self.more.bind("<<Modified>>", self._more_mod)
+        # ადრესატი — ბრძანებიდან (ინფორმაციისთვის: წერილის რეგისტრაციისას ადრესატად მიეთითება)
+        c, b, _ = A._card(F, "ადრესატი", "#D9822B")
+        c.grid(row=2, column=0, columnspan=2, sticky="we", pady=(0, 10))
+        self.addressee = tk.Label(b, text="—", bg=CARD, fg=TEXT, font=f["base"], anchor="w", justify="left", wraplength=900)
+        self.addressee.pack(fill="x", pady=(6, 0))
+        # გადახედვა
+        c, b, _ = A._card(F, "წერილის ტექსტი", NAVY)
+        c.grid(row=3, column=0, columnspan=2, sticky="we", pady=(0, 10))
+        self.preview = tk.Label(b, text="", bg="#F2F6FD", fg=NAVY, wraplength=900, justify="left", anchor="w",
+                                font=f["base"], padx=10, pady=8)
+        self.preview.pack(fill="x", pady=(6, 0))
+        self.extra = {}
+        self.clear_fields()
+        self.after(150, self._poll)
+
+    # ---------------------------------------------------------------- მეორე წრე (იხ. Round2)
+    R2_BG, R2_FG = "#EAF1FD", BLUE
+
+    def _r2_show(self):
+        """ღილაკი ჩანს მხოლოდ მაშინ, როცა სიაში რამე არის; გამოჩენა/გაქრობა — რბილად (ფერით).
+        ზოლის მარცხენა ნაწილი სხვა არაფერს უკავია, ამიტომ ღილაკის გაჩენა სხვა ელემენტებს არ აძრავებს."""
+        items = self.app.round2.items() if hasattr(self.app, "round2") else []
+        b = self.r2_btn
+        pop = self._r2_pop if (self._r2_pop is not None and self._r2_pop.winfo_exists()) else None
+        if pop is not None:
+            pop.refresh()
+        if not items and pop is not None and pop.stopped and not getattr(pop, "_closing", False):
+            return               # „დაბრუნება“ ჯერ შესაძლებელია — ღილაკი (ფანჯრის საყრდენი) რჩება
+        if not items:
+            if b.winfo_manager() and not getattr(b, "_going", False):
+                b._going = True
+
+                def gone():
+                    b._going = False
+                    if not (self.app.round2.items() if hasattr(self.app, "round2") else []):
+                        b.pack_forget()
+                animate(b, {"bg": CARD, "fg": CARD}, 300, done=gone)
+            return
+        b._going = False
+        b.configure(text=f"ხელმოწერის მოლოდინი  ·  {len(items)}")
+        if not b.winfo_manager():
+            b.configure(bg=CARD, fg=CARD)
+            b.pack(side="left", padx=(8, 0), pady=10)
+        animate(b, {"bg": self.R2_BG, "fg": self.R2_FG}, 360)
+
+    # ---------------------------------------------------------------- docflow-ის დრო (v39)
+    TM_RUN = ("#EEF3FB", BLUE)
+    TM_OK = ("#E8F6EE", "#1E7A45")
+    TM_FAIL = ("#FDECEC", "#B42318")
+
+    @staticmethod
+    def _fmt_secs(sec):
+        sec = int(round(sec))
+        if sec < 60:
+            return f"{sec} წამში"
+        return f"{sec // 60} წთ {sec % 60:02d} წმ-ში"
+
+    def _tm_start(self):
+        self._tm = {"t0": time.perf_counter(), "state": "run"}
+        bg, fg = self.TM_RUN
+        self.tm_lbl.configure(image=icons.icon(self.app, "timer", 16, fg))
+        self._tm_paint()
+        animate(self.tm_lbl, {"bg": bg, "fg": fg}, 360)
+        self.tm_tip.text = "docflow-ის მომზადება მიმდინარეობს — დრო ითვლება ღილაკზე დაჭერიდან"
+        self.after(1000, self._tm_tick)
+
+    def _tm_tick(self):
+        if not self._tm or self._tm["state"] != "run":
+            return
+        self._tm_paint()
+        self.after(1000, self._tm_tick)
+
+    def _tm_paint(self):
+        t = self._tm
+        if not t:
+            return
+        sec = (t.get("secs") if t["state"] != "run" else time.perf_counter() - t["t0"]) or 0
+        if t["state"] == "run":
+            txt = f"მზადდება  ·  {int(sec) // 60}:{int(sec) % 60:02d}"
+        elif t["state"] == "done":
+            txt = f"მზადაა  ·  {self._fmt_secs(sec)}"
+        else:
+            txt = f"შეწყდა  ·  {self._fmt_secs(sec)}"
+        self.tm_lbl.configure(text="  " + txt)
+
+    def _tm_stop(self, ok):
+        t = self._tm
+        if not t or t["state"] != "run":
+            return
+        t["secs"] = time.perf_counter() - t["t0"]
+        t["state"] = "done" if ok else "fail"
+        bg, fg = self.TM_OK if ok else self.TM_FAIL
+        self.tm_lbl.configure(image=icons.icon(self.app, "check" if ok else "x", 16, fg))
+        self._tm_paint()
+        animate(self.tm_lbl, {"bg": bg, "fg": fg}, 420)
+        self.tm_tip.text = (f"docflow-ში მომზადებას დასჭირდა {self._fmt_secs(t['secs'])[:-2]}\n"
+                            "(„docflow-ში მომზადება“ ღილაკზე დაჭერიდან)") if ok else "docflow-ის მომზადება ვერ დასრულდა"
+
+    def _tm_hide(self):
+        if not self._tm:
+            return
+        self._tm = None
+        animate(self.tm_lbl, {"bg": CARD, "fg": CARD}, 300,
+                done=lambda: self.tm_lbl.configure(image="", text="") if not self._tm else None)
+
+    def _r2_toggle(self):
+        p = self._r2_pop
+        if p is not None and p.winfo_exists():
+            p.close()
+        else:
+            self.r2_tip.hide()                   # მინიშნება ფანჯარას არ უნდა ფარავდეს
+            self._r2_pop = R2Popup(self.app, self.r2_btn)
+
+    # ---------------------------------------------------------------- infra
+    def run(self, job, priority=1):
+        self._busy += 1
+        def wrap():
+            try:
+                job(self.q.put)
+            except Exception:
+                log_error(traceback.format_exc())
+            finally:
+                self.q.put(lambda: setattr(self, "_busy", self._busy - 1))
+        self.app.worker.submit(wrap, priority)
+
+    def _poll(self):
+        try:
+            while True:
+                self.q.get_nowait()()
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+    # ---------------------------------------------------------------- ფაილები
+    def pick(self):
+        A = self.app
+        init = A.settings.get("last_in") or os.path.expanduser("~")
+        paths = filedialog.askopenfilenames(title="ხელმოწერილი ბრძანება", initialdir=init,
+                                            filetypes=[("PDF / DjVu", "*.pdf *.PDF *.djvu *.DJVU *.djv"), ("ყველა ფაილი", "*.*")])
+        if paths:
+            A.settings["last_in"] = os.path.dirname(paths[0]); ud.save_settings(A.settings)
+            self.add(paths)
+
+    def add(self, paths):
+        have = {path_key(x["path"]) for x in self.files}
+        new = []
+        for p in expand_paths(paths):
+            if path_key(p) not in have:
+                have.add(path_key(p)); new.append(p)
+        if not new:
+            return
+        self._df_reset()
+        self.state.configure(text="ფაილების ამოცნობა…")
+        for p in new:
+            self._row(p, "pending")
+            def job(put, p=p):
+                try:
+                    k = engine.classify_path(p)
+                except Exception:
+                    k = "other"
+                put(lambda: self._kind_ready(p, k))
+            self.run(job, priority=0)
+
+    def _row(self, p, k):
+        A = self.app
+        row = tk.Frame(self.flist, bg=CARD); row.pack(fill="x", pady=2)
+        rec = {"path": p, "kind": k, "row": row}
+        A._reg_row(p, row)
+        badge = A._menubtn(row, "", font=A.f["tiny"], width=13, padx=6, pady=3)
+        m = tk.Menu(badge, tearoff=0, font=A.f["base"])
+        for kk, nm in engine.KINDS.items():
+            m.add_command(label=nm, command=lambda r=rec, kk=kk: self._set_kind(r, kk, reprocess=True))
+        badge.configure(menu=m); badge.pack(side="left"); rec["badge"] = badge
+        name = os.path.basename(p)
+        lbl = tk.Label(row, text=" " + (name if len(name) <= 24 else name[:22] + "…"), bg=CARD, fg=TEXT, font=A.f["small"], anchor="w")
+        lbl.pack(side="left", fill="x", expand=True); Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
+        for w_ in (row, lbl):
+            w_.bind("<Double-Button-1>", lambda e, pp=p: open_file(pp))
+        x = tk.Label(row, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=A.f["base"])
+        x.pack(side="right"); x.bind("<Button-1>", lambda e, r=rec: self._remove(r))
+        self.files.append(rec)
+        self._set_kind(rec, k)
+        A.update_idletasks()
+
+    def _kind_ready(self, p, k):
+        for rec in self.files:
+            if rec["path"] == p and rec["kind"] == "pending":
+                self._set_kind(rec, k)
+        if k == "order":
+            self._prewarm()
+        self.schedule()
+
+    def _refocus_app(self):
+        """უხილავმა Chrome-მა ფოკუსი შეიძლება წაიღოს — ვაბრუნებთ პროგრამას (თუ ის ჩაკეცილი არ არის)."""
+        A = self.app
+        try:
+            if A.state() == "iconic":
+                return
+            if ud.IS_WIN and not self._chrome_has_focus():
+                # v43: ფოკუსი Chrome-ს არ წაუღია (მომხმარებელი სხვა პროგრამაშია ან უკვე ჩვენთანაა) — არაფერს ვაკეთებთ.
+                # ადრე ყოველ ფონურ შემოწმებაზე (90 წმ) ვცდილობდით ფანჯრის წინ წამოწევას; სხვა პროგრამაში მომუშავე
+                # მომხმარებლისგან Windows ფოკუსს არ გვაძლევს და სანაცვლოდ დავალებების ზოლში ხატულას აციმციმებს —
+                # ხატულა ყვითლად ციმციმებდა, თუმცა ბრძანება ხელმოუწერელი იყო.
+                return
+            A.focus_force()
+            if ud.IS_WIN:
+                import ctypes
+                ctypes.windll.user32.SetForegroundWindow(int(A.wm_frame(), 16))
+        except Exception:
+            pass
+
+    def _chrome_has_focus(self):
+        """ფოკუსი Chrome-მა წაიღო? (წინა პლანზე docflow-ის Chrome-ია, ან — მისი დამალვის შემდეგ — არაფერი)"""
+        try:
+            import ctypes
+            import docflow
+            from ctypes import wintypes
+            u = ctypes.windll.user32
+            fg = u.GetForegroundWindow()
+            if not fg:
+                return True                      # Chrome-ის დამალვის შემდეგ წინა პლანი ცარიელია — ჩვენ ვიბრუნებთ
+            buf = ctypes.create_unicode_buffer(64)
+            u.GetClassNameW(fg, buf, 64)
+            if buf.value in ("Progman", "WorkerW"):  # სამუშაო მაგიდა — იგივე
+                return True
+            pid = wintypes.DWORD()
+            u.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+            cpid = docflow._read_pid(os.path.join(ud.DATA_DIR, "docflow_chrome"))
+            return bool(cpid) and int(pid.value) == int(cpid)
+        except Exception:
+            return False
+
+    def _prewarm(self, number=None):
+        """ხელმოწერილი ბრძანება ჩაგდებულია → docflow-ს წინასწარ, ჩუმად ვამზადებთ (Chrome უხილავად
+        იხსნება და შედის), რომ „docflow-ში მომზადება“ რამდენიმე წამში დასრულდეს. მომხმარებელი ამას
+        ვერ ამჩნევს: არც ფანჯარა, არც taskbar-ის ხატულა, არც შეტყობინება. გამორთვა: settings.json-ში
+        "docflow_prewarm": false."""
+        if not ud.IS_WIN or self._df_busy or self.app.settings.get("docflow_prewarm", True) is False:
+            return
+        A = self.app
+        if number:
+            A._df_want = number                  # ველების შევსების შემდეგ: განცხადებაც წინასწარ მოიძებნოს
+        if getattr(A, "_df_warming", False):
+            return                               # მიმდინარე მომზადება დასრულებისას ამ ნომერსაც მოძებნის
+        want = getattr(A, "_df_want", None)
+        if want and want == getattr(A, "_df_searched", None) and time.time() - getattr(A, "_df_warm_at", 0) < 120:
+            return
+        if not want and time.time() - getattr(A, "_df_warm_at", 0) < 120:
+            return
+        import docflow
+        prof = os.path.join(ud.DATA_DIR, "docflow_chrome")
+        self._df_profile = prof
+        A._df_warming = True
+
+        def run():
+            ok = False
+            try:
+                for _ in range(2):               # ამასობაში ნომერი გამოჩნდა/შეიცვალა → კიდევ ერთხელ (მხოლოდ ძებნა)
+                    num = getattr(A, "_df_want", None)
+                    ok = docflow.prewarm(prof, refocus=lambda: self.q.put(self._refocus_app), number=num)
+                    if ok and num:
+                        A._df_searched = num
+                    if not ok or getattr(A, "_df_want", None) == num or self._df_busy:
+                        break
+            except Exception:
+                log_error(traceback.format_exc())
+            finally:
+                A._df_warming = False
+                if ok:
+                    A._df_warm_at = time.time()
+        threading.Thread(target=run, daemon=True).start()
+
+    def _set_kind(self, rec, k, reprocess=False):
+        rec["kind"] = k
+        rec["badge"].configure(text=SHORT_KIND[k] + " ▾", bg=KIND_COLOR[k], activebackground=KIND_COLOR[k])
+        if reprocess:
+            self.schedule()
+
+    def _remove(self, rec):
+        rec["row"].destroy()
+        self.files = [x for x in self.files if x is not rec]
+        self._df_reset()
+        self.schedule()
+
+    def new_case(self):
+        snap = {"files": [(f["path"], f["kind"]) for f in self.files],
+                "manual": {k: v.get() for k, v in self.vars.items() if self.chips[k].cget("text") == "✎ ხელით"},
+                "more": self.more.get("1.0", "end").strip() if getattr(self, "_more_manual", False) else None}
+        self.app._smooth_clear(self, lambda: (self._new_case(), self.app._offer_undo(self, snap)))
+
+    def _restore_case(self, snap):
+        self._new_case()
+        self._restore_manual = dict(snap["manual"])
+        if snap["more"] is not None:
+            self._restore_more = snap["more"]
+        for p, k in snap["files"]:
+            self._row(p, k)
+        self.schedule(150)
+
+    def _new_case(self):
+        self._df_reset()
+        if self._tm and self._tm.get("state") != "run":
+            self._tm_hide()                      # ახალ ქეისზე ძველი დრო აღარ ეკუთვნის
+        self.gen += 1
+        if self._after:
+            self.app.after_cancel(self._after); self._after = None
+        for rec in self.files:
+            rec["row"].destroy()
+        self.files, self.result, self.extra = [], None, {}
+        self.clear_fields()
+        self.status.configure(text="ახალი ქეისი — ჩააგდეთ ხელმოწერილი ბრძანება.")
+
+    # ---------------------------------------------------------------- დამუშავება
+    def schedule(self, delay=900):
+        if self._after:
+            self.app.after_cancel(self._after)
+        self.gen += 1
+        self._after = None
+        if any(x["kind"] == "pending" for x in self.files):
+            return
+        self.state.configure(text="⏳ დამუშავება იწყება…")
+        self._after = self.app.after(delay, self.process)
+
+    def process(self):
+        self._after = None
+        if not self.files:
+            self.result = None; self.extra = {}; self.clear_fields(); self.state.configure(text=""); return
+        gen = self.gen
+        paths = [x["path"] for x in self.files]
+        kinds = {x["path"]: x["kind"] for x in self.files}
+
+        def job(put):
+            if gen != self.gen:
+                return
+            put(lambda: self.state.configure(text="⏳ მუშავდება…"))
+            try:
+                fld, extra = engine.process_send(paths, kinds, log=lambda m: put(lambda m=m: self.state.configure(text="⏳ " + m[:50])))
+                put(lambda: self.fill(fld, extra) if gen == self.gen else None)
+            except Exception:
+                tb = traceback.format_exc(); log_error(tb)
+                put(lambda: (self.state.configure(text="✖ შეცდომა"), messagebox.showerror("შეცდომა", tb[-800:])))
+        self.run(job)
+
+    def clear_fields(self):
+        self._filling = True
+        for k, v in self.vars.items():
+            v.set(""); self._status(k, "empty", "")
+        self.more.delete("1.0", "end"); self.more.edit_modified(False)
+        self._more_manual = False
+        self._filling = False
+        for v in self.vars.values():
+            self.app.hist[str(v)].reset()
+        self.addressee.configure(text="—")
+        self.banner.hide()
+        self._preview()
+
+    def fill(self, fld, extra):
+        self.result, self.extra = fld, extra
+        manual = {k: v.get() for k, v in self.vars.items() if self.chips[k].cget("text") == "✎ ხელით"}
+        manual.update(self.__dict__.pop("_restore_manual", None) or {})   # „დაბრუნება“ (ახალი ქეისის გაუქმება)
+        more_manual = self.more.get("1.0", "end").strip() if getattr(self, "_more_manual", False) else None
+        if more_manual is None:
+            more_manual = self.__dict__.pop("_restore_more", None)
+        self._filling = True
+        for k in self.vars:
+            fv = fld[k]
+            self.vars[k].set(fix_symbols(fv.best() or ""))
+            tip = "\n".join(f"{s}:  {v}" for v, s in fv.cands) or "ვერცერთ დოკუმენტში ვერ მოიძებნა"
+            self._status(k, fv.status(), tip, len(fv.cands))
+        self.more.delete("1.0", "end")
+        self.more.insert("1.0", "\n".join(f"{d} ; {q}" for d, q in extra.get("apps", [])[1:]))
+        self.more.edit_modified(False)
+        self._filling = False
+        for k, val in manual.items():                      # ხელით შეცვლილი ველი არ იკარგება
+            self._filling = True; self.vars[k].set(val); self._filling = False
+            self._status(k, "manual", "შეცვლილია ხელით (ხელახალი დამუშავებისას შენარჩუნდა)")
+        if more_manual is not None:
+            self.more.delete("1.0", "end"); self.more.insert("1.0", more_manual); self.more.edit_modified(False)
+            self._more_manual = True
+        for v in self.vars.values():
+            self.app.hist[str(v)].reset()
+        ap = extra.get("applicant")
+        code = extra.get("code")
+        self.addressee.configure(text=(ap or "ბრძანებაში ვერ ვიპოვე — ადრესატი მიუთითეთ რეგისტრაციისას.")
+                                 + (f"\nქონება: ს.კ.: {code}" if code else ""))
+        w = extra.get("warnings", [])
+        if w:
+            self.banner.show("⚠  " + "\n⚠  ".join(w))
+        else:
+            self.banner.hide()
+        self.state.configure(text="✔ დამუშავდა" if any(x["kind"] == "order" for x in self.files) else "⚠ ბრძანება ვერ მოიძებნა")
+        self.status.configure(text="გადახედეთ ველებს და დააჭირეთ „წერილის შექმნა“.")
+        self._preview()
+        num = render.num(self.vars["qn"].get()).replace(" ", "")
+        if num and any(x["kind"] == "order" for x in self.files):
+            self._prewarm(num)                   # docflow-ში განცხადება ფონურად წინასწარ მოიძებნოს
+
+    def _status(self, k, st, tip, n=0):
+        txt = {"ok": f"✔ {n} წყარო", "single": "⚠ 1 წყარო", "conflict": "⚠ განსხვავება",
+               "missing": "✖ შეავსეთ", "manual": "✎ ხელით", "empty": ""}[st]
+        status_anim(self.entries[k], self.chips[k], st, txt)
+        self.tips[k].text = tip
+
+    def _edited(self, k):
+        if not self._filling:
+            self._status(k, "manual", "შეცვლილია ხელით")
+        self._preview()
+
+    def _more_mod(self, _e=None):
+        if self.more.edit_modified():
+            if not self._filling:
+                self._more_manual = True
+            self.more.edit_modified(False)
+            self._preview()
+
+    # ---------------------------------------------------------------- მნიშვნელობები / გადახედვა
+    def apps(self):
+        """[(თარიღი, QN)] — პირველი ძირითადი ველებიდან, დანარჩენი „სხვა განცხადებებიდან“."""
+        out = [(self.vars["cover_date"].get().strip(), self.vars["qn"].get().strip())]
+        for line in self.more.get("1.0", "end").splitlines():
+            if not line.strip():
+                continue
+            parts = [x.strip() for x in re.split(r"[;,\t]", line, maxsplit=1)]
+            if len(parts) == 1:
+                m = engine.APP_NUM_RE.search(line)
+                parts = [line.replace(m.group(0), "").strip(), m.group(0)] if m else [line.strip(), ""]
+            d, q = parts[0], parts[1]
+            if parse_date(q) and not parse_date(d):          # „QN… ; თარიღი“ — შებრუნებული რიგი
+                d, q = q, d
+            out.append((d, q))
+        return out
+
+    def values(self):
+        return {"apps": self.apps(), "order_date": self.vars["order_date"].get(), "order_num": self.vars["order_num"].get()}
+
+    def _preview(self):
+        try:
+            c = render.build_send_context(self.values())
+        except Exception:
+            return
+        others = c["სხვა_განცხადებები"]
+        apps = f"{c['განცხადების_თარიღი'] or '…'} №{c['განცხადების_ნომერი'] or '…'}"
+        for i, g in enumerate(others):
+            apps += (" და " if i == len(others) - 1 else ", ") + f"{g['თარიღი']} №{g['ნომერი']}"
+        word = "განცხადებების" if others else "განცხადების"
+        self.preview.configure(text=f"თქვენი {apps} {word} შესაბამისად, გიგზავნით ქალაქ თბილისის მუნიციპალიტეტის სსიპ - "
+                                    f"ქონების მართვის სააგენტოს {c['ბრძანების_თარიღი'] or '…'} №{c['ბრძანების_ნომერი'] or '…'} ბრძანებას.")
+
+    # ---------------------------------------------------------------- შექმნა
+    def validate(self, v):
+        probs = []
+        od = parse_date(v["order_date"])
+        if not od:
+            probs.append("ბრძანების თარიღი ცარიელია ან არასწორია")
+        on = render.num(v["order_num"])
+        if not on:
+            probs.append("ბრძანების ნომერი ცარიელია")
+        elif not re.fullmatch(r"[ა-ჰ]\s*\d{1,3}\s*\.\s*\d{5,}", on):
+            probs.append(f"ბრძანების ნომერი „{on}“ უჩვეულო ფორმატისაა (მოსალოდნელია მაგ. ბ61.01263234)")
+        for i, (d, q) in enumerate(v["apps"], 1):
+            nm = "განცხადების" if i == 1 else f"{i}-ე განცხადების"
+            if not parse_date(d):
+                probs.append(f"{nm} თარიღი ცარიელია ან არასწორია")
+            elif od and parse_date(d) > od:
+                probs.append(f"{nm} თარიღი ბრძანების თარიღზე გვიანია — გადაამოწმეთ")
+            qq = render.num(q).replace(" ", "")
+            if not qq or engine.app_num(qq) != qq:
+                probs.append(f"{nm} ნომერი ცარიელია ან უჩვეულო ფორმატისაა (მოსალოდნელია QN… ან …-61)")
+        return probs
+
+    def generate(self):
+        if self._busy or self._after or any(x["kind"] == "pending" for x in self.files):
+            messagebox.showinfo("წერილი", "დოკუმენტები ჯერ კიდევ მუშავდება — მოიცადეთ რამდენიმე წამი.")
+            return
+        v = self.values()
+        probs = self.validate(v)
+        if probs and not messagebox.askyesno("გადაამოწმეთ", "ყურადღება:\n\n• " + "\n• ".join(probs) + "\n\nმაინც შევქმნა წერილი?"):
+            return
+        code = self.extra.get("code") or render.num(v["order_num"]) or "ბრძანება"
+        safe = re.sub(r'[\\/:*?"<>|]', "_", f"წერილი განმცხადებელს - {code}")
+        path = filedialog.asksaveasfilename(title="წერილის შენახვა", initialdir=self._out_dir(), initialfile=safe + ".docx",
+                                            defaultextension=".docx", filetypes=[("Word", "*.docx")])
+        if not path:
+            return
+        A = self.app
+        A.settings["send_out_dir"] = os.path.dirname(path); ud.save_settings(A.settings)
+        try:
+            render.render_send(ud.user_tpl("send"), path, v)
+        except render.TemplateError as e:
+            messagebox.showerror("შაბლონის შეცდომა", "შაბლონში {{ }} ან {% %} ჩანაწერი დაზიანებულია.\n\n"
+                                 f"დეტალები: {e}\n\nგაასწორეთ შაბლონი ან აღადგინეთ საწყისი.")
+            return
+        except PermissionError:
+            messagebox.showerror("შეცდომა", "ფაილი ვერ შეინახა — შესაძლოა Word-ში უკვე ღიაა. დახურეთ და სცადეთ თავიდან.")
+            return
+        except Exception:
+            messagebox.showerror("შეცდომა", traceback.format_exc()[-800:])
+            return
+        self.status.configure(text="✔ შენახულია: " + path + "   ·   დანართად დაურთეთ ხელმოწერილი ბრძანება.")
+        ud.open_path(path)
+
+    # ---------------------------------------------------------------- docflow
+    def docflow(self, fresh=False):
+        """docflow-ში მომზადება: რეზოლუცია „თანხმობა“ + კომენტარი (წერილის ტექსტი) + ბრძანება ფაილად.
+        საბოლოო გაგზავნა („დაფიქსირება“) — მხოლოდ მომხმარებლის ხელით (იხ. docflow.py).
+        fresh — Chrome ჯერ ითიშება და თავიდან ირთვება (იგივე, რაც პროგრამის დახურვა-გახსნა)."""
+        if self._df_busy:
+            messagebox.showinfo("docflow", "docflow-ის მომზადება უკვე მიმდინარეობს — მოიცადეთ.")
+            return
+        if getattr(self.app, "round2", None) and self.app.round2.busy:
+            messagebox.showinfo("docflow", "ახლა მეორე წრე მზადდება (უფროსმა ხელი მოაწერა) — მოიცადეთ რამდენიმე წამი.")
+            return
+        if self._df_ready:                      # უკვე მზადაა → ღილაკი Chrome-ს აჩენს (ხელახლა არ ავსებს)
+            self._df_show()
+            return
+        if self._busy or self._after or any(x["kind"] == "pending" for x in self.files):
+            messagebox.showinfo("docflow", "დოკუმენტები ჯერ კიდევ მუშავდება — მოიცადეთ რამდენიმე წამი.")
+            return
+        order = next((x["path"] for x in self.files if x["kind"] == "order"), None)
+        if not order:
+            messagebox.showwarning("docflow", "ხელმოწერილი ბრძანება (PDF) არ არის ჩაგდებული — ის კომენტარის ფაილად უნდა დაერთოს.")
+            return
+        if not order.lower().endswith(".pdf"):
+            if not messagebox.askyesno("docflow", f"ბრძანების ფაილი PDF არ არის:\n{os.path.basename(order)}\n\nმაინც დავურთო?"):
+                return
+        v = self.values()
+        probs = self.validate(v)
+        number = render.num(v["apps"][0][1]).replace(" ", "")
+        if not number:
+            messagebox.showwarning("docflow", "განცხადების ნომერი ცარიელია — docflow-ში ძებნა მის მიხედვით ხდება.")
+            return
+        try:
+            text = render.send_text(ud.user_tpl("send"), v)
+        except render.TemplateError as e:
+            messagebox.showerror("შაბლონის შეცდომა", f"წერილის შაბლონი დაზიანებულია:\n\n{e}")
+            return
+        msg = (f"docflow-ში მოვამზადებ განცხადებას {number}:\n\n"
+               f"•  რეზოლუცია: „თანხმობა“\n•  კომენტარი — წერილის ტექსტი:\n     „{text[:300]}{'…' if len(text) > 300 else ''}“\n"
+               f"•  კომენტარის ფაილი: {os.path.basename(order)}\n\n")
+        if len(v["apps"]) > 1:
+            msg += f"⚠ წერილში {len(v['apps'])} განცხადებაა — docflow-ში ვავსებ მხოლოდ პირველს ({number}).\n\n"
+        if probs:
+            msg += "ყურადღება:\n•  " + "\n•  ".join(probs) + "\n\n"
+        msg += ("ბრძანების ფაილი docflow-ზე მაშინვე აიტვირთება, მაგრამ განმცხადებელს არაფერი გაეგზავნება, "
+                "სანამ თქვენ თავად არ დააჭერთ „დაფიქსირებას“.\n\n")
+        if self.app.round2.enabled():
+            msg += ("მეორე წრე: დაფიქსირების შემდეგ პროგრამა თავად შეამოწმებს, მოაწერა თუ არა უფროსმა ხელი "
+                    "(ყვითელი სტრიქონი), და იგივეს მეორედ მოამზადებს — „დაფიქსირებას“ ისევ თქვენ დააჭერთ.\n\n")
+        msg += (
+                "Chrome ფონურად იმუშავებს — შეგიძლიათ პროგრამა ჩაკეცოთ. დასრულებისას შეგატყობინებთ "
+                "და Chrome თავად გამოჩნდება.\n\nგავაგრძელო?")
+        if not messagebox.askyesno("docflow-ში მომზადება", msg):
+            return
+        self._df_start(number, text, order, fresh)
+
+    def _df_start(self, number, text, order, fresh=False):
+        import docflow
+        profile = os.path.join(ud.DATA_DIR, "docflow_chrome")
+        self._df_profile = profile
+        self._df_busy = True
+        self._df_restart = False
+        self.df_btn.configure(text="docflow…", icon="clock")
+        if not fresh or not self._tm or self._tm.get("state") != "run":
+            self._tm_start()                     # („თავიდან“ — დრო გრძელდება, ახლიდან არ იწყება)
+        put = self.q.put
+        win = DocflowProgress(self.app, number, docflow.STEPS)
+        stop = threading.Event()
+        win.on_stop = stop.set
+
+        def restart():
+            """„თავიდან“: მიმდინარე ცდა წყდება, Chrome ითიშება და მომზადება სუფთად იწყება — პროგრამის
+            დახურვა-გახსნის გარეშე. Chrome მაშინვე ითიშება, ამიტომ ჩარჩენილი ნაბიჯიც მაშინვე წყდება."""
+            if self._df_busy:
+                self._df_restart = True
+                stop.set()
+                win.message("Chrome-ს თავიდან ვრთავ…")
+                threading.Thread(target=lambda: docflow.restart_chrome(profile), daemon=True).start()
+            else:
+                win.destroy()
+                self._df_start(number, text, order, fresh=True)
+        win.on_restart = restart
+
+        def job():
+            try:
+                rep = docflow.fill(profile, number, text, order,
+                                   log=lambda m: put(lambda m=m: (win.message(m), self.status.configure(text="🌐 " + m.replace("LOGIN:", "")))),
+                                   step=lambda i: put(lambda i=i: win.step(i)), stop=stop.is_set,
+                                   refocus=lambda: put(win.refocus), fresh=fresh,
+                                   attach=self.app.settings.get("docflow_attach", True) is not False)
+                warn = " ".join(l for l in rep.splitlines() if l.startswith("⚠"))
+                tm = next((l for l in rep.splitlines() if l.startswith("⏱")), "")
+                put(lambda: (self.status.configure(text="✔ docflow მზადაა — შეამოწმეთ და „დაფიქსირება“ თავად დააჭირეთ." + (("  " + warn) if warn else "") + (("   " + tm) if tm else "")),
+                             self._tm_stop(True),
+                             self._df_set_ready(number),
+                             self.app.round2.add(number, text, order),
+                             win.done(rep, lambda: docflow.reveal(profile))))
+            except docflow.DocflowError as e:
+                if not self._df_restart:
+                    put(lambda e=e: (self.status.configure(text="✖ docflow: " + str(e)[:120]), self._tm_stop(False),
+                                     win.failed(str(e), lambda: docflow.reveal(profile))))
+            except Exception:
+                tb = traceback.format_exc(); log_error(tb)
+                if not self._df_restart:
+                    put(lambda: (self.status.configure(text="✖ docflow: შეცდომა"), self._tm_stop(False),
+                                 win.failed("მოულოდნელი შეცდომა (დეტალები errors.log-ში):\n" + tb[-500:], lambda: docflow.reveal(profile))))
+            finally:
+                def after():
+                    self._df_busy = False
+                    self._df_button()
+                    if self._df_restart:                 # „თავიდან“ — ახალი, სუფთა ცდა
+                        self._df_restart = False
+                        try:
+                            win.destroy()
+                        except tk.TclError:
+                            pass
+                        self._df_start(number, text, order, fresh=True)
+                put(after)
+        threading.Thread(target=job, daemon=True).start()
+        if not self._df_watching:
+            self._df_watching = True
+            self.after(700, self._df_watch)
+
+    def _df_button(self):
+        """ძირითადი ღილაკი: მზადაა → „docflow-ის ნახვა“ (+ „↻“ ხელახლა), თორემ — „docflow-ში მომზადება“."""
+        if self._df_busy:
+            return
+        if self._df_ready:
+            self.df_btn.configure(text="docflow-ის ნახვა (მზადაა)", bg=GREEN, activebackground=GREEN_D, icon="open")
+            self.df_again.pack(side="right", padx=(16, 0), pady=10, before=self.df_btn)
+        else:
+            self.df_btn.configure(text="docflow-ში მომზადება", bg=BLUE, activebackground=BLUE_D, icon="upload")
+            self.df_again.pack_forget()
+
+    def _df_set_ready(self, number):
+        self._df_ready = number
+        self._df_button()
+
+    def _df_reset(self):
+        """ქეისი შეიცვალა (ახალი/წაშლილი ფაილი, ახალი ქეისი) — „ნახვა“ აღარ შეესაბამება."""
+        if self._df_ready:
+            self._df_ready = None
+            self._df_button()
+
+    def _docflow_again(self):
+        """„↻“: docflow-ში თავიდან მომზადება Chrome-ის გადატვირთვით (იგივე ეფექტი, რაც პროგრამის
+        დახურვა-გახსნას ჰქონდა — ადრე ეს ღილაკი იმავე, შესაძლოა ჩარჩენილ Chrome-ში ავსებდა)."""
+        self._df_ready = None
+        self._df_button()
+        self.docflow(fresh=True)
+
+    def _df_show(self):
+        """Chrome-ის ფანჯრის გამოჩენა (ეკრანს მიღმიდან) — ფონურ ნაკადში, რომ პროგრამა არ გაიყინოს."""
+        import docflow
+        prof = self._df_profile
+        if not prof:
+            return
+        if ud.IS_WIN:
+            try:
+                import ctypes
+                ctypes.windll.user32.AllowSetForegroundWindow(-1)
+            except Exception:
+                pass
+        put = self.q.put
+
+        def run():
+            try:
+                docflow.reveal(prof)
+            except Exception as e:
+                put(lambda e=e: (self._df_reset(), self.status.configure(
+                    text=f"docflow-ის ფანჯარა დახურულია — „docflow-ში მომზადება“ თავიდან ავსებს. ({e})")))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _df_watch(self):
+        """ეკრანს მიღმა მყოფი Chrome-ის ხატულაზე (taskbar, Alt+Tab) დაჭერისას ფანჯარა უხილავად აქტიურდებოდა —
+        ასეთ შემთხვევაში მას ავტომატურად ეკრანზე გადმოვიტანთ. მუშაობის დროს არა (მაშინ Chrome
+        ფოკუსს თავად იღებს და პროგრამა მას უკან აბრუნებს)."""
+        try:
+            if ud.IS_WIN and not self._df_busy and self._df_profile:
+                import ctypes
+                from ctypes import wintypes
+                u = ctypes.windll.user32
+                hwnd = u.GetForegroundWindow()
+                r = wintypes.RECT()
+                if hwnd and u.GetWindowRect(hwnd, ctypes.byref(r)) and r.left < -20000 and r.top < -20000:
+                    if not getattr(self, "_df_revealing", False):
+                        self._df_revealing = True
+                        self._df_show()
+                        self.after(3000, lambda: setattr(self, "_df_revealing", False))
+        except Exception:
+            pass
+        self.after(600, self._df_watch)
+
+    def _out_dir(self):
+        """ბრძანების PDF-ის ქეისის საქაღალდე: თუ იქ არის „გაგზავნ…“/„განმცხადებ…“ ქვესაქაღალდე — ის,
+        თორემ ბრძანების საქაღალდე; ბრძანების გარეშე — ბოლოს გამოყენებული/Documents."""
+        order = next((x["path"] for x in self.files if x["kind"] == "order"), None)
+        if order:
+            odir = os.path.dirname(order); parent = os.path.dirname(odir)
+            for base in (parent, odir):
+                try:
+                    subs = sorted(e for e in os.listdir(base) if os.path.isdir(os.path.join(base, e)))
+                except Exception:
+                    continue
+                for e in subs:
+                    if "გაგზავნ" in e or "განმცხადებ" in e:
+                        return os.path.join(base, e)
+            return odir
+        return self.app.settings.get("send_out_dir") or os.path.join(os.path.expanduser("~"), "Documents")
+
+
+def main():
+    try:
+        import faulthandler
+        os.makedirs(ud.DATA_DIR, exist_ok=True)
+        faulthandler.enable(open(os.path.join(ud.DATA_DIR, "crash.log"), "a"))   # „უხმო“ გათიშვის მიზეზი იწერება აქ
+    except Exception:
+        pass
+    a = App()
+
+    def report(exc, val, tb):
+        if exc is tk.TclError and "application has been destroyed" in str(val):
+            return            # დახურვისას რიგში დარჩენილი დაწკაპუნება — შეცდომა არ არის
+        text = "".join(traceback.format_exception(exc, val, tb))
+        log_error(text)
+        messagebox.showerror("შეცდომა", "მოხდა შეცდომა (დეტალები ჩაიწერა errors.log-ში):\n\n" + text[-700:])
+    a.report_callback_exception = report
+    # რბილი გამოჩენა გაშვებისას: ფანჯარა უხილავად (alpha 0) იშლება მთელ ეკრანზე, Tk ყველაფერს ბოლომდე ხატავს
+    # და მხოლოდ შემდეგ ჩნდება (fade-in). 0.999 და არა 1.0: Tk სრული გაუმჭვირვალობისას ფანჯრის „გამჭვირვალე“
+    # რეჟიმს თიშავს და ფანჯარა თავიდან იხატება (შავი კადრი)
+    if ud.IS_WIN:
+        try:
+            a.attributes("-alpha", 0.0)
+            a.deiconify()
+            a.state("zoomed")
+            a.update()
+            try:
+                import ctypes
+                ctypes.windll.dwmapi.DwmFlush()
+            except Exception:
+                pass
+            a.after(40, lambda: fade_window(a, 0.0, 0.999, 260, top_alpha=0.999))
+        except tk.TclError:
+            a.deiconify()
+    else:
+        a.deiconify()
+
+    # ავტომატური განახლება: ფონური შემოწმება; ფანჯარა გამოჩნდა → ახალი ვერსია „კარგია“ (დაბრუნება აღარ სჭირდება)
+    try:
+        import updater
+        a.after(4000, updater.mark_ok)
+
+        def update_ready(v):
+            def restart():
+                a._restart = True
+                on_close()
+            Toast(a, "✔  განახლება მზადაა", f"ვერსია {v} ჩამოიტვირთა და დაყენდება პროგრამის დახურვისას.\n"
+                  "ახლავე გადატვირთვისას ეკრანზე შევსებული მონაცემები გასუფთავდება.", GREEN,
+                  "გადატვირთვა ახლავე", restart, auto_close=25)
+        updater.start_background(a, update_ready)
+    except Exception:
+        log_error(traceback.format_exc())
+
+    def on_close():
+        # ჯერ ფანჯარა მთლიანად იმალება, მერე იშლება: ადრე ვიჯეტები სათითაოდ იშლებოდა და ღილაკებთან/ველებთან
+        # წამიერად თეთრი კვადრატები (კუთხეები) ჩანდა. დამალული ფანჯრის დაშლა ეკრანზე აღარაფერს ცვლის.
+        try:
+            a._cover_kill()
+            if ud.IS_WIN and a.state() != "iconic":          # რბილი გაქრობა (~0.16 წმ)
+                t0 = time.perf_counter()
+                while True:
+                    t = min(1.0, (time.perf_counter() - t0) / 0.16)
+                    a.attributes("-alpha", max(0.0, 0.999 * (1 - t * t * (3 - 2 * t))))
+                    a.update_idletasks()
+                    if t >= 1:
+                        break
+                    time.sleep(0.012)
+            a.withdraw()
+            a.update_idletasks()
+        except Exception:
+            pass
+        # v39: ხელმოწერის მოლოდინში მყოფი განცხადებები — დახურვის შემდეგაც მოწმდება (Windows-ის დაგეგმილი
+        # ამოცანა, ყოველ 30 წუთში; იხ. fonuri.py). სია ცარიელია → ამოცანა იშლება
+        try:
+            import fonuri
+            if a.round2.enabled() and a.round2.items():
+                fonuri.install_task(30)
+            elif ud.IS_WIN:
+                fonuri.remove_task()
+        except Exception:
+            log_error(traceback.format_exc())
+        # დამალული (მომხმარებლისთვის უხილავი) Chrome ფონში არ უნდა დარჩეს
+        try:
+            import docflow
+            t = threading.Thread(target=docflow.shutdown_hidden, args=(os.path.join(ud.DATA_DIR, "docflow_chrome"),), daemon=True)
+            t.start(); t.join(3)
+        except Exception:
+            pass
+        a.destroy()
+        # ჩამოტვირთული განახლება — ახლა იცვლება ფაილები (შემდეგი გაშვება უკვე ახალი ვერსიით);
+        # „გადატვირთვა ახლავე“ → პროგრამა თავიდან იხსნება
+        try:
+            import fonuri
+            fonuri.release_mutex()
+            import updater
+            updater.apply_staged()
+            if getattr(a, "_restart", False):
+                updater.relaunch()
+        except Exception:
+            log_error(traceback.format_exc())
+    a.protocol("WM_DELETE_WINDOW", on_close)
+    a.mainloop()
+
+
+if __name__ == "__main__":
+    main()

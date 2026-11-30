@@ -1,0 +1,1434 @@
+# -*- coding: utf-8 -*-
+"""დოკუმენტების ამოცნობა და რეკვიზიტების ამოღება."""
+import io
+import os
+import re
+import sys
+
+import pymupdf
+from PIL import Image
+
+from georgian import fix_text, parse_date, DATE_RE, month_from_word
+
+# საკადასტრო კოდი: ახალი ფორმატი 01.19.28.001.281 (+ .01.503 ბინისთვის) და 2014 წლამდელი
+# ოთხნაწილიანი 72.12.01.871 (ადრე ეს უკანასკნელი არ იცნობოდა — ძველი ქეისების კოდი ცარიელი რჩებოდა)
+CAD = r'(?:\d{2}\.\d{2}\.\d{2}\.\d{3}\.\d{3}(?:\.\d{2}\.\d{3})?|(?<!\d)\d{2}\.\d{2}\.\d{2}\.\d{3}(?!\.?\d))'
+CAD_RE = re.compile(CAD)
+
+APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0] if getattr(sys, "frozen", False) else __file__))
+TESSDATA = os.path.join(APP_DIR, "tessdata")
+
+
+# ---------------------------------------------------------------- OCR
+import threading
+_api = None
+# Tesseract-ის ერთი ეგზემპლარი ერთდროულად მხოლოდ ერთ სურათს ამუშავებს. ორი ნაკადიდან ერთდროული
+# გამოძახება პროგრამას „უხმოდ“ თიშავდა (segfault) — ამიტომ ყველა OCR ამ საკეტით მიდის.
+OCR_LOCK = threading.Lock()
+
+
+def ocr_image(img: Image.Image, want_boxes=False):
+    """ქართული OCR (ადგილობრივად, ინტერნეტის გარეშე)."""
+    return ocr_image_conf(img, want_boxes)[0]
+
+
+def ocr_image_conf(img, want_boxes=False):
+    """OCR + Tesseract-ის საშუალო სიზუსტე (0–100). სწორად მიმართულ გვერდზე ~85–95-ია,
+    გვერდულად/თავდაყირა სკანზე ~20–30 — ამით ვარჩევთ სწორ მობრუნებას."""
+    with OCR_LOCK:
+        r = _ocr_image(img, want_boxes)
+        try:
+            conf = int(_api.MeanTextConf())
+        except Exception:
+            conf = 0
+        return r, conf
+
+
+def _ocr_image(img, want_boxes=False):
+    global _api
+    import tesserocr
+    if _api is None:
+        _api = tesserocr.PyTessBaseAPI(path=_tessdata_path().replace("\\", "/") + "/", lang="kat",
+                                       psm=tesserocr.PSM.SINGLE_COLUMN)
+    _api.SetImage(img)
+    text = _api.GetUTF8Text()
+    if not want_boxes:
+        return text
+    words = []
+    ri = _api.GetIterator()
+    level = tesserocr.RIL.WORD
+    if ri:
+        while True:
+            try:
+                w = ri.GetUTF8Text(level)
+                bb = ri.BoundingBox(level)
+                if w and bb:
+                    words.append((w, bb))
+            except Exception:
+                pass
+            if not ri.Next(level):
+                break
+    return text, words
+
+
+def _tessdata_path():
+    """Tesseract-ს Windows-ზე ქართულ ასოებიან გზასთან (მაგ. C:\\Users\\ნინო) პრობლემა აქვს —
+    ასეთ შემთხვევაში მოდელს ვაკოპირებთ C:\\Users\\Public-ში."""
+    if TESSDATA.isascii() or not sys.platform.startswith("win"):
+        return TESSDATA
+    import shutil
+    dst = os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "brdzaneba_tessdata")
+    src = os.path.join(TESSDATA, "kat.traineddata")
+    tgt = os.path.join(dst, "kat.traineddata")
+    if not os.path.exists(tgt) or os.path.getsize(tgt) != os.path.getsize(src):
+        os.makedirs(dst, exist_ok=True)
+        shutil.copyfile(src, tgt)
+    return dst
+
+
+# გ15: მთლიანი დოკუმენტის OCR-ის მიმდინარეობა ინტერფეისისთვის: fn(path, წაკითხული გვერდები, სულ
+# სკანირებული გვერდები, starting) — starting=True: ახალი გვერდის კითხვა დაიწყო. ფონური ნაკადიდან იძახება.
+on_progress = None
+
+
+def _report(path, done, total, starting=False):
+    cb = on_progress
+    if cb:
+        try:
+            cb(path, done, total, starting)
+        except Exception:
+            pass
+
+
+def render_page(page, dpi=200):
+    from PIL import ImageOps
+    pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+    img = Image.open(io.BytesIO(pix.tobytes("png")))
+    h = img.histogram()
+    if sum(h[:100]) / max(1, sum(h)) < 0.01:             # ძალიან მკრთალი სკანი → კონტრასტის გაძლიერება
+        img = ImageOps.autocontrast(img, cutoff=1)        # (ჩვეულებრივ სკანს არ ვეხებით — OCR-ს აუარესებს)
+    return img
+
+
+def _geo(t):
+    return sum(1 for c in (t or "") if "ა" <= c <= "ჰ")
+
+
+# ---------------------------------------------------------------- Document
+class Doc:
+    def __init__(self, path):
+        self.path = path
+        self.name = os.path.basename(path)
+        if path.lower().endswith((".djvu", ".djv")):
+            # DjVu → PDF მეხსიერებაში (ხარისხის დაკარგვის გარეშე), შემდეგ ჩვეულებრივად
+            import djvu_rs
+            data = djvu_rs.Document.open(path).to_pdf(dpi=0, jpeg_quality=None)
+            self.pdf = pymupdf.open(stream=data, filetype="pdf")
+        else:
+            self.pdf = pymupdf.open(path)
+        self.pages = [fix_text(p.get_text(sort=True)) for p in self.pdf]
+        self.ocr = {}            # page index -> text
+        self.boxes = {}          # page index -> (words, image)
+        self.kind = None
+
+    @property
+    def text(self):
+        return "\n".join(self.pages)
+
+    def _scan_total(self):
+        n = getattr(self, "_scan_n", None)
+        if n is None:
+            try:
+                n = sum(1 for i in range(len(self.pages)) if self.page_is_scan(i))
+            except Exception:
+                n = 1
+            self._scan_n = n = max(1, n)
+        return n
+
+    def page_is_scan(self, i):
+        return len(self.pages[i].strip()) < 80 and self.pdf[i].get_images()
+
+    def ocr_page(self, i, boxes=False):
+        if i in self.ocr and not boxes:
+            return self.ocr[i]
+        if boxes and i in self.boxes:
+            return (self.ocr[i],) + self.boxes[i]
+        total = max(self._scan_total(), len(self.ocr) + (i not in self.ocr))
+        _report(self.path, len(self.ocr), total, True)
+        img = render_page(self.pdf[i])
+        r, conf = ocr_image_conf(img, want_boxes=boxes)
+        txt = r[0] if boxes else r
+        if _geo(txt) < 60 or conf < 70:
+            # გვერდი შეიძლება მობრუნებული იყოს (გვერდულად ან თავდაყირა სკანი). ვცდით ყველა კუთხეს და
+            # ვირჩევთ Tesseract-ის სიზუსტით. ადრე იღებოდა პირველი კუთხე, რომელშიც ქართული ასოები ჩანდა —
+            # არასწორ კუთხეზე კი Tesseract „ქართულ“ უაზრობას კითხულობს (მაგ. „მშ'ტ0მ'(50I01…“),
+            # ამიტომ საკუთრების მოწმობა და ოქმი ხშირად ვერ იკითხებოდა.
+            best = None
+            for ang in (90, 270, 180):
+                im2 = img.rotate(ang, expand=True)
+                r2, c2 = ocr_image_conf(im2, want_boxes=boxes)
+                t2 = r2[0] if boxes else r2
+                if _geo(t2) >= 60 and (best is None or c2 > best[3]):
+                    best = (im2, r2, t2, c2)
+                if c2 >= 85 and _geo(t2) >= 150:      # აშკარად სწორია — დანარჩენს აღარ ვცდით
+                    break
+            if best and best[3] >= conf + 15:
+                img, r, txt = best[0], best[1], best[2]
+        self.ocr[i] = txt
+        _report(self.path, len(self.ocr), total)
+        if boxes:
+            self.boxes[i] = (r[1], img)
+        return (r + (img,)) if boxes else r
+
+    def all_text(self, ocr_limit=0):
+        """ტექსტური ფენა + (საჭიროებისას) OCR პირველი რამდენიმე სკანირებული გვერდისთვის."""
+        parts = []
+        n = 0
+        for i, t in enumerate(self.pages):
+            if self.page_is_scan(i) and n < ocr_limit:
+                parts.append(self.ocr_page(i)); n += 1
+            else:
+                parts.append(t)
+        return "\n".join(parts)
+
+
+_DOC_CACHE = {}
+_CACHE_LOCK = threading.RLock()
+
+
+def get_doc(path):
+    """იგივე ფაილი ხელახლა აღარ იკითხება/OCR-დება (ქეში ფაილის ცვლილების დრომდე)."""
+    try:
+        key = (path, os.path.getmtime(path), os.path.getsize(path))
+    except OSError:
+        key = (path, 0, 0)
+    with _CACHE_LOCK:
+        d = _DOC_CACHE.get(key)
+        if d is None:
+            d = Doc(path)
+            _DOC_CACHE[key] = d
+            if len(_DOC_CACHE) > 40:                      # მეხსიერების დაზოგვა
+                _DOC_CACHE.pop(next(iter(_DOC_CACHE)))
+        return d
+
+
+def cached_doc(path):
+    """უკვე გახსნილი დოკუმენტი ქეშიდან (ახლის გახსნის გარეშე) ან None — ძებნისთვის (Ctrl+F):
+    მთავარი ნაკადიდან PDF-ის ახლიდან გახსნა ფონურ დამუშავებას არ უნდა შეეჯახოს."""
+    with _CACHE_LOCK:
+        for (p, _, _), d in reversed(list(_DOC_CACHE.items())):
+            if p == path:
+                return d
+    return None
+
+
+def classify_path(path):
+    d = get_doc(path)
+    if getattr(d, "_class", None) is None:
+        d._class = classify(d)
+    return d._class
+
+
+# განცხადების ნომერი: ძველი ფორმა „QN11167441“, ახალი — „…-61“-ით მთავრდება („10/01263221552-61“,
+# წინსართი „10/“ შეიძლება არ იყოს). ბოლოსართის გარეშე ნომერი (მაგ. ურბანულის „16-01263143197“) არ ითვლება.
+APP_NUM = r"(?:QN\s*\d{5,}|(?:\d{1,3}\s*/\s*)?\d{8,}\s*-\s*\d{2}(?!\d))"
+APP_NUM_RE = re.compile(APP_NUM)
+
+
+def app_num(x):
+    """განცხადების ნომერი ერთიან ფორმაში (ჰარების გარეშე) ან None."""
+    m = APP_NUM_RE.search(x or "")
+    return re.sub(r"\s+", "", m.group(0)) if m else None
+
+
+def squash(t):
+    return re.sub(r"\s+", "", t or "")
+
+
+def norm(t):
+    return re.sub(r"\s+", " ", t or "").strip()
+
+
+# ---------------------------------------------------------------- classification
+KINDS = {
+    "contract": "ხელშეკრულება / ოქმი",
+    "cover": "განცხადების თავფურცელი",
+    "letter": "ურბანული სააგენტოს წერილი",
+    "extract": "ამონაწერი რეესტრიდან",
+    "poa": "მინდობილობა",
+    "order": "ხელმოწერილი ბრძანება",
+    "other": "სხვა / არ გამოიყენება",
+}
+
+
+SUPPORTED = (".pdf", ".djvu", ".djv")
+
+
+def classify(doc: Doc):
+    s = squash(doc.text)
+    if len(s) >= 100:
+        return _classify_text(s)
+    # სკანი — ვკითხულობთ პირველ გვერდებს, სანამ ტიპს ვიცნობთ (ადრე ჩერდებოდა პირველივე გვერდზე,
+    # რომელზეც ქართული ტექსტი იყო — თუნდაც ის გვერდი ტიპს არ აჩენდა)
+    kind = "other"
+    for n in (1, 2, 3):
+        kind = _classify_text(squash(doc.all_text(ocr_limit=n)))
+        if kind != "other":
+            break
+    return kind
+
+
+def _classify_text(s):
+    if "საჯარორეესტრიდან" in s and ("განყოფილება" in s or "საკადასტროკოდი" in s):
+        return "extract"
+    # ხელმოწერილი ბრძანება — თავფურცელზე, ხელშეკრულებასა და წერილზე ადრე ვამოწმებთ: მის ტექსტში
+    # QN, „დაინტერესებული პირი“, „აუქციონი“ და „ურბანული განვითარების სააგენტოც“ წერია, თუმცა „ვბრძანებ“ მხოლოდ ბრძანებაშია
+    if "ვბრძანებ" in s and ("ბრძანება:" in s or "ბრძანება" in s[:400]):
+        return "order"
+    if re.search(r"QN\d{5,}", s) and ("განხილვისსაგანი" in s or "დაინტერესებულიპირი" in s):
+        return "cover"
+    # ახალი ფორმის თავფურცელი: „ნომერი: 10/01263221552-61“, „განცხადების შემომტანი“
+    if "განმცხადებელი(დაინტერესებულიპირი)" in s and ("განცხადებისშემომტანი" in s or re.search(r"ნომერი:(?:\d{1,3}/)?\d{8,}-\d{2}", s)):
+        return "cover"
+    if "წერილისნომერი" in s or "ურბანულიგანვითარების" in s:
+        return "letter"
+    if "მინდობილობ" in s or "რნმუნებულ" in _kw(s):         # _kw — OCR-ის წ/ნ აღრევაც ითვლება
+        return "poa"
+    if "აუქციონ" in s or "ოქმი(ადმინისტრაციულიდაპირება)" in s or "საკუთრებისდამადასტურებელიმონმობა" in _kw(s):
+        return "contract"
+    return "other"
+
+
+# ---------------------------------------------------------------- field container
+PRIORITY = {"ოქმი", "საკუთრების მოწმობა", "ამონაწერი (ოქმის ჩანაწერი)"}
+
+
+class F:
+    """ამოღებული ველი: მნიშვნელობა + წყაროები + შენიშვნა."""
+    def __init__(self):
+        self.cands = []          # (value, source)
+
+    def add(self, value, source):
+        if value:
+            self.cands.append((str(value).strip(), source))
+
+    def add_if_same(self, value, source):
+        """წყარო მხოლოდ ადასტურებს (მაგ. ურბანულის წერილი, სადაც სხვა საკითხებიც წერია):
+        ემატება მხოლოდ მაშინ, თუ ემთხვევა უკვე ნაპოვნ მნიშვნელობას."""
+        if value and self.cands and str(value).strip() == self.best():
+            self.cands.append((str(value).strip(), source))
+            return True
+        if value and not self.cands:
+            self.cands.append((str(value).strip(), source))
+            return True
+        return False
+
+    def best(self):
+        if not self.cands:
+            return None
+        pool = [c for c in self.cands if c[1] in PRIORITY] or self.cands
+        counts = {}
+        for v, _ in pool:
+            counts[v] = counts.get(v, 0) + 1
+        # პრიორიტეტული წყარო (ოქმი, საკუთრების მოწმობა); თანაბრობისას — პირველი
+        return max(pool, key=lambda c: counts[c[0]])[0]
+
+    def status(self):
+        if not self.cands:
+            return "missing"
+        vals = {v for v, _ in self.cands}
+        if len(vals) > 1:
+            return "conflict"
+        return "ok" if len(self.cands) > 1 else "single"
+
+    def info(self):
+        return "; ".join(f"{s}: {v}" for v, s in self.cands)
+
+
+def area_key(x):
+    """ფართობი ერთიან ფორმაში („45.5“ → „45.50“). OCR/ტექსტის „1,234.50“, „45.00.“, „45,5“ — არ აგდებს შეცდომას
+    (ადრე float() ასეთ მნიშვნელობაზე მთელ დამუშავებას აჩერებდა). ვერ წაკითხვისას — None."""
+    t = str(x or "").strip().strip(".,")
+    if not t:
+        return None
+    if "," in t and "." in t:                # 1,234.50 → 1234.50
+        t = t.replace(",", "")
+    t = t.replace(",", ".")
+    if t.count(".") > 1:                      # 1.234.50 → 1234.50
+        head, _, tail = t.rpartition(".")
+        t = head.replace(".", "") + "." + tail
+    try:
+        return f"{float(t):.2f}"
+    except ValueError:
+        return None
+
+
+def dkey(s):
+    t = parse_date(s)
+    return f"{t[2]:02d}.{t[1]:02d}.{t[0]}" if t else None
+
+
+# ---------------------------------------------------------------- parsers
+def parse_extract(doc: Doc):
+    t = doc.text
+    n = norm(t)
+    r = {"file": doc.name}
+    codes = CAD_RE.findall(n)
+    r["code"] = codes[0] if codes else None
+    m = re.search(r"წინა\s*ნომერი\s*:\s*((?:%s\s*;?\s*)+)" % CAD, n)
+    r["prev"] = CAD_RE.findall(m.group(1)) if m else []
+    m = re.search(r"მომზადების\s*თარიღი.*?(\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2}:\d{2}).*?(\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2}:\d{2})", n)
+    r["prep"] = m.group(2) if m else None
+    m = re.search(r"ფართობი\s*:\s*([\d.,]+)", n)
+    r["area"] = m.group(1).replace(",", ".") if m else None
+    m = re.search(r"მისამართი\s*:\s*(.+?)(?:\n\s*\n|მესაკუთრის\s*განყოფილება|შენობა-ნაგებობ)", t, re.S)
+    if m:
+        a = re.sub(r"%s\s*;?" % CAD, " ", m.group(1))       # „წინა ნომრის“ სვეტიდან შერეული კოდები
+        a = re.sub(r"\?\s*(?=\d)", "№", a)                    # დაზიანებული „№“ ამონაწერში ჩანს როგორც „?“
+        r["address"] = norm(a).replace(" ,", ",")
+    else:
+        r["address"] = None
+    # მესაკუთრეები (ფიზიკური და/ან იურიდიული პირები): „მესაკუთრეები:“ … „მესაკუთრე: აღწერა:“
+    owners = []
+    mo = re.search(r"მესაკუთრ(?:ეები|ე)\s*:\s*\n(.*?)(?:\n\s*მესაკუთრე\s*:|\n\s*იპოთეკა|\Z)", t, re.S)
+    block = mo.group(1) if mo else t
+    for m in re.finditer(r"([^\n,:]+?)\s*,\s*(?:P/N|პ/ნ|ს/ნ|S/N|ID(?:\s*ნომერი)?|საიდ\S*\s*ნომერი)\s*:?\s*(\d{9,11})", block):
+        name = norm(m.group(1))
+        if (name, m.group(2)) not in owners:
+            owners.append((name, m.group(2)))
+    r["owners"] = owners
+    # „შეზღუდული სარგებლობა“ და „ვალდებულება“: თითო ჩანაწერი იწყება „განცხადების … რეგისტრაცია“-თი.
+    # სარეგისტრაციო ნომერი იწყება 88-ით ან 89-ით.
+    obligations = []          # [{"num", "text", "section"}]
+
+    def entries(sec, section):
+        starts = [m.start() for m in re.finditer(r"განცხადების\s+(?:[^\n]*\n\s*)?რეგისტრაცია", sec)] or [0]
+        starts.append(len(sec))
+        for a_, b_ in zip(starts, starts[1:]):
+            chunk = sec[a_:b_]
+            for num in dict.fromkeys(re.findall(r"\b8[89]\d{10}\b", chunk)):
+                obligations.append({"num": num, "text": chunk, "section": section})
+
+    h_obl = re.search(r"\n\s*ვალდებულება\s*\n", t)
+    h_res = re.search(r"\n\s*შეზღუდული\s*სარგებლობა\s*\n", t)
+    if h_obl:
+        sec = t[h_obl.end():]
+        end = re.search(r"ყადაღა|მოვალეთა\s*რეესტრი", sec)
+        entries(sec[:end.start()] if end else sec, "ვალდებულება")
+    if h_res:
+        stop = h_obl.start() if (h_obl and h_obl.start() > h_res.end()) else None
+        sec = t[h_res.end():stop] if stop else t[h_res.end():]
+        if not stop:
+            end = re.search(r"ყადაღა|მოვალეთა\s*რეესტრი", sec)
+            sec = sec[:end.start()] if end else sec
+        entries(sec, "შეზღუდული სარგებლობა")
+    r["obligations"] = obligations
+    r["all_text"] = t
+    # „უფლების დამადასტურებელი დოკუმენტი“ / ვალდებულება: ოქმის და მოწმობის ნომრები (ტექსტური ფენა — საიმედო)
+    n = norm(t)
+    r["protocols"] = list(dict.fromkeys(
+        (m.group(1), m.group(2).replace("/", "."))
+        for m in re.finditer(r"ოქმი[^N№]{0,120}?[N№]\s*[ეE]\s*-?\s*(\d{1,4}-\d{1,3}-\d{3,6})\s*,?\s*დამოწმების\s*თარიღი\s*:?\s*(\d{2}/\d{2}/\d{4})", n)))
+    r["certs"] = list(dict.fromkeys(
+        (m.group(1), m.group(2).replace("/", "."))
+        for m in re.finditer(r"მოწმობა[^N№]{0,40}?[N№]\s*(\d{2,9})\s*,\s*დამოწმების\s*თარიღი\s*:?\s*(\d{2}/\d{2}/\d{4})", n)))
+    return r
+
+
+def parse_cover(doc: Doc):
+    """განცხადების თავფურცელი — ორი ფორმა:
+    ძველი: „დაინტერესებული პირი : სახელი 0100…“, „განცხადება №: QN11132440“;
+    ახალი: ზედა მარჯვენა კუთხეში „ნომერი: 10/01263221552-61“, „თარიღი: 18.11.2026 13:09“,
+           „განმცხადებელი (დაინტერესებული პირი)“ … „საიდენტიფიკაციო კოდი : 400145222“
+           (კურიერი/შემომტანი განმცხადებლად არ ითვლება)."""
+    t = doc.text
+    if len(squash(t)) < 60:                   # სკანირებული თავფურცელი
+        t = doc.all_text(ocr_limit=1)
+    r = {"file": doc.name}
+    if "QN" in t or "დაინტერესებული პირი :" in t:
+        m = DATE_RE.search(t)
+        r["date"] = m.group(0) if m else None
+        m = re.search(r"QN\s*\d{5,}", t)
+        r["qn"] = m.group(0).replace(" ", "") if m else None
+        apps = []
+        for m in re.finditer(r"([ა-ჰ][ა-ჰ \-\.\"„“”']+?)[ \t]+(\d{11}|\d{9})\b", t):
+            if m.group(2) not in {p for _, p in apps}:
+                apps.append((norm(m.group(1)), m.group(2)))
+        r["applicants"] = apps
+        r["form"] = "old"
+        return r
+    m = re.search(r"ნომერი\s*:\s*(%s)" % APP_NUM, t)
+    r["qn"] = app_num(m.group(1)) if m else app_num(t)
+    m = re.search(r"თარიღი\s*:\s*(\d{1,2}[./\-]\d{1,2}[./\-]\d{4})", t)
+    r["date"] = dkey(m.group(1)) if m else None
+    sec = t
+    i = t.find("დაინტერესებული პირი")
+    if i >= 0:
+        j = min([k for k in (t.find("განცხადების შემომტანი", i), t.find("განცხადება/ნომენკლატურა", i)) if k > 0] or [len(t)])
+        sec = t[i:j]
+    apps = []
+    for m in re.finditer(r"([ა-ჰ][ა-ჰ \-\.\"„“”'()]+?)\s+(?:საიდენტიფიკაციო\s+კოდი|პირადი\s+ნომერი|ს/ნ|პ/ნ)\s*:?\s*(\d{11}|\d{9})\b", sec):
+        name = norm(m.group(1)).replace("დაინტერესებული პირი)", "").strip(" ()")
+        if m.group(2) not in {p for _, p in apps} and name:
+            apps.append((name, m.group(2)))
+    r["applicants"] = apps
+    r["form"] = "new"
+    return r
+
+
+ORDER_NUM_RE = re.compile(r"ბრძანება\s*[:№]\s*([ა-ჰ]\s*\d{1,3}\s*\.\s*\d{5,})")
+
+
+def parse_order(doc: Doc):
+    """ხელმოწერილი ბრძანება (PDF ელექტრონული დოკუმენტბრუნვიდან).
+    სათაური: „ბრძანება:ბ61. 01263234“, „თარიღი:19/11/2026“; ტექსტში — „… ოღლის (პ.ნ.: …) 2026 წლის
+    29 ოქტომბრის №QN11167441 განცხადებისა …“ და „ს.კ.: 01.19.14.003.233“."""
+    t = doc.text
+    if len(squash(t)) < 100:                 # სკანირებული ბრძანება — OCR
+        t = doc.all_text(ocr_limit=2)
+    n = norm(t)
+    r = {"file": doc.name, "num": None, "date": None, "apps": [], "applicant": None, "code": None, "new_code": None}
+    m = ORDER_NUM_RE.search(n) or re.search(r"№\s*(ბ\s*\d{1,3}\s*\.\s*\d{5,})", n)
+    if m:
+        r["num"] = re.sub(r"\s+", "", m.group(1))
+    m = re.search(r"თარიღი\s*:\s*(\d{1,2}[./\-]\d{1,2}[./\-]\d{4})", n)
+    if m:
+        r["date"] = dkey(m.group(1))
+    # განცხადება(ებ)ი: „2026 წლის 29 ოქტომბრის №QN11167441“ — ბრძანება შეიძლება რამდენიმე განცხადებაზე იყოს
+    # ახალი ფორმის ნომერი (10/…-61) მხოლოდ მაშინ ითვლება განცხადებად, თუ მას „და“, მძიმე ან „განცხადებ…“
+    # მოსდევს — თორემ ურბანულის წერილის ნომერიც („№16-01263143197 კორესპონდენციის“) მოხვდებოდა
+    # „№“ ზოგ ბრძანებაში საერთოდ არ წერია („2025 წლის 28 იანვრის QN11075201 განცხადებისა“) — ადრე ასეთი
+    # ბრძანებიდან განცხადების თარიღი/ნომერი ვერ იკითხებოდა, ამიტომ „№“ არასავალდებულოა
+    for m in re.finditer(r"(\d{4}\s*წლის\s*\d{1,2}\s*[ა-ჰ]+)\s*№?\s*(QN\s*\d{5,}|%s(?=\s*(?:,|და\s|განცხადებ)))" % APP_NUM, n):
+        d, q = dkey(m.group(1)), re.sub(r"\s+", "", m.group(2))
+        if d and q not in {x[1] for x in r["apps"]}:
+            r["apps"].append((d, q))
+    # განმცხადებელი — ის, ვინც ბრძანებაშია (ნათესაობით ბრუნვაში, როგორც ბრძანებაში წერია)
+    m = re.search(r"ასევე,\s*(.{3,300}?)\s*\d{4}\s*წლის\s*\d{1,2}\s*[ა-ჰ]+\s*№?\s*%s" % APP_NUM, n)
+    if m:
+        r["applicant"] = m.group(1).strip(" ,")
+    m = re.search(r"ს\.კ\.\s*:?\s*(%s)" % CAD, n)
+    if m:
+        r["code"] = m.group(1)
+    m = re.search(r"ფორმირებულია\s*№?\s*(%s)" % CAD, n)
+    if m:
+        r["new_code"] = m.group(1)
+    return r
+
+
+def process_send(paths, kinds=None, log=print):
+    """მესამე ეტაპი — წერილი განმცხადებელს ბრძანების გაგზავნაზე.
+    წყაროები: ხელმოწერილი ბრძანება (ძირითადი) და, თუ ჩააგდეს, განცხადების თავფურცელი (დამადასტურებელი)."""
+    docs = []
+    for p in paths:
+        try:
+            d = get_doc(p)
+        except Exception as e:
+            log(f"ვერ გაიხსნა: {os.path.basename(p)} ({e})")
+            continue
+        d.kind = (kinds or {}).get(p) or classify_path(p)
+        docs.append(d)
+    fld = {k: F() for k in ("order_num", "order_date", "cover_date", "qn")}
+    extra = {"apps": [], "applicant": None, "code": None, "new_code": None, "warnings": [], "order_path": None}
+    orders = [d for d in docs if d.kind == "order"]
+    for d in orders:
+        o = parse_order(d)
+        extra["order_path"] = extra["order_path"] or d.path
+        fld["order_num"].add(o["num"], "ბრძანება")
+        fld["order_date"].add(o["date"], "ბრძანება")
+        if o["apps"]:
+            fld["cover_date"].add(o["apps"][0][0], "ბრძანება")
+            fld["qn"].add(o["apps"][0][1], "ბრძანება")
+        for a in o["apps"]:
+            if a[1] not in {x[1] for x in extra["apps"]}:
+                extra["apps"].append(a)
+        for k in ("applicant", "code", "new_code"):
+            extra[k] = extra[k] or o[k]
+    for d in docs:
+        if d.kind == "cover":
+            c = parse_cover(d)
+            if c.get("qn"):
+                # თავფურცელი ადასტურებს იმ განცხადებას, რომლის ნომერიც მასზეა
+                known = {q: dd for dd, q in extra["apps"]}
+                if not extra["apps"]:
+                    fld["qn"].add(c["qn"], "თავფურცელი")
+                    fld["cover_date"].add(dkey(c.get("date")), "თავფურცელი")
+                    extra["apps"].append((dkey(c.get("date")), c["qn"]))
+                elif c["qn"] == extra["apps"][0][1]:
+                    fld["qn"].add(c["qn"], "თავფურცელი")
+                    fld["cover_date"].add(dkey(c.get("date")), "თავფურცელი")
+                elif c["qn"] not in known:
+                    extra["warnings"].append(f"თავფურცლის განცხადება {c['qn']} ბრძანებაში არ არის მოხსენიებული — გადაამოწმეთ.")
+    if len(orders) > 1:
+        nums = {parse_order(d)["num"] for d in orders}
+        if len(nums) > 1:
+            extra["warnings"].append("ჩაგდებულია რამდენიმე სხვადასხვა ბრძანება — წერილში ერთი ბრძანება იწერება; დატოვეთ საჭირო.")
+    if not orders:
+        extra["warnings"].append("ხელმოწერილი ბრძანება ვერ მოიძებნა — ჩააგდეთ ბრძანების PDF (ან შეცვალეთ ფაილის ტიპი ფერად ნიშანზე).")
+    if len(extra["apps"]) > 1:
+        extra["warnings"].append(f"ბრძანება {len(extra['apps'])} განცხადებაზეა — წერილში ყველა ჩაიწერება.")
+    return fld, extra
+
+
+def parse_letter(doc: Doc):
+    """ურბანული სააგენტოს წერილი. ერთ წერილში შეიძლება რამდენიმე საკითხი იყოს —
+    ამიტომ ვაგროვებთ ყველა ხელშეკრულებას / მისამართს / კოდს, ხოლო შესაბამისს მერე ვარჩევთ."""
+    t = doc.text
+    n = norm(t)
+    r = {"file": doc.name}
+    m = re.search(r"წერილის\s*ნომერი\s*:\s*([\d\-]+)", n)
+    r["num"] = m.group(1) if m else None
+    m = re.search(r"თარიღი\s*:\s*(\d{2}/\d{2}/\d{4})", n)
+    r["date"] = m.group(1) if m else None
+    r["contracts"] = [(m.group(1), re.sub(r"^[ეE]-?", "", m.group(2)).strip("-"))
+                      for m in re.finditer(r"(\d{4}\s*წლის\s*\d{1,2}\s*[ა-ჰ]+)\s*გაფორმებული\s*№?\s*([ეE]-?[\d\-]+)", n)]
+    r["places"] = []
+    for m in re.finditer(r"(ქ\.\s*თბილისში\s*,.*?)\s+არსებული\s+([\d.,]+)\s*კვ", n):
+        tail = n[m.end():m.end() + 250]
+        r["places"].append({"address": norm(m.group(1)), "area": m.group(2).rstrip(".").replace(",", "."),
+                            "codes": CAD_RE.findall(tail)})
+    r["codes"] = CAD_RE.findall(n)
+    r["text"] = squash(n)
+    return r
+
+
+def _cond(text_squashed):
+    """მისასვლელის პირობა: (არის?, საკადასტრო კოდი)"""
+    m = re.search(r"მოთხოვნისშემთხვევაში[№N]?(%s)საკადასტროკოდით" % CAD, text_squashed)
+    if m:
+        return True, m.group(1)
+    i = text_squashed.find("მისასვლელ")
+    if i >= 0:
+        codes = CAD_RE.findall(text_squashed[max(0, i - 200):i])
+        return True, codes[-1] if codes else None
+    return False, None
+
+
+def parse_contract(doc: Doc, log=print):
+    r = {"file": doc.name}
+    txt = doc.text
+    s = squash(txt)
+    # ოქმი (ტექსტური ფენა, სადაც ჰარები დაკარგულია)
+    m = re.search(r"(\d{2}\.\d{2}\.\d{4})№?([EЕე])-?(\d+-\d+-\d+)", s)
+    if m:
+        r["protocol_date"] = m.group(1)
+        r["protocol_num"] = m.group(3)
+    m = re.search(r"ფართიკვმ(\d+(?:\.\d+)?)", s)
+    r["protocol_area"] = m.group(1) if m else None
+    r["protocol_address"] = None
+    for pg in doc.pages[:2]:
+        i = pg.find("აუქციონის №")
+        if i < 0:
+            i = pg.find("ქონების მონაცემები")
+        if i >= 0:
+            m = re.search(r"მისამართი[ \t:]+([^\n]+)", pg[i:])
+            if m:
+                r["protocol_address"] = norm(m.group(1)); break
+    m = re.search(r"საკადასტროკოდი(%s)" % CAD, s)
+    r["protocol_code"] = m.group(1) if m else None
+    # საკუთრების მოწმობა (ოქმისა და ხელშეკრულების ნომერი/თარიღები)
+    idx = s.find("საფუძველიოქმი")
+    if idx < 0:
+        idx = s.find("შედგენისთარიღი")
+    if idx >= 0:
+        seg = s[max(0, idx - 150): idx + 250]
+        m = re.search(r"[ეE]-(\d+-\d+-\d+)", seg)
+        if m:
+            r["cert_num"] = m.group(1)
+        ds = sorted({x for x in re.findall(r"\d{2}/\d{2}/\d{4}", seg)},
+                    key=lambda x: _dt(x))
+        if len(ds) >= 2:
+            r["cert_protocol_date"], r["cert_contract_date"] = ds[0], ds[-1]
+    # საკუთრების მოწმობის ნომერი (მარცხენა ზედა კუთხე) და ქონების მონაცემები
+    m = re.search(r"მოწმობა.{0,60}?ნომერი:?(\d{4,9})", s)
+    r["cert_no"] = m.group(1) if m else None
+    if not r["cert_no"]:            # მოწმობა სკანირებულია — ვკითხულობთ პირველ და ბოლო გვერდებს
+        sc = [i for i in range(len(doc.pages)) if doc.page_is_scan(i)]
+        for i in list(dict.fromkeys(sc[:1] + sc[-2:])):
+            log(f"OCR: {doc.name}, გვ. {i + 1} (საკუთრების მოწმობა)…")
+            raw = squash(doc.ocr_page(i))
+            so = _kw(raw)
+            m = re.search(r"მონმობა.{0,60}?ნომერი:?(\d{2,9})", so)
+            if m:
+                r["cert_no"] = m.group(1)
+                seg = raw[m.start():m.start() + 900]
+                m2 = re.search(r"([\d.]+)კვ", seg)
+                r["scan_cert_area"] = m2.group(1) if m2 else None
+                m2 = CAD_RE.search(seg)
+                r["scan_cert_code"] = m2.group(0) if m2 else None
+                # „16/07/2019; 25/07/2019 — ოქმის და ხელშეკრულების შედგენის თარიღი“: პირველი — ოქმის,
+                # მეორე — ხელშეკრულების (ადრე მეორე თარიღი შეცდომით ოქმის თარიღად იწერებოდა)
+                m2 = re.search(r"(\d{2}/\d{2}/\d{4})(?:\W{0,3}(\d{2}/\d{2}/\d{4}))?\W{0,3}ოქმის", seg)
+                r["scan_protocol_date"] = m2.group(1) if m2 else None
+                r["scan_contract_date"] = m2.group(2) if m2 else None
+                break
+    i = s.find("საკუთრებისდამადასტურებელიმოწმობა")
+    if i >= 0:
+        seg = s[i:i + 900]
+        m = re.search(r"([\d.]+)კვ/მ", seg)
+        r["cert_area"] = m.group(1) if m else None
+        m = re.search(r"(%s)" % CAD, re.sub(r"N%s" % CAD, "", seg))
+        r["cert_code"] = m.group(1) if m else None
+    r["contract_text"] = s
+    # --- სკანირებული გვერდები: რომელია ოქმი, რომელი მოწმობა, რომელი ხელშეკრულების პირველი გვერდი
+    r["page_types"] = {}
+    scans_all = [i for i in range(len(doc.pages)) if doc.page_is_scan(i)][:12]
+    for i in scans_all:
+        log(f"OCR: {doc.name}, გვ. {i + 1}…")
+        raw = doc.ocr_page(i)
+        top = _kw(squash(raw[:700]))
+        if "საკუთრებისდამადასტურებელიმონმობა" in top or "დამადასტურებელიმონმობა" in top:
+            typ = "cert"
+        elif "ადმინისტრაციულიდაპირება" in top or "გამარჯვებისდამადასტურებელი" in top:
+            typ = "protocol"
+        elif "ხელშეკრულება" in top and ("რიცხვ" in raw or "აუქციონ" in raw):
+            typ = "contract"
+        else:
+            continue
+        r["page_types"].setdefault(typ, i)
+    if "protocol" in r["page_types"] and not r.get("protocol_num"):
+        raw = doc.ocr_page(r["page_types"]["protocol"])
+        head = raw[:900]
+        m = re.search(r"(?<![\d.])(\d{1,4})\s*-\s*(\d{1,3})\s*-\s*(\d{3,6})(?![\d.])", head)
+        r["scan_protocol_num"] = "-".join(m.groups()) if m else None
+        m = re.search(r"(\d{1,2})\W{0,4}([ა-ჰ]{4,})\W{0,3}(\d{4})", head)
+        if m and month_from_word(m.group(2)):
+            r["scan_protocol_date2"] = f"{int(m.group(1)):02d}.{month_from_word(m.group(2)):02d}.{m.group(3)}"
+        elif DATE_RE.search(head[:200]):                  # ახალი ფორმა: თარიღი ციფრებით ზედა კუთხეში
+            r["scan_protocol_date2"] = DATE_RE.search(head[:200]).group(0)
+        m = CAD_RE.search(squash(raw))
+        r["scan_protocol_code"] = m.group(0) if m else None
+        m = re.search(r"ფართობით\s*([\d.,]+)\s*კვ", raw)
+        r["scan_protocol_area"] = m.group(1).replace(",", ".") if m else None
+    r["cond"], r["cond_code"] = _cond(s)
+    # სკანირებული ხელშეკრულება: OCR პირველ სკანირებულ გვერდზე
+    r["ocr_num"] = None
+    r["date_crop"] = None
+    scans = [i for i in range(len(doc.pages)) if doc.page_is_scan(i)]
+    if "contract" in r.get("page_types", {}):
+        ci = r["page_types"]["contract"]
+        scans = [ci] + [i for i in scans if i != ci]
+    else:
+        scans = [i for i in scans if i not in r.get("page_types", {}).values()]
+    for i in scans[:3]:
+        log(f"OCR: {doc.name}, გვ. {i + 1}…")
+        text, words, img = doc.ocr_page(i, boxes=True)
+        st = squash(text)
+        if "ხელშეკრულება" not in st and "აუქციონ" not in st:
+            continue
+        m = re.search(r"(?<![\d.])(\d{2,4})-(\d{1,3})-(\d{3,6})(?![\d.])", text)
+        if m and not r["ocr_num"]:
+            r["ocr_num"] = m.group(0)
+        if r["date_crop"] is None and any("რიცხვ" in w for w, _ in words):
+            r["date_crop"] = crop_date(img, words)
+        if r["ocr_num"] and r["date_crop"] is not None:
+            break
+    # მისასვლელის პირობა სკანშიც (თუ ტექსტურ ფენაში ვერ ვიპოვეთ)
+    if not r["cond"]:
+        for i in scans[:6]:
+            log(f"OCR: {doc.name}, გვ. {i + 1}…")
+            c, code = _cond(squash(doc.ocr_page(i)))
+            if c:
+                r["cond"], r["cond_code"] = c, code
+                break
+    return r
+
+
+def crop_date(img, words):
+    """ხელით ჩაწერილი თარიღის არე: სიტყვა „(რიცხვი, თვე, წელი)“-ს ზემოთ."""
+    W, H = img.size
+    anchor = None
+    for w, bb in words:
+        if "რიცხვ" in w:
+            anchor = bb; break
+    if anchor:
+        x1, y1, x2, y2 = anchor
+        h = y2 - y1
+        box = (max(0, x1 - 6 * h), max(0, y1 - 6 * h), min(W, x2 + 14 * h), min(H, y2 + h))
+    else:
+        box = (0, int(H * 0.08), int(W * 0.6), int(H * 0.25))
+    return img.crop(box)
+
+
+_VOW = "აეიოუ"
+
+
+def nominative(word: str) -> str:
+    """გვარი ბრუნვიდან სახელობითში: მაჭკალიშვილს→მაჭკალიშვილი, წვერავამ→წვერავა, მათიკაშვილმა→მათიკაშვილი."""
+    w = word
+    if w.endswith("სთან"):
+        w = w[:-3]
+    for suf, rep in (("შვილმა", "შვილი"), ("შვილის", "შვილი"), ("შვილს", "შვილი"),
+                     ("ძემ", "ძე"), ("ძის", "ძე"), ("ძეს", "ძე")):
+        if w.endswith(suf):
+            return w[:-len(suf)] + rep
+    if w.endswith("მა") and len(w) > 4 and w[-3] not in _VOW:
+        return w[:-2] + "ი"
+    if w.endswith("მ") and len(w) > 3 and w[-2] in _VOW:
+        return w[:-1]
+    if w.endswith("ის") and len(w) > 4 and w[-3] not in _VOW:
+        return w[:-2] + "ი"
+    if w.endswith("ს") and len(w) > 3:
+        stem = w[:-1]
+        return stem if stem[-1] in _VOW else stem + "ი"
+    return w
+
+
+def _kw(t):
+    """OCR-ის ტიპური აღრევების (წ↔ნ, ზ↔ბ) გასწორება მხოლოდ საკვანძო სიტყვების საძიებლად."""
+    return t.replace("წ", "ნ").replace("ზ", "ბ")
+
+
+_REP_HEAD = re.compile(r"(მინდობილი|მინდობილ)\s*(პირ|მესაკუთრ)\S*\W{0,4}$|რნმუნებულ\S*\W{0,4}$|ნარმომადგენ\S*\W{0,4}$")
+_PRIN_HEAD = re.compile(r"(მიმნდობ|მარნმუნებ|გამცემ)\S*\W{0,4}$")
+_NAME_PN = re.compile(r"((?:[ა-ჰ]{2,}\s+)[ა-ჰ]{2,})\s*\(([^(]{0,170}?)(?<!\d)(\d{11})(?!\d)")
+
+
+def parse_poa(doc: Doc, exclude=(), log=print):
+    """მინდობილი პირის (წარმომადგენლის) ძებნა სკანირებულ მინდობილობაში.
+    აბრუნებს კანდიდატებს ქულის მიხედვით: [(სახელი გვარი, პ.ნ., ქულა)]"""
+    t = doc.text
+    if len(squash(t)) < 100:
+        parts = []
+        for i in range(min(len(doc.pages), 6)):
+            log(f"OCR: {doc.name}, გვ. {i + 1}…")
+            parts.append(doc.ocr_page(i, boxes=True)[0])
+        t = "\n".join(parts)
+    n = norm(t)
+    k = _kw(n)
+    people = {}
+    for m in _NAME_PN.finditer(n):
+        words = m.group(1).split()
+        pn = m.group(3)
+        if pn in exclude:
+            continue
+        last = words[-1]
+        name = " ".join(words[:-1] + [nominative(last)])
+        st, en = m.start(), m.end()
+        before, after = k[max(0, st - 90):st], k[en:en + 160]
+        sc = 0
+        if _REP_HEAD.search(before.rstrip(" :„“\"'«»,")) or _REP_HEAD.search(before):
+            sc += 6
+        if _PRIN_HEAD.search(before):
+            sc -= 5
+        if re.search(r"(ვაძლევ|ანიჭებ|მიანიჭებ|მივანიჭე|უფლებამოსილებას)\S*\s*$", before):
+            sc += 4
+        if last.endswith("სთან"):
+            sc -= 3
+        elif last.endswith("ს") and not last.endswith("ის"):
+            sc += 3                       # მიცემითი: ვის ენიჭება უფლება
+        elif last.endswith("მა") or (last.endswith("მ") and last[-2] in _VOW):
+            sc -= 3                       # მოთხრობითი: ვინ მომართა / ვინ გასცა
+        if re.search(r"^\W*(ანიჭებ|მივანიჭე|შემდეგ\s*უფლებამოსილ|შემდგომში\W*\W?მინდობილ)", after[:120].split(")", 1)[-1]):
+            sc += 3
+        if re.search(r"დირექტორ", after[:80]) or re.search(r"დირექტორ\S*\s*$", before[-40:]):
+            sc -= 3
+        if re.search(r"მომმართ", after[:200]):
+            sc -= 2
+        if "ნოტარიუს" in before[-40:]:
+            sc -= 5
+        p = people.setdefault(pn, {"names": {}, "score": 0})
+        p["score"] += sc
+        p["names"][name] = p["names"].get(name, 0) + 1
+    cands = []
+    for pn, p in people.items():
+        name = max(p["names"].items(), key=lambda x: (x[1], -x[0].count("წ")))[0]
+        cands.append((name, pn, p["score"]))
+    cands.sort(key=lambda c: -c[2])
+    return {"file": doc.name, "cands": cands, "crop": crop_pn(doc, cands[0][1]) if cands else None}
+
+
+def crop_pn(doc, pn):
+    """მინდობილობის ის ადგილი, სადაც მინდობილი პირის პირადი ნომერი წერია — თვალით შესამოწმებლად."""
+    for i, (words, img) in sorted(doc.boxes.items()):
+        for w, (x1, y1, x2, y2) in words:
+            dg = re.sub(r"\D", "", w)
+            if len(dg) >= 8 and (dg in pn or pn in dg or dg[-8:] == pn[-8:]):
+                h = max(y2 - y1, 20)
+                W, H = img.size
+                return img.crop((int(W * 0.05), max(0, y1 - 3 * h), int(W * 0.95), min(H, y2 + 2 * h)))
+    return None
+
+
+# ---------------------------------------------------------------- whole case
+def process(paths, kinds=None, log=print):
+    """paths: ფაილები; kinds: {path: kind} (ხელით შესწორებული). აბრუნებს (fields, extra)."""
+    docs = []
+    for p in paths:
+        try:
+            d = get_doc(p)
+        except Exception as e:
+            log(f"ვერ გაიხსნა: {os.path.basename(p)} ({e})")
+            continue
+        d.kind = (kinds or {}).get(p) or classify_path(p)
+        docs.append(d)
+
+    by = {}
+    for d in docs:
+        by.setdefault(d.kind, []).append(d)
+
+    fld = {k: F() for k in ["contract_date", "contract_num", "protocol_date", "protocol_num",
+                            "address", "area", "old_code", "new_code", "cover_date", "qn",
+                            "letter_num", "letter_date", "oblig_num", "cond_code"]}
+    extra = {"owners": [], "applicants": [], "cond": False, "date_crop": None,
+             "poa_cands": [], "warnings": [], "docs": [(d.path, d.kind) for d in docs]}
+
+    # --- ხელშეკრულებები წინასწარ: მათი საკადასტრო კოდით ვარჩევთ სწორ „ძველ“ ამონაწერს
+    cparsed = [parse_contract(d, log=log) for d in by.get("contract", [])]
+    ccodes = {c.get(k) for c in cparsed for k in ("protocol_code", "cert_code", "scan_cert_code", "scan_protocol_code")}
+    ccodes.discard(None)
+
+    # --- ამონაწერები: ძველი/ახალი
+    ex = [parse_extract(d) for d in by.get("extract", [])]
+    old = new = None
+    if len(ex) == 1:
+        old = new = ex[0]
+        extra["warnings"].append("მხოლოდ ერთი ამონაწერია — ძველიც და ახალიც მისგან აიღება.")
+    elif len(ex) >= 2:
+        old, new = _pick_extracts(ex, ccodes, extra["warnings"])
+    if old:
+        fld["old_code"].add(old["code"], "ძველი ამონაწერი")
+        fld["area"].add(area_key(old["area"]), "ძველი ამონაწერი")
+    if new:
+        fld["new_code"].add(new["code"], "ახალი ამონაწერი")
+        extra["owners"] = new["owners"]
+    if old and old.get("address"):
+        extra["extract_address"] = old["address"]
+    # ოქმის ნომერი/თარიღი ამონაწერის ტექსტიდან (ძველ ქეისებში ოქმი = ხელშეკრულება)
+    ext_prot = (old or {}).get("protocols") or []
+    extra["ext_protocols"] = ext_prot
+    extra["ext_certs"] = ((old or {}).get("certs") or []) + [c for c in ((new or {}).get("certs") or [])
+                                                             if c not in ((old or {}).get("certs") or [])]
+    if len(ext_prot) == 1:
+        pn, pd = ext_prot[0]
+        fld["protocol_num"].add(pn, "ამონაწერი (ოქმის ჩანაწერი)")
+        fld["contract_num"].add(pn, "ამონაწერი (ოქმის ჩანაწერი)")
+        fld["protocol_date"].add(dkey(pd), "ამონაწერი (ოქმის ჩანაწერი)")
+
+    # --- ხელშეკრულება
+    c_ocr = None
+    extra["page_types"] = {}
+    contract_texts = []
+    for c in cparsed:
+        if c.get("protocol_num"):
+            fld["protocol_num"].add(c["protocol_num"], "ოქმი")
+            fld["contract_num"].add(c["protocol_num"], "ოქმი")
+        fld["protocol_date"].add(dkey(c.get("protocol_date")), "ოქმი")
+        fld["protocol_date"].add(dkey(c.get("cert_protocol_date")), "საკუთრების მოწმობა")
+        fld["protocol_num"].add(c.get("cert_num"), "საკუთრების მოწმობა")
+        fld["contract_num"].add(c.get("cert_num"), "საკუთრების მოწმობა")
+        c_ocr = c_ocr or c.get("ocr_num")          # რამდენიმე ფაილისას მეორე პირველის შედეგს აღარ შლის
+        sp = c.get("scan_protocol_num")
+        if sp:
+            if fld["protocol_num"].cands:
+                if not fld["protocol_num"].add_if_same(sp, "ოქმი (სკანი)"):
+                    extra.setdefault("notes", []).append(f"ოქმის სკანზე წაიკითხა „{sp}“ — გამოყენებულია ამონაწერის/ტექსტის ნომერი.")
+                fld["contract_num"].add_if_same(sp, "ოქმი (სკანი)")
+            else:
+                fld["protocol_num"].add(sp, "ოქმი (სკანი)")
+                fld["contract_num"].add(sp, "ოქმი (სკანი)")
+        fld["protocol_date"].add_if_same(dkey(c.get("scan_protocol_date2")), "ოქმი (სკანი)")
+        fld["old_code"].add_if_same(c.get("scan_protocol_code"), "ოქმი (სკანი)")
+        fld["area"].add_if_same(area_key(c.get("scan_protocol_area")), "ოქმი (სკანი)")
+        for typ, i in (c.get("page_types") or {}).items():
+            extra["page_types"].setdefault(typ, i)
+        fld["contract_date"].add(dkey(c.get("cert_contract_date")), "საკუთრების მოწმობა")
+        fld["old_code"].add(c.get("protocol_code"), "ოქმი")
+        fld["area"].add(area_key(c.get("protocol_area")), "ოქმი")
+        if c.get("cert_no") and not extra.get("cert_no"):
+            extra["cert_no"] = c["cert_no"]
+        if c.get("protocol_address") and not extra.get("protocol_address"):
+            extra["protocol_address"] = c["protocol_address"]
+        contract_texts.append(c.get("contract_text") or "")
+        fld["old_code"].add(c.get("cert_code"), "საკუთრების მოწმობა")
+        fld["old_code"].add(c.get("scan_cert_code"), "საკუთრების მოწმობა (სკანი)")
+        fld["protocol_date"].add(dkey(c.get("scan_protocol_date")), "საკუთრების მოწმობა (სკანი)")
+        fld["contract_date"].add(dkey(c.get("scan_contract_date")), "საკუთრების მოწმობა (სკანი)")
+        fld["area"].add(area_key(c.get("scan_cert_area")), "საკუთრების მოწმობა (სკანი)")
+        fld["area"].add(area_key(c.get("cert_area")), "საკუთრების მოწმობა")
+        if c.get("cond"):
+            extra["cond"] = True
+            fld["cond_code"].add(c.get("cond_code"), "ხელშეკრულება/ოქმი")
+        if c.get("date_crop") is not None and extra.get("date_crop") is None:
+            extra["date_crop"] = c["date_crop"]
+    if contract_texts:
+        extra["contract_text"] = "".join(contract_texts)
+
+    # მოწმობის ნომერი: სკანიდან წაკითხული შევადაროთ ამონაწერში ჩაწერილს
+    ec = [n for n, _ in extra.get("ext_certs", [])]
+    if ec and by.get("contract"):
+        cn = extra.get("cert_no")
+        if cn not in ec:
+            close = [x for x in ec if cn and _similar_num(cn, x)]
+            if close:
+                extra["cert_no"] = close[0]
+            elif not cn and len((old or {}).get("certs") or []) == 1:
+                extra["cert_no"] = old["certs"][0][0]
+    # ხელშეკრულების თარიღი ვერ მოიძებნა და ხელშეკრულების გვერდიც არ არის → ოქმის თარიღი (ძველი ქეისები)
+    if (by.get("contract") and not fld["contract_date"].cands and fld["protocol_date"].cands
+            and "contract" not in extra.get("page_types", {}) and extra.get("date_crop") is None):
+        # ძველ ქეისებში ხელშეკრულება „ოქმად“ იწოდება — ოქმის ნომერი და თარიღი = ხელშეკრულებისა
+        for v, src in fld["protocol_date"].cands:
+            if v == fld["protocol_date"].best():
+                fld["contract_date"].add(v, src + " — ოქმი = ხელშეკრულება")
+
+    # --- წერილი: მხოლოდ ადასტურებს ოქმის/მოწმობის/ამონაწერის მონაცემებს
+    letter_addr = None
+    for d in by.get("letter", []):
+        l = parse_letter(d)
+        fld["letter_num"].add(l["num"], "წერილი")
+        fld["letter_date"].add(dkey(l["date"]), "წერილი")
+        cnum = fld["contract_num"].best()
+        for cd, cn in l["contracts"]:
+            if not cnum or cn == cnum:
+                fld["contract_num"].add_if_same(cn, "წერილი")
+                fld["contract_date"].add_if_same(dkey(cd), "წერილი")
+                break
+        oc, nc, ar = fld["old_code"].best(), fld["new_code"].best(), fld["area"].best()
+        if oc and oc in l["codes"]:
+            fld["old_code"].add_if_same(oc, "წერილი")
+        if nc and nc in l["codes"]:
+            fld["new_code"].add_if_same(nc, "წერილი")
+        # შესაბამისი მისამართი: ის ფრაზა, რომლის ფართობი/კოდი ჩვენსას ემთხვევა
+        key = _addr_key(extra.get("protocol_address") or extra.get("extract_address") or "")
+        for pl in l["places"]:
+            area_ok = ar and _same_area(pl["area"], ar)
+            code_ok = oc and oc in pl["codes"]
+            addr_ok = key and key in squash(pl["address"])
+            if (area_ok or code_ok) and (addr_ok or not key):
+                letter_addr = pl["address"]
+                if area_ok:
+                    fld["area"].add_if_same(ar, "წერილი")
+                break
+
+    # --- მისამართი (ბრძანებაში ჩასაწერი ფორმით): წყარო — ოქმი/მოწმობა, ფორმულირება — წერილიდან
+    pa = extra.get("protocol_address")
+    if pa and _addr_incomplete(pa) and extra.get("extract_address"):
+        # ოქმის PDF-ში ნომერი ზოგჯერ არ იკითხება („…ქუჩა   ის მიმდებარედ“) — ვიღებთ ამონაწერის მისამართს
+        extra["protocol_address"] = None
+        extra.setdefault("notes", []).append(f"ოქმის მისამართს ნომერი აკლია („{pa}“) — აღებულია ამონაწერიდან.")
+    base_addr = extra.get("protocol_address") or extra.get("extract_address")
+    # v40: ძველ ამონაწერში მისამართს „მიმდებარედ“ ახლავს → წერილშიც „…-ის მიმდებარედ“ (და არა „…-ში“), მაშინაც კი,
+    # თუ ოქმში/წერილის ფორმულირებაში ეს სიტყვა არ წერია. ადრე ოქმის ფორმა იმარჯვებდა: „მოსკოვის გამზირის №38-ში“
+    near_old = bool(re.search(r"მიმდებარედ\s*\.?\s*$", extra.get("extract_address") or ""))
+    if near_old and base_addr and not re.search(r"მიმდებარედ\s*\.?\s*$", base_addr):
+        base_addr = base_addr.rstrip(" .,") + " მიმდებარედ"
+        if letter_addr and "მიმდებარედ" not in letter_addr:
+            letter_addr = None                      # წერილის ფორმულირებას „მიმდებარედ“ აკლია — ვაგებთ თავად
+        extra.setdefault("notes", []).append("ძველ ამონაწერში მისამართს „მიმდებარედ“ ახლავს — წერილშიც ასე ჩაიწერა.")
+    if letter_addr:
+        if extra.get("protocol_address"):
+            fld["address"].add(letter_addr, "ოქმი")
+        fld["address"].add(letter_addr, "წერილი (ფორმულირება)")
+    elif base_addr:
+        fld["address"].add(address_to_locative(base_addr),
+                           ("ოქმი" if extra.get("protocol_address") else "ამონაწერი") + " — გადაამოწმეთ ბრუნვა")
+
+    # OCR-ით წაკითხულ ნომერს ვიყენებთ მხოლოდ მაშინ, თუ სხვა წყარო არ გვაქვს
+    # (სკანზე „N-885“ ხშირად „719“-ად იკითხება), ან თუ ემთხვევა.
+    if c_ocr:
+        if not fld["contract_num"].cands or c_ocr == fld["contract_num"].best():
+            fld["contract_num"].add(c_ocr, "ხელშეკრულება (სკანი)")
+
+    # --- ვალდებულების ნომერი: ძველი ამონაწერიდან; სწორია ის, სადაც ხელშეკრულების/ოქმის
+    #     ნომერი ან საკუთრების მოწმობის ნომერი წერია. ახალ ამონაწერშიც უნდა იძებნებოდეს.
+    extra["oblig_cands"] = []
+    extra["oblig_verified"] = False
+    src = old if (old and old["obligations"]) else new
+    if src and src["obligations"]:
+        cnum = fld["contract_num"].best() or ""
+        cdig = re.sub(r"\D", "", cnum)
+        cert = extra.get("cert_no") or ""
+        scored = []
+        for o in src["obligations"]:
+            sq = squash(o["text"])
+            dg = re.sub(r"\D", "", o["text"])
+            sc = 0
+            why = []
+            # ზუსტი იდენტიფიკაცია — მხოლოდ ნომრით
+            if (cnum and cnum in sq) or (len(cdig) >= 8 and cdig in dg):
+                sc += 10; why.append("ხელშეკრულების/ოქმის ნომერი " + cnum)
+            if cert and re.search(r"(?<!\d)%s(?!\d)" % re.escape(cert), sq):
+                sc += 10; why.append("საკუთრების მოწმობა N" + cert)
+            # დამხმარე ნიშნები (მხოლოდ რიგითობისთვის, დასადასტურებლად არა)
+            if "კონფიგურაციით" in sq:
+                sc += 3
+            if o.get("section") == "ვალდებულება":
+                sc += 1
+            scored.append((sc, o["num"], why))
+        scored.sort(key=lambda x: -x[0])
+        extra["oblig_cands"] = list(dict.fromkeys(n for _, n, _ in scored))
+        best_sc, best, why = scored[0]
+        label = ("ძველი" if src is old else "ახალი") + " ამონაწერი"
+        verified = best_sc >= 10
+        rivals = [n for sc, n, w in scored if n != best and (sc >= 10 if verified else sc == best_sc)]
+        if verified and not rivals:
+            extra["oblig_verified"] = True
+            fld["oblig_num"].add(best, label + ": " + ", ".join(why))
+            if new is not src and new:
+                if best in [o["num"] for o in new["obligations"]] or best in new.get("all_text", ""):
+                    fld["oblig_num"].add(best, "ახალი ამონაწერი")
+                else:
+                    extra["warnings"].append(f"სარეგისტრაციო ნომერი {best} ახალ ამონაწერში ვერ მოიძებნა — გადაამოწმეთ.")
+        else:
+            fld["oblig_num"].add(best, label + " (დაუდასტურებელი — მხოლოდ შეზღუდვის ტექსტით)")
+            if verified:
+                msg = ("ამონაწერში ხელშეკრულების/მოწმობის ნომერი რამდენიმე ჩანაწერთან გვხვდება: "
+                       + ", ".join([best] + rivals) + ". აირჩიეთ სწორი სიიდან.")
+            else:
+                miss = []
+                if not cnum:
+                    miss.append("ხელშეკრულების ნომერი")
+                if not cert:
+                    miss.append("საკუთრების მოწმობის ნომერი")
+                msg = ("სარეგისტრაციო ნომერი ზუსტად ვერ დადასტურდა: "
+                       + ("ამონაწერის ვერცერთ ჩანაწერში ვერ ვიპოვე ხელშეკრულების/ოქმის ან საკუთრების მოწმობის ნომერი"
+                          if not miss else "არ მაქვს " + " და ".join(miss) + " (ჩააგდეთ ხელშეკრულება საკუთრების მოწმობით)")
+                       + f". შეთავაზებულია {best} (მხოლოდ შეზღუდვის ტექსტით) — გადაამოწმეთ ამონაწერში.")
+            extra["warnings"].append(msg)
+
+    # --- ხელშეკრულების მონაცემების შედარება ძველ ამონაწერთან (მისამართი)
+    if old and old.get("address") and extra.get("contract_text"):
+        core = squash(re.sub(r"^ქალაქი\s+\S+\s*,?", "", old["address"]))
+        core = re.sub(r"\(.*?\)", "", core)
+        if core and core[:20] not in extra["contract_text"]:
+            extra["warnings"].append(f"ძველი ამონაწერის მისამართი („{old['address']}“) ხელშეკრულებაში ზუსტად ვერ მოიძებნა — გადაამოწმეთ.")
+
+    # --- თავფურცელი
+    for d in by.get("cover", []):
+        c = parse_cover(d)
+        fld["cover_date"].add(dkey(c["date"]), "თავფურცელი")
+        fld["qn"].add(c["qn"], "თავფურცელი")
+        for a in c["applicants"]:                 # ერთი პირი ორჯერ აღარ ჩაიწერება
+            if a[1] not in {p for _, p in extra["applicants"]}:
+                extra["applicants"].append(a)
+
+
+    # --- მინდობილობა
+    excl = {p for _, p in extra["owners"]}
+    apps = {p for _, p in extra["applicants"]}
+    extra["has_poa"] = bool(by.get("poa"))
+    for d in by.get("poa", []):
+        r = parse_poa(d, exclude=excl, log=log)
+        # OCR-ის ერთი პირის რამდენიმე ვარიანტი (ზურაბ/ზურაზ, 6/9) → ერთ კანდიდატად
+        merged = []
+        for n, p, sc in r["cands"]:
+            for i, (n2, p2, sc2) in enumerate(merged):
+                if _similar_num(p, p2) and _kw(n.split()[-1])[:5] == _kw(n2.split()[-1])[:5]:
+                    merged[i] = (n2, p2, sc2 + sc)
+                    break
+            else:
+                merged.append((n, p, sc))
+        # განმცხადებელი (თავფურცელი — ტექსტური ფენა, საიმედო) თუ მინდობილობაშია → ის არის წარმომადგენელი;
+        # სახელი და პირადი ნომერი თავფურცლიდან აიღება (OCR-ის შეცდომების გარეშე)
+        cands = []
+        for n, p, sc in merged:
+            hit = next(((an, ap) for an, ap in extra["applicants"]
+                        if ap == p or (_similar_num(ap, p) and _kw(an.split()[-1])[:5] == _kw(n.split()[-1])[:5])), None)
+            cands.append((hit[0], hit[1], sc + 6) if hit else (n, p, sc))
+        extra["poa_cands"] += cands
+        if r.get("crop") is not None and extra.get("poa_crop") is None:
+            extra["poa_crop"] = r["crop"]
+    extra["poa_cands"].sort(key=lambda c: -c[2])
+    if extra["has_poa"] and not extra["poa_cands"]:
+        extra["warnings"].append("მინდობილობაში მინდობილი პირი ავტომატურად ვერ მოიძებნა — შეიყვანეთ ხელით.")
+    # მინდობილობა იმავე კომპანიის/პირის სახელითაა გაცემული?
+
+    # --- ჯვარედინი შემოწმება
+    ow = {p for _, p in extra["owners"]}
+    reps = {p for _, p, _ in extra["poa_cands"]}
+    for name, pn in extra["applicants"]:
+        if ow and pn not in ow and pn not in reps:
+            extra["warnings"].append(f"განმცხადებელი {name} ({pn}) ახალ ამონაწერში მესაკუთრედ არ ფიგურირებს.")
+    for d in docs:
+        if d.kind == "other":
+            extra["warnings"].append(f"ფაილის ტიპი ვერ განისაზღვრა: {d.name}")
+    return fld, extra
+
+
+def _pick_extracts(ex, ccodes, warnings):
+    """რამდენიმე ამონაწერიდან ძველის და ახლის არჩევა.
+    ახალი — ჯაჭვის ბოლო: მისი კოდი სხვა ამონაწერში „წინა ნომრად“ არ გვხვდება (ბოლო თარიღით).
+    ძველი — ის, რომლის კოდიც ხელშეკრულებაში/ოქმში/მოწმობაში წერია; თუ ასეთი არ არის — ახლის
+    პირდაპირი წინამორბედი; ბოლოს — ყველაზე ადრეული. (ადრე რამდენიმე ძველი ამონაწერიდან
+    შემთხვევითი ირჩეოდა — მაგ. გაერთიანებისას სხვა ნაკვეთის ფართობი და კოდი ჩნდებოდა.)"""
+    prevs = {c for e in ex for c in e["prev"]}
+    by_prep = lambda e: _dt(e.get("prep"))
+    tops = [e for e in ex if e["code"] and e["code"] not in prevs] or ex
+    new = max(tops, key=by_prep)
+    others = [e for e in ex if e is not new] or [new]
+    match = [e for e in others if e["code"] in ccodes]
+    direct = [e for e in others if e["code"] and e["code"] in new["prev"]]
+    if match:
+        old = match[0]
+    elif direct or others:
+        pool = direct or others
+        old = min(pool, key=by_prep)
+        if len(pool) > 1:
+            warnings.append("რამდენიმე „ძველი“ ამონაწერია (" + ", ".join(e["code"] or e["file"] for e in pool)
+                            + f") და ხელშეკრულებაში მათი კოდი ვერ ვიპოვე — აღებულია {old['code'] or old['file']}; გადაამოწმეთ.")
+    if old["code"] and old["code"] == new["code"]:
+        warnings.append("ძველ და ახალ ამონაწერს ერთი და იგივე საკადასტრო კოდი აქვს.")
+    return old, new
+
+
+def _dt(s):
+    t = parse_date(s or "")
+    if not t:
+        return (0, 0, 0, "")
+    return (t[0], t[1], t[2], s)
+
+
+def _addr_key(a: str) -> str:
+    """მისამართის „ბირთვი“ შესადარებლად: „თბილისი ლილოს ტერიტორია“ → „ლილოსტერიტორ“."""
+    a = re.sub(r"^\s*(ქალაქი|ქ\.)?\s*თბილის\S*\s*,?\s*", "", a or "")
+    a = re.sub(r"\(.*?\)", "", a)
+    k = squash(a)
+    return k[:-2] if len(k) > 6 else k
+
+
+def _addr_incomplete(a):
+    """„თბილისი … ქუჩა ის მიმდებარედ“ — „-ის“ ცალკე დგას, ნომერი დაკარგულია."""
+    return bool(re.search(r"(?:^|\s)-?ის\s+მიმდებარ", a or ""))
+
+
+def _similar_num(a, b):
+    """OCR-ის შეცდომის დაშვებით: იგივე სიგრძე და მაქსიმუმ 1 განსხვავებული ციფრი."""
+    a, b = re.sub(r"\D", "", a or ""), re.sub(r"\D", "", b or "")
+    return len(a) == len(b) and a and sum(x != y for x, y in zip(a, b)) <= 1
+
+
+def _same_area(a, b):
+    try:
+        return abs(float(str(a).replace(",", ".")) - float(str(b).replace(",", "."))) < 0.005
+    except Exception:
+        return False
+
+
+def _loc_name(n: str) -> str:
+    """დასახლების სახელი ადგილობითში: ფონიჭალა → ფონიჭალაში, დიღომი → დიღომში. v39: ჯერ ლექსიკონი."""
+    try:
+        import lexicon
+        loc = lexicon.lookup_loc(n)
+        if loc:
+            return loc
+    except Exception:
+        pass
+    return (n[:-1] if n.endswith("ი") else n) + "ში"
+
+
+def _address_simple(a: str) -> str:
+    """ძველი (v29-მდე) წესი — გამოიყენება, როცა მისამართის აგებულება ვერ გავარჩიეთ (იხ. address_to_locative).
+    „ქალაქი თბილისი, ლილოს ტერიტორია“ → „ქ. თბილისში, ლილოს ტერიტორიის მიმდებარედ“ (მიახლოებით)."""
+    a = norm(a).replace(" ,", ",")
+    a = re.sub(r"(?<=[ა-ჰ])-\s+(?=[ა-ჰ])", "-", a)          # „თუმანიშვილი- წერეთლის“ → „თუმანიშვილი-წერეთლის“
+    a = re.sub(r"^(?:ქალაქი|ქ\.)?\s*თბილისი\s*,?\s*", "ქ. თბილისში, ", a)
+    a = re.sub(r"\s*\(.*?\)\s*$", "", a)
+    # „სოფელი ფონიჭალა“ → „სოფელ ფონიჭალაში“ (წინადადებაში: „… სოფელ ფონიჭალაში არსებული“);
+    # ადრე რჩებოდა სახელობითში: „ქ. თბილისში, სოფელი ფონიჭალა არსებული“
+    a = re.sub(r"(?:სოფელი|სოფ\.)\s+([ა-ჰ-]+)(?=\s*(?:,|$))", lambda m: "სოფელ " + _loc_name(m.group(1)), a)
+    a = re.sub(r"(?:დაბა)\s+([ა-ჰ-]+)(?=\s*(?:,|$))", lambda m: "დაბა " + _loc_name(m.group(1)), a)
+    if a.endswith("ტერიტორია"):
+        a = a[:-1] + "ის მიმდებარედ"
+    else:
+        # „… ჭირნახულის ქუჩა“ → „… ჭირნახულის ქუჩაზე“ (წინადადებაში: „… ქუჩაზე არსებული“)
+        for end, rep in (("ქუჩა", "ქუჩაზე"), ("გამზირი", "გამზირზე"), ("გზატკეცილი", "გზატკეცილზე"),
+                         ("სანაპირო", "სანაპიროზე"), ("მოედანი", "მოედანზე"), ("ჩიხი", "ჩიხში"),
+                         ("შესახვევი", "შესახვევში"), ("დასახლება", "დასახლებაში"), ("კვარტალი", "კვარტალში")):
+            if a.endswith(end):
+                a = a[:-len(end)] + rep
+                break
+    return a
+
+
+# ---------------------------------------------------------------- მისამართის ბრუნვა (v31)
+# ქუჩის ტიპები: სახელობითი → (ნათესაობითი, ადგილობითი „…ზე/…ში“); შემოკლებებიც
+_STREET_TYPES = {
+    "ქუჩა": ("ქუჩის", "ქუჩაზე"), "გამზირი": ("გამზირის", "გამზირზე"), "გზატკეცილი": ("გზატკეცილის", "გზატკეცილზე"),
+    "სანაპირო": ("სანაპიროს", "სანაპიროზე"), "მოედანი": ("მოედნის", "მოედანზე"), "ჩიხი": ("ჩიხის", "ჩიხში"),
+    "შესახვევი": ("შესახვევის", "შესახვევში"), "აღმართი": ("აღმართის", "აღმართზე"), "დაღმართი": ("დაღმართის", "დაღმართზე"),
+    "ხეივანი": ("ხეივნის", "ხეივანში"), "გასასვლელი": ("გასასვლელის", "გასასვლელში"), "გზა": ("გზის", "გზაზე"),
+    "ტერიტორია": ("ტერიტორიის", "ტერიტორიაზე"),
+}
+_TYPE_ABBR = {"ქ": "ქუჩა", "ქუჩ": "ქუჩა", "გამზ": "გამზირი", "გამ": "გამზირი", "გზატ": "გზატკეცილი", "შეს": "შესახვევი",
+              "შესახ": "შესახვევი", "ჩიხ": "ჩიხი", "ხეივ": "ხეივანი", "აღმ": "აღმართი", "სან": "სანაპირო"}
+# უბნის/რაიონის სეგმენტები ქუჩის წინ: „ნაძალადევის რაიონი“ → „ნაძალადევის რაიონში“
+_AREA_TYPES = {"რაიონი": "რაიონში", "უბანი": "უბანში", "მიკრორაიონი": "მიკრორაიონში", "მასივი": "მასივში",
+               "კვარტალი": "კვარტალში", "დასახლება": "დასახლებაში"}
+# სახელები, რომლებიც ნათესაობითში იკუმშება (წერეთელი → წერეთლის); დანარჩენი — georgian.genitive_word-ის წესით
+# v37: გამონაკლისები (წერეთელი→წერეთლის, …) გადავიდა ბრუნვების ლექსიკონში (lexicon.py) — მომხმარებელი
+# თავად ასწორებს/ამატებს. ლექსიკონი წესზე მაღლა დგას.
+_GEN_EXC = {}
+# ბოლოს დაბრუნებული ფორმები: ნათესაობითი → საწყისი (მომხმარებელი მისამართში ბრუნვას რომ შეასწორებს,
+# პროგრამა ამით ცნობს, რომელი სიტყვაა და სთავაზობს ლექსიკონში დამატებას)
+RECENT_GEN = {}
+_GEN_END = re.compile(r"(?:ის|ას|ოს|ეს|უს|ის-)$")
+
+
+def _gen_name(name: str, typ: str = None) -> str:
+    """ქუჩის სახელი ნათესაობითში: „თ.ერისთავი“ → „თ. ერისთავის“, „დავით აღმაშენებელი“ → „დავით აღმაშენებლის“.
+    უკვე ნათესაობითში მყოფი („ერისთავის“) არ იცვლება. ბრუნდება მხოლოდ ბოლო სიტყვა (როგორც პირის სახელში).
+    v39 რიგი: 1) ლექსიკონი (რამდენიმესიტყვიანი ჩანაწერიც: „დავით აღმაშენებელი“); 2) თბილისის ქუჩების
+    ცნობარი (quchebi.py: „ვაჟა ფშაველა“ → „ვაჟა-ფშაველას“, „წერეთელი“ → „წერეთლის“); 3) წესი."""
+    import quchebi
+    parts = name.split()
+    last = parts[-1]
+    if re.fullmatch(r"(?:I{1,3}|IV|V|VI{0,3}|IX|X)", last):     # „ბოდავის II ქუჩა“ — რიგითი ნომერი არ ბრუნდება
+        return name
+    try:
+        import lexicon
+        n, g = lexicon.lookup_phrase([p.rpartition(".")[2] if i == len(parts) - 1 else p
+                                      for i, p in enumerate(parts)])
+    except Exception:
+        n, g = 0, None
+    if g:                                                    # ლექსიკონი — წესზე და ცნობარზე მაღლა
+        if n == 1 and "." in last:                           # „თ.ერისთავი“ — ინიციალი რჩება
+            g = last.rpartition(".")[0] + "." + g
+        parts = parts[:-n] + [g]
+    else:
+        g2 = quchebi.genitive_hyphen(parts[-2], last, typ) if len(parts) >= 2 and "." not in last else None
+        if g2:                                               # „ვაჟა ფშაველა“ → „ვაჟა-ფშაველას“
+            parts = parts[:-2] + [g2]
+        else:
+            head, dot, word = last.rpartition(".")
+            g = quchebi.genitive(word, typ)
+            if g:
+                parts[-1] = head + dot + g
+            elif _GEN_END.search(last):
+                return name
+            else:
+                parts[-1] = street_gen_rule(last)
+    RECENT_GEN[parts[-1].rpartition(".")[2]] = last.rpartition(".")[2]
+    return " ".join(parts)
+
+
+def street_gen_rule(last: str) -> str:
+    """ქუჩის სახელის ბოლო სიტყვა ნათესაობითში — მხოლოდ წესით (ლექსიკონის გარეშე; ლექსიკონის ფანჯარაც ამით
+    სთავაზობს ფორმას ახალ სიტყვაზე)."""
+    from georgian import genitive_rule
+    if last in _GEN_EXC:
+        return _GEN_EXC[last]
+    if last.endswith("ე") and not last.endswith("ძე"):
+        return last + "ს"                                    # ერეკლე → ერეკლეს (-ძე → -ძის კი genitive_rule-ით)
+    return genitive_rule(last)
+
+
+def _num_case(num: str, case: str) -> str:
+    """№46 → №46-ის / №46-ში / №46-სა; №71ა → №71ა-ს."""
+    vowel = num[-1] in "აეიოუ"
+    if case == "gen":
+        return num + ("-ს" if vowel else "-ის")
+    if case == "gen_and":
+        return num + ("-სა" if vowel else "-ისა")
+    if case == "loc":
+        return num + "-ში"
+    return num + "-სა"                                       # dat_and: „№5-სა და №7-ში“
+
+
+_NUM = r"№\s?([0-9][0-9ა-ჰ/\-]*?[0-9ა-ჰ]?)"
+
+
+def _parse_street(part: str):
+    """ერთი ქუჩის მითითება → (სახელი ნათესაობითში, ტიპი, ნომერი ან None, ნათესაობითშია თუ არა ნომერი).
+    ფორმები: „ქუჩა თ. ერისთავი, №5“, „თორნიკე ერისთავის ქუჩა, №46“, „გურამიშვილის გამზირის №2-ის“, „X ქ. №5“."""
+    p = part.strip(" ,")
+    num, num_gen = None, False
+    m = re.search(r",?\s*" + _NUM + r"(-ის|-ს)?$", p)
+    if not m:
+        # v39: ნომერი „№“-ის გარეშე: „გამზირი მოსკოვი 38“, „კოსტავას ქუჩა 7ა“ — ადრე რიცხვი სახელს
+        # ეწებებოდა („მოსკოვი 38-ის გამზირზე“). რომაული/რიგითი ნომერი სახელის შიგნით („ბოდავის II ქუჩა“) არ ითვლება
+        m = re.search(r"(?<=[ა-ჰ.]),?\s+([0-9][0-9ა-ჰ/\-]*?[0-9ა-ჰ]?)(-ის|-ს)?$", p)
+        if m and re.search(r"-ე$|-ე\s", m.group(1)):
+            m = None
+    if m:
+        num, num_gen = "№" + m.group(1).rstrip("-"), bool(m.group(2))
+        p = p[:m.start()].strip(" ,")
+    types = "|".join(sorted(_STREET_TYPES, key=len, reverse=True))
+    gens = "|".join(v[0] for v in _STREET_TYPES.values())
+    m = re.fullmatch(r"(%s)\s+(.+)" % types, p)                       # ტიპი წინ: „ქუჩა თ. ერისთავი“
+    if m and not re.search(r"(%s|%s)$" % (types, gens), m.group(2)):
+        return _gen_name(m.group(2).strip(" ,"), m.group(1)), m.group(1), num, num_gen
+    m = re.fullmatch(r"(.+?)\s+(%s|%s)" % (types, gens), p)           # ტიპი ბოლოს: „ერისთავის ქუჩა/ქუჩის“
+    if m:
+        t = m.group(2)
+        t = next((k for k, v in _STREET_TYPES.items() if v[0] == t), t)
+        return _gen_name(m.group(1).strip(" ,"), t), t, num, num_gen
+    return None
+
+
+def address_to_locative(a: str) -> str:
+    """ამონაწერის/ოქმის მისამართი → წინადადების ფორმა („… არსებული“ წინ):
+      „ქალაქი თბილისი, ქუჩა თ.ერისთავი, N5 და გურამიშვილის გამზირის N2-ის მიმდებარედ“
+          → „ქ. თბილისში, თ. ერისთავის ქუჩის №5-ისა და გურამიშვილის გამზირის №2-ის მიმდებარედ“
+      „ქალაქი თბილისი, თორნიკე ერისთავის ქუჩა, N 46“ → „ქ. თბილისში, თორნიკე ერისთავის ქუჩის №46-ში“
+      „ქალაქი თბილისი, ჭირნახულის ქუჩა“ → „ქ. თბილისში, ჭირნახულის ქუჩაზე“
+    ადრე (v30-მდე) იცვლებოდა მხოლოდ ბოლო სიტყვა: „ქუჩა თ.ერისთავი, N5 და …“ და „… ქუჩა, N 46“ სახელობითში
+    რჩებოდა. რასაც ვერ ვარჩევთ (კორპუსი, რამდენიმე უბანი და სხვ.), ძველი წესით მუშავდება (_address_simple)."""
+    s = norm(a).replace(" ,", ",")
+    s = re.sub(r"(?<=[ა-ჰ])-\s+(?=[ა-ჰ])", "-", s)
+    s = re.sub(r"(?:\bN|№|#)\s*(?=\d)", "№", s)                         # N5 / N 46 / #5 → №5
+    s = re.sub(r"(?<![ა-ჰ])([ა-ჰ])\.\s*(?=[ა-ჰ]{2})", r"\1. ", s)       # თ.ერისთავი → თ. ერისთავი
+    for ab, full in sorted(_TYPE_ABBR.items(), key=lambda x: -len(x[0])):  # „ერისთავის ქ., №5“ → „… ქუჩა, №5“
+        s = re.sub(r"(?<=[ა-ჰ] )%s\.(?=\s*(?:,|№|[0-9]|$))" % ab, full, s)
+    city = ""
+    m = re.match(r"^(?:ქალაქი|ქ\.)?\s*თბილისი\s*,?\s*", s)
+    if m and m.group(0).strip():
+        city, s = "ქ. თბილისში, ", s[m.end():]
+    s = re.sub(r"\s*\(.*?\)\s*$", "", s)
+    near = False
+    m = re.search(r"\s*მიმდებარედ$", s)
+    if m:
+        near, s = True, s[:m.start()]
+    segs = [x.strip() for x in s.split(",") if x.strip()]
+    # ტიპი შემოკლებით წინ: „ქ. თ. ერისთავი“ → „ქუჩა თ. ერისთავი“
+    segs = [re.sub(r"^(%s)\.\s*(?=[ა-ჰ])" % "|".join(sorted(_TYPE_ABBR, key=len, reverse=True)),
+                   lambda m: _TYPE_ABBR[m.group(1)] + " ", x) for x in segs]
+    # უბნის სეგმენტები წინ („ნაძალადევის რაიონი,“), დანარჩენი — ქუჩ(ებ)ი
+    area_re = r"\s(%s)$" % "|".join(_AREA_TYPES)
+    pre = []
+    while len(segs) > 1 and re.search(area_re, segs[0]):
+        w = segs.pop(0)
+        t = w.rsplit(" ", 1)[1]
+        pre.append((w[:-len(t)], t))
+    # „… მიკრორაიონი, კორპუსი 12-ის მიმდებარედ“ → „… მიკრორაიონის №12 კორპუსის მიმდებარედ“
+    if near and len(segs) == 1:
+        m = re.fullmatch(r"(?:კორპუსი|კორპ\.)\s*№?\s*([0-9][0-9ა-ჰ/\-]*?)(?:-ის|-ს)?", segs[0])
+        if m:
+            chain = "".join(f"{w}{t[:-1]}ის " if t != "დასახლება" else f"{w}დასახლების " for w, t in pre)
+            chain = chain.replace("მასივიის", "მასივის").replace("უბანიის", "უბნის").replace("რაიონიის", "რაიონის") \
+                         .replace("კვარტალიის", "კვარტალის").replace("მიკრორაიონიის", "მიკრორაიონის")
+            return city + chain + f"№{m.group(1)} კორპუსის მიმდებარედ"
+    pre = [w + _AREA_TYPES[t] for w, t in pre]
+    # v39: უბანი ტიპის გარეშე („ვაკე, ჭავჭავაძის გამზირი …“) — ადგილობითი ლექსიკონიდან („ვაკეში, …“)
+    try:
+        import lexicon
+        while len(segs) > 1 and lexicon.lookup_loc(segs[0]):
+            pre.append(lexicon.lookup_loc(segs.pop(0)))
+    except Exception:
+        pass
+    street = ", ".join(segs)
+    street = re.sub(r",\s*(№)", r", \1", street)
+    parts = [x for x in re.split(r"\s+და\s+", street) if x.strip()]
+    parsed = [_parse_street(x) for x in parts]
+    if not parts or any(x is None for x in parsed):
+        return _address_simple(a)
+    if any(n is None for _, _, n, _ in parsed) and len(parsed) > 1:
+        return _address_simple(a)
+    if len(parsed) == 1 and parsed[0][1] == "ტერიტორია" and not parsed[0][2]:
+        # „ლილოს ტერიტორია“ → „ლილოს ტერიტორიის მიმდებარედ“ (როგორც ადრე)
+        return city + "".join(x + ", " for x in pre) + f"{parsed[0][0]} ტერიტორიის მიმდებარედ"
+    out = []
+    for i, (name, t, num, _) in enumerate(parsed):
+        last = i == len(parsed) - 1
+        gen_t, loc_t = _STREET_TYPES[t]
+        if near:                                                         # „… №5-ისა და … №2-ის მიმდებარედ“
+            if num:
+                out.append(f"{name} {gen_t} " + _num_case(num, "gen" if last else "gen_and"))
+            else:
+                out.append(f"{name} {gen_t}" + ("" if last else "ა"))
+        elif num:                                                        # „… ქუჩის №46-ში“
+            out.append(f"{name} {gen_t} " + _num_case(num, "loc" if last else "dat_and"))
+        else:
+            out.append(f"{name} {loc_t}")                                # „… ქუჩაზე“
+    res = " და ".join(out) + (" მიმდებარედ" if near else "")
+    return city + "".join(x + ", " for x in pre) + res
