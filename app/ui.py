@@ -262,6 +262,11 @@ class RButton(tk.Canvas):
     def _post(self, menu):
         if isinstance(menu, str):
             menu = self.nametowidget(menu)
+        if hasattr(menu, "popup_under"):            # v46: პროგრამის სტილის მენიუ (app.PopMenu) — ღილაკის ქვეშ
+            self._press = False
+            self._draw()
+            menu.popup_under(self)
+            return
         x, y = self.winfo_rootx(), self.winfo_rooty() + self.winfo_height() + 2
         try:
             menu.tk_popup(x, y)
