@@ -49,7 +49,7 @@ import render  # noqa: E402
 import userdata as ud  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "47"
+VERSION = "48"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -2455,8 +2455,13 @@ class App(BaseTk):
             screen.status.configure(text="ქეისი დაბრუნდა — ფაილები ხელახლა მუშავდება…")
 
         # v46: „დაბრუნება“ — პროგრამის ერთიანი სტანდარტი: ხატულა წარწერის გარეშე, გარშემო რგოლი-უკუთვლა
-        btn = UndoRing(bot, self.UNDO_SEC, restore, lambda: kill(), size=34, tip="ქეისის დაბრუნება")
-        btn.pack(side="right", padx=(0, 6), pady=10)
+        slot = getattr(screen, "_undo_slot", None)
+        if slot is not None:                      # „ახალი ქეისის“ ღილაკის გვერდით (ზედა ზოლში)
+            btn = UndoRing(slot, self.UNDO_SEC, restore, lambda: kill(), size=30, tip="ქეისის დაბრუნება")
+            btn.place(relx=0.5, rely=0.5, anchor="center")
+        else:
+            btn = UndoRing(bot, self.UNDO_SEC, restore, lambda: kill(), size=34, tip="ქეისის დაბრუნება")
+            btn.pack(side="right", padx=(0, 6), pady=10)
         screen._undo_btn = btn
 
         def kill():
@@ -2528,6 +2533,9 @@ class App(BaseTk):
         self._stage_head(head, "order")
         self._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", icon="reset",
                   padx=12, pady=6).pack(side="right", padx=(6, 18), pady=12)
+        # v46: „დაბრუნება“ (რგოლი-უკუთვლა) — „ახალი ქეისის“ გვერდით; ადგილი დაჯავშნულია (გამოჩენა არაფერს აძრავებს)
+        self._undo_slot = tk.Frame(head, bg=NAVY, width=30, height=30)
+        self._undo_slot.pack(side="right", padx=(8, 0)); self._undo_slot.pack_propagate(False)
         mb = self._menubtn(head, "ბრძანების შაბლონი  ▾", padx=12, pady=6, icon="template")
         self.template_menu(mb, ["order"])
         mb.pack(side="right", pady=12)
@@ -2761,9 +2769,6 @@ class App(BaseTk):
         stripe = tk.Frame(inner, bg=color, height=5); stripe.pack(fill="x")
         outer._round_r, outer._rc_inner, outer._rc_in = 10, inner, {"nw": stripe, "ne": stripe}
         hdr = tk.Frame(inner, bg=CARD); hdr.pack(fill="x", padx=16, pady=(12, 8))
-        ic = tk.Label(hdr, image=icons.icon(self, icon, 16, color), bg=_mix(color, CARD, 0.88), padx=6, pady=6)
-        ic._round_r = 8
-        ic.pack(side="left", padx=(0, 10))
         tk.Label(hdr, text=title, bg=CARD, fg=NAVY, font=self.f["h2"]).pack(side="left")
         body = tk.Frame(inner, bg=CARD); body.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         return outer, body
@@ -4448,6 +4453,9 @@ class LetterView(tk.Frame):
         A._btn(head, "⌂  მთავარი", A.show_home, bg="#2C4D78", active="#36598A", padx=12, pady=6).pack(side="left", padx=(14, 0), pady=12)
         A._stage_head(head, "letter")
         A._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", padx=12, pady=6, icon="reset").pack(side="right", padx=(6, 18), pady=12)
+        # v46: „დაბრუნება“ (რგოლი-უკუთვლა) — „ახალი ქეისის“ გვერდით; ადგილი დაჯავშნულია (გამოჩენა არაფერს აძრავებს)
+        self._undo_slot = tk.Frame(head, bg=NAVY, width=30, height=30)
+        self._undo_slot.pack(side="right", padx=(8, 0)); self._undo_slot.pack_propagate(False)
         mb = A._menubtn(head, "წერილის შაბლონები  ▾", padx=12, pady=6, icon="template")
         A.template_menu(mb, ["letter1", "letterN"]); mb.pack(side="right", pady=12)
         # ---------- bottom
@@ -7523,6 +7531,9 @@ class SendView(tk.Frame):
         A._btn(head, "⌂  მთავარი", A.show_home, bg="#2C4D78", active="#36598A", padx=12, pady=6).pack(side="left", padx=(14, 0), pady=12)
         A._stage_head(head, "send")
         A._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", padx=12, pady=6, icon="reset").pack(side="right", padx=(6, 18), pady=12)
+        # v46: „დაბრუნება“ (რგოლი-უკუთვლა) — „ახალი ქეისის“ გვერდით; ადგილი დაჯავშნულია (გამოჩენა არაფერს აძრავებს)
+        self._undo_slot = tk.Frame(head, bg=NAVY, width=30, height=30)
+        self._undo_slot.pack(side="right", padx=(8, 0)); self._undo_slot.pack_propagate(False)
         mb = A._menubtn(head, "წერილის შაბლონი  ▾", padx=12, pady=6, icon="template")
         A.template_menu(mb, ["send"]); mb.pack(side="right", pady=12)
         # ---------- bottom
