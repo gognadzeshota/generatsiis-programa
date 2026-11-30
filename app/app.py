@@ -49,7 +49,7 @@ import render  # noqa: E402
 import userdata as ud  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "48"
+VERSION = "49"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -902,6 +902,30 @@ def animate(w, opts, ms=260, delay=0, done=None):
         w.after(int(delay), start)
     else:
         start()
+
+
+def fade_rbutton(b, c0, c1, ms, done=None, steps=24):
+    """RButton-ის რბილი გაქრობა/გამოჩენა ზოლის ფერში (ფონი + ტექსტი/ხატულა ერთად). animate RButton-ს 6 საფეხურით
+    ცვლის (ქეშის დასაზოგად) — გაქრობისთვის ეს „ხტუნვად“ ჩანდა; აქ 24 საფეხურია, smoothstep-ით."""
+    t0 = time.perf_counter()
+    tok = object()
+    b._fade_tok = tok
+
+    def step():
+        if getattr(b, "_fade_tok", None) is not tok:
+            return
+        t = min(1.0, (time.perf_counter() - t0) * 1000 / ms)
+        e = round(t * t * (3 - 2 * t) * steps) / steps
+        try:
+            b._hover = b._press = False          # მაუსის ქვეშ ღილაკი hover-ის ღია ფერით არ „ციმციმებს“
+            b.configure(bg=_mix(c0[0], c1[0], e), fg=_mix(c0[1], c1[1], e))
+        except tk.TclError:
+            return
+        if t < 1:
+            b.after(15, step)
+        elif done:
+            done()
+    step()
 
 
 def fade_bg(w, color, ms=260):
@@ -2433,45 +2457,83 @@ class App(BaseTk):
 
     UNDO_SEC = 10
 
+    NC_FADE = 320                    # „ახალი ქეისის“ ღილაკის / „დაბრუნების“ რბილი გაქრობა-გამოჩენა (მწმ)
+
     def _offer_undo(self, screen, snap):
-        """„↺ ახალი ქეისის“ შემდეგ ქვედა ზოლში 10 წამით: „დაბრუნება“ — შემთხვევით გასუფთავებული ქეისი
-        (ფაილები, მათი ტიპები, ხელით შეცვლილი ველები, საფასური) ბრუნდება. ცარიელ ქეისზე არ ჩნდება."""
+        """„ახალი ქეისის“ შემდეგ 10 წამით „დაბრუნება“ — შემთხვევით გასუფთავებული ქეისი (ფაილები, ტიპები, ხელით
+        შეცვლილი ველები, საფასური) ბრუნდება. ცარიელ ქეისზე არ ჩნდება.
+        v46: „ახალი ქეისის“ ღილაკი რბილად ქრება (ზოლის ფერში იხსნება) და მის ადგილას რბილად ჩნდება „დაბრუნება“
+        (ხატულა + რგოლი-უკუთვლა); ვადის გასვლისას — პირიქით. ღილაკი ადგილზე რჩება (უხილავი), ამიტომ ზოლში არაფერი
+        გადაადგილდება და დაშორებები არ იცვლება."""
         old = getattr(screen, "_undo_btn", None)
         if old is not None:
-            try:
-                old.destroy()
-            except tk.TclError:
-                pass
-            screen._undo_btn = None
+            old._finish(instant=True)
         has = snap.get("files") or any(x["files"] for x in snap.get("slots", []))
         if not has:
             return
-        bot = screen.status.master
-        left = [self.UNDO_SEC]
+        nc = getattr(screen, "_nc_btn", None)
+        head_bg = NAVY
 
         def restore():
             kill()
             screen._restore_case(snap)
             screen.status.configure(text="ქეისი დაბრუნდა — ფაილები ხელახლა მუშავდება…")
 
-        # v46: „დაბრუნება“ — პროგრამის ერთიანი სტანდარტი: ხატულა წარწერის გარეშე, გარშემო რგოლი-უკუთვლა
-        slot = getattr(screen, "_undo_slot", None)
-        if slot is not None:                      # „ახალი ქეისის“ ღილაკის გვერდით (ზედა ზოლში)
-            btn = UndoRing(slot, self.UNDO_SEC, restore, lambda: kill(), size=30, tip="ქეისის დაბრუნება")
-            btn.place(relx=0.5, rely=0.5, anchor="center")
-        else:
-            btn = UndoRing(bot, self.UNDO_SEC, restore, lambda: kill(), size=34, tip="ქეისის დაბრუნება")
-            btn.pack(side="right", padx=(0, 6), pady=10)
-        screen._undo_btn = btn
+        ring = UndoRing(nc.master if nc is not None else screen.status.master, self.UNDO_SEC, restore,
+                        lambda: kill(), size=30, tip="ქეისის დაბრუნება", alpha=0.0, dark=nc is not None)
+        screen._undo_btn = ring
 
-        def kill():
-            if getattr(screen, "_undo_btn", None) is btn:
-                screen._undo_btn = None
+        def show_btn(instant=False):
+            if nc is None:
+                return
             try:
-                btn.tip.hide()
-                btn.destroy()
+                for it in (nc._ic_item, nc._tx_item):
+                    tk.Canvas.itemconfigure(nc, it, state="normal")
+                nc.configure(state="normal")
+                if instant:
+                    nc.configure(bg="#2C4D78", fg="white")
+                else:
+                    fade_rbutton(nc, (head_bg, head_bg), ("#2C4D78", "#FFFFFF"), self.NC_FADE)
             except tk.TclError:
                 pass
+
+        def kill(instant=False):
+            if getattr(screen, "_undo_btn", None) is ring:
+                screen._undo_btn = None
+            try:
+                ring.tip.hide()
+            except Exception:
+                pass
+
+            def gone():
+                try:
+                    ring.destroy()
+                except tk.TclError:
+                    pass
+                show_btn(instant)
+            if instant:
+                gone()
+            else:
+                ring.fade(0.0, self.NC_FADE, gone)
+        ring._finish = kill
+
+        if nc is not None:
+            def swap():
+                if getattr(screen, "_undo_btn", None) is not ring:
+                    return
+                try:
+                    nc.configure(state="disabled", disabledforeground=head_bg)
+                    for it in (nc._ic_item, nc._tx_item):    # ხატულის კიდეები ფონზე მკრთალად მაინც ჩანდა
+                        tk.Canvas.itemconfigure(nc, it, state="hidden")
+                    ring.place(in_=nc, relx=0.5, rely=0.5, anchor="center")
+                    tk.Misc.lift(ring)               # (Canvas.lift = ელემენტების ამოწევა — აქ ფანჯარა გვჭირდება)
+                    ring.fade(1.0, self.NC_FADE)
+                except tk.TclError:
+                    pass
+            fade_rbutton(nc, ("#2C4D78", "#FFFFFF"), (head_bg, head_bg), self.NC_FADE, swap)
+        else:
+            ring.pack(side="right", padx=(0, 6), pady=10)
+            ring.fade(1.0, self.NC_FADE)
 
     def _banner(self, parent, before):
         """გაფრთხილებების ყვითელი ზოლი — სამივე ეკრანზე ერთნაირი (ფერი, შრიფტი, ადგილი: სამუშაო არის
@@ -2531,11 +2593,9 @@ class App(BaseTk):
         self._btn(head, "⌂  მთავარი", self.show_home, bg="#2C4D78", active="#36598A",
                   padx=12, pady=6).pack(side="left", padx=(14, 0), pady=12)
         self._stage_head(head, "order")
-        self._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", icon="reset",
-                  padx=12, pady=6).pack(side="right", padx=(6, 18), pady=12)
-        # v46: „დაბრუნება“ (რგოლი-უკუთვლა) — „ახალი ქეისის“ გვერდით; ადგილი დაჯავშნულია (გამოჩენა არაფერს აძრავებს)
-        self._undo_slot = tk.Frame(head, bg=NAVY, width=30, height=30)
-        self._undo_slot.pack(side="right", padx=(8, 0)); self._undo_slot.pack_propagate(False)
+        self._nc_btn = self._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", icon="reset",
+                                 padx=12, pady=6)
+        self._nc_btn.pack(side="right", padx=(6, 18), pady=12)
         mb = self._menubtn(head, "ბრძანების შაბლონი  ▾", padx=12, pady=6, icon="template")
         self.template_menu(mb, ["order"])
         mb.pack(side="right", pady=12)
@@ -4452,10 +4512,8 @@ class LetterView(tk.Frame):
         head = tk.Frame(self, bg=NAVY); head.pack(fill="x")
         A._btn(head, "⌂  მთავარი", A.show_home, bg="#2C4D78", active="#36598A", padx=12, pady=6).pack(side="left", padx=(14, 0), pady=12)
         A._stage_head(head, "letter")
-        A._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", padx=12, pady=6, icon="reset").pack(side="right", padx=(6, 18), pady=12)
-        # v46: „დაბრუნება“ (რგოლი-უკუთვლა) — „ახალი ქეისის“ გვერდით; ადგილი დაჯავშნულია (გამოჩენა არაფერს აძრავებს)
-        self._undo_slot = tk.Frame(head, bg=NAVY, width=30, height=30)
-        self._undo_slot.pack(side="right", padx=(8, 0)); self._undo_slot.pack_propagate(False)
+        self._nc_btn = A._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", padx=12, pady=6, icon="reset")
+        self._nc_btn.pack(side="right", padx=(6, 18), pady=12)
         mb = A._menubtn(head, "წერილის შაბლონები  ▾", padx=12, pady=6, icon="template")
         A.template_menu(mb, ["letter1", "letterN"]); mb.pack(side="right", pady=12)
         # ---------- bottom
@@ -6421,7 +6479,10 @@ class UndoRing(tk.Canvas):
     """„დაბრუნება“ — პატარა ხატულა წარწერის გარეშე; გარშემო რგოლი, რომელიც უკუთვლით (10 წმ) ილევა."""
     SIZE = 28
 
-    def __init__(self, parent, secs, on_undo, on_expire, size=None, tip="დაბრუნება"):
+    def __init__(self, parent, secs, on_undo, on_expire, size=None, tip="დაბრუნება", alpha=1.0, dark=False):
+        self._a = alpha
+        # მუქ ზოლზე (ზედა ლურჯი ზოლი) — ღია ფერები, თორემ ლურჯი რგოლი ფონში იკარგებოდა
+        self._pal = (None, "#4A6488", "#E3EDFF", "#FFFFFF") if dark else ("#EAF1FD", "#D6E2F5", BLUE, BLUE)                  # გამჭვირვალობა (რბილი გამოჩენა/გაქრობა — fade)
         if size:
             self.SIZE = size
         super().__init__(parent, width=self.SIZE, height=self.SIZE, highlightthickness=0, bd=0,
@@ -6432,8 +6493,6 @@ class UndoRing(tk.Canvas):
         self._done = False
         self._ring = self.create_image(0, 0, anchor="nw")
         self._ic = self.create_image(self.SIZE // 2, self.SIZE // 2, anchor="center")
-        self._icim = icons.icon(self, "undo", max(14, self.SIZE // 2), BLUE)
-        self.itemconfigure(self._ic, image=self._icim)
         self._ims = {}
         self.bind("<ButtonRelease-1>", lambda e: self._undo())
         self.tip = Tooltip(self)
@@ -6444,23 +6503,58 @@ class UndoRing(tk.Canvas):
         return max(0.0, self.secs - (time.perf_counter() - self.t0))
 
     def _frame(self, step):
-        im = self._ims.get(step)
+        aq = int(round(self._a * 40))            # 40 საფეხური — fade რბილია, ქეში მცირე
+        im = self._ims.get((step, aq))
         if im is None:
             from PIL import Image, ImageDraw
             S, n = 4, self.SIZE
             pic = Image.new("RGBA", (n * S, n * S), (0, 0, 0, 0))
             d = ImageDraw.Draw(pic)
             box = [2 * S, 2 * S, (n - 2) * S, (n - 2) * S]
-            d.ellipse(box, fill="#EAF1FD")
-            d.arc(box, 0, 360, fill="#D6E2F5", width=int(2.2 * S))
+            fill, track, arc, icol = self._pal
+            if fill:
+                d.ellipse(box, fill=fill)
+            d.arc(box, 0, 360, fill=track, width=int(2.2 * S))
             if step > 0:
-                d.arc(box, -90, -90 + 360 * step / 100.0, fill=BLUE, width=int(2.2 * S))
+                d.arc(box, -90, -90 + 360 * step / 100.0, fill=arc, width=int(2.2 * S))
             pic = pic.resize((n, n), Image.LANCZOS)
+            isz = max(14, n // 2)
+            ic = icons._render("undo2", isz, icol, icons.STROKE)
+            pic.alpha_composite(ic, ((n - isz) // 2, (n - isz) // 2))
+            if aq < 40:
+                a = pic.getchannel("A").point(lambda v: v * aq // 40)
+                pic.putalpha(a)
             buf = io.BytesIO()
             pic.save(buf, "PNG")
             im = tk.PhotoImage(master=self, data=base64.b64encode(buf.getvalue()).decode())
-            self._ims[step] = im
+            self._ims[(step, aq)] = im
         return im
+
+    def _paint(self):
+        try:
+            self._cur = self._frame(int(round(100 * self.left() / self.secs)))
+            self.itemconfigure(self._ring, image=self._cur)
+        except tk.TclError:
+            pass
+
+    def fade(self, a1, ms, done=None):
+        """რბილი გამოჩენა/გაქრობა (smoothstep) — გამჭვირვალობით, ზომა და ადგილი არ იცვლება."""
+        a0, t0 = self._a, time.perf_counter()
+
+        def step():
+            try:
+                if not self.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            t = min(1.0, (time.perf_counter() - t0) * 1000 / ms)
+            self._a = a0 + (a1 - a0) * t * t * (3 - 2 * t)
+            self._paint()
+            if t < 1:
+                self.after(15, step)
+            elif done:
+                done()
+        step()
 
     def _tick(self):
         if self._done:
@@ -6471,8 +6565,7 @@ class UndoRing(tk.Canvas):
         except tk.TclError:
             return
         left = self.left()
-        self._cur = self._frame(int(round(100 * left / self.secs)))
-        self.itemconfigure(self._ring, image=self._cur)
+        self._paint()
         if left <= 0:
             self._done = True
             self.on_expire()
@@ -7530,10 +7623,8 @@ class SendView(tk.Frame):
         head = tk.Frame(self, bg=NAVY); head.pack(fill="x")
         A._btn(head, "⌂  მთავარი", A.show_home, bg="#2C4D78", active="#36598A", padx=12, pady=6).pack(side="left", padx=(14, 0), pady=12)
         A._stage_head(head, "send")
-        A._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", padx=12, pady=6, icon="reset").pack(side="right", padx=(6, 18), pady=12)
-        # v46: „დაბრუნება“ (რგოლი-უკუთვლა) — „ახალი ქეისის“ გვერდით; ადგილი დაჯავშნულია (გამოჩენა არაფერს აძრავებს)
-        self._undo_slot = tk.Frame(head, bg=NAVY, width=30, height=30)
-        self._undo_slot.pack(side="right", padx=(8, 0)); self._undo_slot.pack_propagate(False)
+        self._nc_btn = A._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", padx=12, pady=6, icon="reset")
+        self._nc_btn.pack(side="right", padx=(6, 18), pady=12)
         mb = A._menubtn(head, "წერილის შაბლონი  ▾", padx=12, pady=6, icon="template")
         A.template_menu(mb, ["send"]); mb.pack(side="right", pady=12)
         # ---------- bottom
