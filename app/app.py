@@ -49,7 +49,7 @@ import render  # noqa: E402
 import userdata as ud  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "49"
+VERSION = "50"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -6519,7 +6519,7 @@ class UndoRing(tk.Canvas):
                 d.arc(box, -90, -90 + 360 * step / 100.0, fill=arc, width=int(2.2 * S))
             pic = pic.resize((n, n), Image.LANCZOS)
             isz = max(14, n // 2)
-            ic = icons._render("undo2", isz, icol, icons.STROKE)
+            ic = icons._render("undo", isz, icol, icons.STROKE)
             pic.alpha_composite(ic, ((n - isz) // 2, (n - isz) // 2))
             if aq < 40:
                 a = pic.getchannel("A").point(lambda v: v * aq // 40)
