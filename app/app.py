@@ -49,7 +49,7 @@ import render  # noqa: E402
 import userdata as ud  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "50"
+VERSION = "51"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -1726,6 +1726,26 @@ def _configure_hook(self, cnf=None, **kw):
 
 tk.Misc.configure = tk.Misc.config = _configure_hook
 
+_orig_deletecommand = tk.Misc.deletecommand
+
+
+def _safe_deletecommand(self, name):
+    """v50: ვიჯეტი თავისივე after()-ის შიგნით იშლება (რბილი გაქრობის ბოლოს) → Python 3.15-ის tkinter after-ის
+    დასრულებისას ბრძანებას უკვე წაშლილ ვიჯეტზე შლის და „'NoneType' object has no attribute 'remove'“ ვარდებოდა."""
+    if getattr(self, "_tclCommands", None) is None:
+        try:
+            self.tk.deletecommand(name)
+        except tk.TclError:
+            pass
+        return
+    try:
+        _orig_deletecommand(self, name)
+    except ValueError:
+        pass
+
+
+tk.Misc.deletecommand = _safe_deletecommand
+
 
 class Rounder:
     """Tk-ს მომრგვალებული ღილაკები/ველები არ აქვს. ამიტომ ყოველი ღილაკის, ველის, ჩამოსაშლელის და
@@ -2487,6 +2507,7 @@ class App(BaseTk):
             if nc is None:
                 return
             try:
+                nc._fade_tok = None              # მიმდინარე გაქრობა წყდება (სწრაფი ორმაგი დაჭერისას ღილაკი უხილავი რჩებოდა)
                 for it in (nc._ic_item, nc._tx_item):
                     tk.Canvas.itemconfigure(nc, it, state="normal")
                 nc.configure(state="normal")
@@ -2520,6 +2541,8 @@ class App(BaseTk):
         if nc is not None:
             def swap():
                 if getattr(screen, "_undo_btn", None) is not ring:
+                    if getattr(screen, "_undo_btn", None) is None:
+                        show_btn(instant=True)       # „დაბრუნება“ უკვე გაუქმდა — ღილაკი არ უნდა დარჩეს უხილავი
                     return
                 try:
                     nc.configure(state="disabled", disabledforeground=head_bg)
@@ -6499,6 +6522,9 @@ class UndoRing(tk.Canvas):
         self.tip.text = tip
         self._tick()
 
+    # v50: ტაიმერები — მთავარ ფანჯარაზე (self._root().after). ადრე self.after-ით: დასრულებისას რგოლი საკუთარ
+    # after-ში იშლებოდა და Tk-ს მისი ბრძანების წაშლა უკვე წაშლილ ვიჯეტზე უწევდა („NoneType … remove“ შეცდომა)
+
     def left(self):
         return max(0.0, self.secs - (time.perf_counter() - self.t0))
 
@@ -6551,7 +6577,7 @@ class UndoRing(tk.Canvas):
             self._a = a0 + (a1 - a0) * t * t * (3 - 2 * t)
             self._paint()
             if t < 1:
-                self.after(15, step)
+                self._root().after(15, step)
             elif done:
                 done()
         step()
@@ -6570,7 +6596,7 @@ class UndoRing(tk.Canvas):
             self._done = True
             self.on_expire()
             return
-        self.after(60, self._tick)
+        self._root().after(60, self._tick)
 
     def _undo(self):
         if not self._done:
