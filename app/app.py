@@ -49,7 +49,7 @@ import render  # noqa: E402
 import userdata as ud  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "51"
+VERSION = "52"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -1401,6 +1401,8 @@ class FindBar(tk.Frame):
             return [x["path"] for s in A.letter.slots for x in s.files]
         if screen is A.send:
             return [x["path"] for x in A.send.files]
+        if screen is getattr(A, "swap", None):
+            return [x["path"] for x in A.swap.files]
         return []
 
     def _walk(self, w):
@@ -2186,6 +2188,7 @@ class App(BaseTk):
         self._build_home()
         self.letter = LetterView(self)
         self.send = SendView(self)
+        self.swap = SwapView(self)
         self.round2 = Round2(self)
         self.findbar = FindBar(self)
         self._edit_bindings()
@@ -2792,8 +2795,8 @@ class App(BaseTk):
     def _build_home(self):
         """მთავარი ეკრანი (v46). ზემოთ — მუქი ზოლი: სათაური (მარცხნივ) და „მართვის პანელი“ (მარჯვნივ, სიმეტრიულად).
         ქვემოთ — ცენტრში ბადე: მარცხნივ, მთელ სიმაღლეზე, „დღეს“ (თარიღი, ვადების მთვლელები, უახლოესი ვადები,
-        „შეხსენებები“ წითელი რიცხვით); მარჯვნივ ზემოთ სექცია „კონფიგურაციის მოხსნა“ (სამი ფილა), ქვემოთ — „სხვა
-        დოკუმენტები“ (ახალი ფილები აქ დაემატება: HOME_MORE). ვიწრო ფანჯარაში „დღეს“ იმალება."""
+        „შეხსენებები“ წითელი რიცხვით); მარჯვნივ — განყოფილებები ერთმანეთის ქვეშ (HOME_SECTIONS): „კონფიგურაციის
+        მოხსნა“ (სამი ფილა), „მხარის ჩანაცვლება (სარგებლობა)“ (ორი ფილა + ცარიელი ადგილი). ვიწრო ფანჯარაში „დღეს“ იმალება."""
         self.home = h = tk.Frame(self, bg=BG)
         f = self.f
         head = tk.Frame(h, bg=NAVY); head.pack(fill="x")
@@ -2814,36 +2817,39 @@ class App(BaseTk):
         self.home_wrap = wrap
         self.ov_card = self._build_overview(wrap)
         self.ov_card.grid(row=0, column=0, rowspan=2, sticky="ns", padx=(0, 18))
-        sec, sb = self._home_section(wrap, "კონფიგურაციის მოხსნა", "sliders", NAVY)
-        sec.grid(row=0, column=1, sticky="nsew")
-        self.home_sec = sec
-        row = tk.Frame(sb, bg=CARD); row.pack(pady=(4, 2))
-        for key in ("letter", "order", "send"):
-            self._home_tile(row, key, self._screen_cmd(key)).pack(side="left", padx=6, pady=(0, 4))
-        low, lb = self._home_section(wrap, "სხვა დოკუმენტები", "files", "#5B7BA6")
-        low.grid(row=1, column=1, sticky="nsew", pady=(18, 0))
-        self.home_more = lb
-        mrow = tk.Frame(lb, bg=CARD); mrow.pack(pady=(4, 2))
-        more = [k for k in self.HOME_MORE if k in STAGES]
-        for key in more:
-            self._home_tile(mrow, key, self._screen_cmd(key)).pack(side="left", padx=6, pady=(0, 4))
-        # ცარიელი ადგილები (წყვეტილი ჩარჩო) — იგივე ზომით და ბადით, რაც ზედა ფილებს (სიმეტრია)
-        for _ in range(max(0, 3 - len(more))):
-            g = tk.Canvas(mrow, width=self.TILE_W + 9, height=104, bg=CARD, highlightthickness=0, bd=0)
-            g._no_round = True
-            g.pack(side="left", padx=6, pady=(0, 4))
-            self._paint_ghost(g)
+        # v52: განყოფილებები (HOME_SECTIONS) — თითოეულში 3 ადგილი; ცარიელი ადგილი — წყვეტილი ჩარჩო ფილის ზომით
+        # (ფილები სვეტებად ერთმანეთის ქვეშ დგას — სიმეტრია). ადრე მეორე სექცია „სხვა დოკუმენტები“ ცარიელი იყო.
+        for i, (title, icon, color, keys) in enumerate(self.HOME_SECTIONS):
+            sec, sb = self._home_section(wrap, title, icon, color)
+            sec.grid(row=i, column=1, sticky="nsew", pady=(18, 0) if i else 0)
+            if i == 0:
+                self.home_sec = sec
+            row = tk.Frame(sb, bg=CARD); row.pack(pady=(4, 2))
+            keys = [k for k in keys if k in STAGES]
+            for key in keys:
+                self._home_tile(row, key, self._screen_cmd(key)).pack(side="left", padx=6, pady=(0, 4))
+            for _ in range(max(0, 3 - len(keys))):
+                g = tk.Canvas(row, width=self.TILE_W + 9, height=self.TILE_H + 6 + 8, bg=CARD, highlightthickness=0, bd=0)
+                g._no_round = True
+                g.pack(side="left", padx=6, pady=(0, 4))
+                self._paint_ghost(g)
+        self.ov_card.grid(rowspan=len(self.HOME_SECTIONS))
         h.bind("<Configure>", lambda e: self._home_fit() if e.widget is h else None, add="+")
         self._ov_shown = True
         self.after(200, self.reminders_changed)
         self.after(60000, self._rem_minute)
 
-    HOME_MORE = ()                 # სხვა დოკუმენტების ფილები (STAGES-ის გასაღებები) — ქვედა სექციაში
+    # მთავარი ეკრანის განყოფილებები: (სათაური, ხატულა, ზოლის ფერი, ფილები — STAGES-ის გასაღებები). ახალი დოკუმენტი →
+    # STAGES + აქ შესაბამის განყოფილებაში (ან ახალი განყოფილება). ეკრანის ეტაპების ზოლი იმავე განყოფილების ფილებს აჩვენებს.
+    HOME_SECTIONS = (
+        ("კონფიგურაციის მოხსნა", "sliders", NAVY, ("letter", "order", "send")),
+        ("მხარის ჩანაცვლება (სარგებლობა)", "user", NAVY, ("swap", "swap_send")),
+    )
     TILE_W, TILE_H = 276, 262
 
     def _screen_cmd(self, key):
-        return {"letter": self.show_letter, "order": self.show_order, "send": self.show_send}.get(
-            key, getattr(self, "show_" + key, self.show_home))
+        return {"letter": self.show_letter, "order": self.show_order, "send": self.show_send,
+                "swap": self.show_swap, "swap_send": self.show_swap_send}.get(key, getattr(self, "show_" + key, self.show_home))
 
     def _home_section(self, parent, title, icon, color):
         """მთავარი ეკრანის სექცია: მომრგვალებული ბარათი, ზემოთ ფერადი ზოლი, სათაური ხატულით (რბილ კვადრატში)."""
@@ -2902,7 +2908,7 @@ class App(BaseTk):
             d.rectangle([(x1 - 2) * S, (y + dash) * S, (x1 + 1) * S, (y + dash + gap) * S], fill="#F7F9FC")
             d.rectangle([(x0 - 2) * S, (y + dash) * S, (x0 - 0.5) * S, (y + dash + gap) * S], fill=CARD)
             d.rectangle([(x1 + 0.5) * S, (y + dash) * S, (x1 + 2) * S, (y + dash + gap) * S], fill=CARD)
-        cx, cy, cr = (x0 + x1) / 2, y0 + 34, 17
+        cx, cy, cr = (x0 + x1) / 2, (y0 + 34 if h < 150 else (y0 + y1) / 2 - 14), 17
         d.ellipse([(cx - cr) * S, (cy - cr) * S, (cx + cr) * S, (cy + cr) * S], fill="#E6EEFB")
         pic = pic.resize((w, h), Image.LANCZOS)
         buf = io.BytesIO(); pic.save(buf, "PNG")
@@ -3132,6 +3138,13 @@ class App(BaseTk):
     # ------------------------------------------------------------ ეტაპების ზოლი (ფილების მცირე ვერსია)
     NAV_ORDER = ("letter", "order", "send")
 
+    def _nav_keys(self, key):
+        """ეტაპების ზოლში — იმ განყოფილების ფილები, რომელსაც ეკრანი ეკუთვნის."""
+        for _t, _i, _c, keys in self.HOME_SECTIONS:
+            if key in keys:
+                return keys
+        return self.NAV_ORDER
+
     def _stage_nav(self, parent, key, after):
         """ეტაპების მენიუ: სამი ეტაპის მცირე ფილა (იგივე ვიზუალი, რაც მთავარ ეკრანზე — ფერადი ზოლი
         ზემოთ, ხატულა, ფერადი სათაური, ნაცრისფერი განმარტება). მიმდინარე ეტაპი — მთლიანად თავის ფერში.
@@ -3140,8 +3153,7 @@ class App(BaseTk):
         f = self.f
         band = tk.Frame(parent, bg=NAV_BAND); band.pack(fill="x", after=after)
         row = tk.Frame(band, bg=NAV_BAND); row.pack(padx=12, pady=(2, 6), anchor="w")
-        cmds = {"letter": self.show_letter, "order": self.show_order, "send": self.show_send}
-        for k in self.NAV_ORDER:
+        for k in self._nav_keys(key):
             icon, title, topic, _addr, color = STAGES[k]
             cur = k == key
 
@@ -3155,7 +3167,7 @@ class App(BaseTk):
                 tk.Label(tx, text=title, bg=bg, fg="white" if cur else color,
                          font=(f["base"][0], f["base"][1], "bold"), anchor="w").pack(anchor="w", pady=(2, 0))
                 tk.Label(tx, text=topic, bg=bg, fg="#F1F4FA" if cur else MUTED, font=f["tiny"], anchor="w").pack(anchor="w")
-            holder = self._lift_tile(row, 350, 52, build, color, None if cur else cmds[k], bg=NAV_BAND, lift=3,
+            holder = self._lift_tile(row, 350, 52, build, color, None if cur else self._screen_cmd(k), bg=NAV_BAND, lift=3,
                                      selected=cur)
             holder.pack(side="left", padx=(0, 6))
         return band
@@ -3320,7 +3332,7 @@ class App(BaseTk):
     FADE_MS = 200                        # ძველი ეკრანის „ფოტოს“ გაქრობის ხანგრძლივობა
 
     def _screens(self):
-        return (self.home, self.letter, self.order_root, self.send)
+        return (self.home, self.letter, self.order_root, self.send, self.swap)
 
     def _show(self, frame):
         """ეკრანის გადართვა.
@@ -3442,6 +3454,15 @@ class App(BaseTk):
     def show_send(self):
         self._show(self.send)
 
+    def show_swap(self):
+        self._show(self.swap)
+
+    def show_swap_send(self):
+        """მეორე ფილა (ბრძანების გაგზავნა — მხარის ჩანაცვლება) — ეკრანი შემდეგ ვერსიაში დაემატება."""
+        messagebox.showinfo("კორესპონდენცია — ბრძანების გაგზავნა",
+                            "ეს ეკრანი მომდევნო განახლებაში დაემატება.\n\n"
+                            "ამჟამად მზადაა „ბრძანება — მხარის ჩანაცვლების თაობაზე“.")
+
     def template_menu(self, mb, keys):
         menu = PopMenu(mb)
         for k in keys:
@@ -3468,7 +3489,8 @@ class App(BaseTk):
 
     def _lexicon_changed(self):
         """ლექსიკონი შეიცვალა — პირების ცოცხალი გადახედვა მაშინვე ახლდება (მისამართი — შემდეგ დამუშავებაზე)."""
-        for fn in (getattr(self, "_preview", None), getattr(self.send, "_preview", None) if hasattr(self, "send") else None):
+        for fn in (getattr(self, "_preview", None), getattr(self.send, "_preview", None) if hasattr(self, "send") else None,
+                   getattr(self.swap, "_preview", None) if hasattr(self, "swap") else None):
             try:
                 if fn:
                     fn()
@@ -4266,6 +4288,9 @@ STAGES = {
                LETTER_COLOR),
     "order": ("📄", "ბრძანება", "კონფიგურაციის მოხსნის თაობაზე", None, BLUE),
     "send": ("✉", "კორესპონდენცია", "ბრძანების გაგზავნა", ("👤", "განმცხადებელი"), SEND_COLOR),
+    # მხარის ჩანაცვლება (სარგებლობა) — იგივე ხატულები და ფერები, რაც კონფიგურაციის მოხსნის შესაბამის ფილებს
+    "swap": ("📄", "ბრძანება", "მხარის ჩანაცვლების თაობაზე", None, BLUE),
+    "swap_send": ("✉", "კორესპონდენცია", "ბრძანების გაგზავნა", ("👤", "განმცხადებელი"), SEND_COLOR),
 }
 
 
@@ -6276,8 +6301,8 @@ class HolidaysDialog(ModernWindow):
 class ControlPanel(ModernWindow):
     """ყველაფერი, რაც ფილების შიგნით კეთდება (შაბლონები, ლექსიკონი, უქმე დღეები, ხელმოწერის მოლოდინი) —
     ერთ ადგილას, მთავარი ეკრანიდან."""
-    TPL_COLOR = {"order": BLUE, "letter1": "#7A4FD6", "letterN": "#7A4FD6", "send": "#C2417A"}
-    TPL_ORDER = ("letter1", "letterN", "order", "send")
+    TPL_COLOR = {"order": BLUE, "letter1": "#7A4FD6", "letterN": "#7A4FD6", "send": "#C2417A", "swap": BLUE}
+    TPL_ORDER = ("letter1", "letterN", "order", "send", "swap")
 
     def __init__(self, app, anchor):
         super().__init__(app, "მართვის პანელი", "sliders", BLUE, width=560, anchor=anchor, align="right",
@@ -8448,6 +8473,450 @@ class SendView(tk.Frame):
                         return os.path.join(base, e)
             return odir
         return self.app.settings.get("send_out_dir") or os.path.join(os.path.expanduser("~"), "Documents")
+
+
+SWAP_COLOR = BLUE
+SWAP_GROUPS = {   # key: (სათაური, ფერი, [(ველი, წარწერა)])
+    "contract": ("ხელშეკრულება", "#2E6BD9", [
+        ("contract_date", "ხელშეკრულების (ბრძანების) თარიღი"),
+        ("contract_num", "ხელშეკრულების (ბრძანების) ნომერი"),
+        ("role", "მხარის სტატუსი  (მოიჯარედ…)")]),
+    "app": ("განცხადება", "#7A4FD6", [
+        ("cover_date", "განცხადების თარიღი"),
+        ("qn", "განცხადების ნომერი  (QN… ან …-61)")]),
+    "property": ("ქონება", "#0E9F8E", [
+        ("code", "საკადასტრო კოდი"),
+        ("address", "მისამართი  (ბრძანებაში ჩასაწერი ფორმით)")]),
+    "cur": ("ამჟამინდელი მოსარგებლე", "#D9822B", [
+        ("cur_name", "სახელი, გვარი / დასახელება"),
+        ("cur_id", "პირადი ნომერი / საიდენტიფიკაციო კოდი")]),
+    "new": ("მომავალი მოსარგებლე", "#1E7A45", [
+        ("new_name", "სახელი, გვარი / დასახელება"),
+        ("new_id", "პირადი ნომერი / საიდენტიფიკაციო კოდი")]),
+}
+
+
+class SwapView(tk.Frame):
+    """ბრძანება — მხარის ჩანაცვლება (სარგებლობა): მოიჯარის (მოსარგებლის) შეცვლა ხელშეკრულებაში.
+    წყაროები: ამონაწერი, განცხადების თავფურცელი (+ ხელნაწერი ფორმა), სკანირებული ხელშეკრულება (ადასტურებს).
+    აგებულება — SendView-ს ნიმუშით (ერთი ობიექტი, ველები ბარათებში, სტატუსის ნიშნები)."""
+
+    def __init__(self, app):
+        super().__init__(app, bg=BG)
+        self.app = A = app
+        self.q = queue.Queue()
+        self.files, self.result, self.extra = [], None, {}
+        self.gen, self._after, self._busy = 0, None, 0
+        self._filling = False
+        f = A.f
+        # ---------- header
+        head = tk.Frame(self, bg=NAVY); head.pack(fill="x")
+        A._btn(head, "⌂  მთავარი", A.show_home, bg="#2C4D78", active="#36598A", padx=12, pady=6).pack(side="left", padx=(14, 0), pady=12)
+        A._stage_head(head, "swap")
+        self._nc_btn = A._btn(head, "ახალი ქეისი", self.new_case, bg="#2C4D78", active="#36598A", padx=12, pady=6, icon="reset")
+        self._nc_btn.pack(side="right", padx=(6, 18), pady=12)
+        mb = A._menubtn(head, "ბრძანების შაბლონი  ▾", padx=12, pady=6, icon="template")
+        A.template_menu(mb, ["swap"]); mb.pack(side="right", pady=12)
+        # ---------- bottom
+        bot = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER); bot.pack(side="bottom", fill="x")
+        self.status = A._status_label(bot, "")
+        A._btn(bot, "ბრძანების შექმნა", self.generate, bg=GREEN, active=GREEN_D, font=f["btn"], padx=26, pady=10).pack(side="right", padx=16, pady=10)
+        # ---------- body
+        body = tk.Frame(self, bg=BG); body.pack(fill="both", expand=True, padx=14, pady=12)
+        left = tk.Frame(body, bg=BG, width=350); left.pack(side="left", fill="y"); left.pack_propagate(False)
+        c, b, _ = A._card(left, "დოკუმენტები", SWAP_COLOR); c.pack(fill="both", expand=True)
+        self.drop = tk.Label(b, text=drop_text("ამონაწერი, თავფურცელი, ხელშეკრულება"),
+                             bg="#EAF1FD", fg=SWAP_COLOR, font=f["base"], cursor="hand2", wraplength=290,
+                             highlightthickness=2, highlightbackground="#9DBCF0", pady=16)
+        self.drop.pack(fill="x", pady=(6, 8))
+        self.drop.bind("<Button-1>", lambda e: self.pick())
+        self.flist = tk.Frame(b, bg=CARD); self.flist.pack(fill="both", expand=True)
+        self.docs_foot = DocsFooter(b, A, lambda: [x["path"] for x in self.files], SWAP_COLOR)
+        self.docs_foot.pack(fill="x")
+        if TkinterDnD:
+            for w in (self.drop, self.flist, left):
+                try:
+                    w.drop_target_register(DND_FILES); w.dnd_bind("<<Drop>>", lambda ev: self.add(A.tk.splitlist(ev.data)))
+                except Exception:
+                    pass
+        self.state = tk.Label(b, text="", bg=CARD, fg=MUTED, font=f["small"], anchor="w")   # (არ ჩანს — როგორც სხვა ეკრანებზე)
+
+        right = tk.Frame(body, bg=BG); right.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        self.canvas = cv = ScrollArea(right, BG); cv.pack(fill="both", expand=True)
+        A.scrollables.append(cv)
+        F = cv.inner
+        F.columnconfigure(0, weight=1, uniform="w"); F.columnconfigure(1, weight=1, uniform="w")
+        self.banner = A._banner(right, cv)
+        self.vars, self.entries, self.chips, self.tips = {}, {}, {}, {}
+        g = self._group(F, "contract"); g.grid(row=1, column=0, sticky="nsew", padx=(0, 5), pady=(0, 10))
+        g = self._group(F, "app"); g.grid(row=1, column=1, sticky="nsew", padx=(5, 0), pady=(0, 10))
+        g = self._group(F, "property"); g.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(0, 10))
+        g = self._group(F, "cur"); g.grid(row=3, column=0, sticky="nsew", padx=(0, 5), pady=(0, 10))
+        g = self._group(F, "new"); g.grid(row=3, column=1, sticky="nsew", padx=(5, 0), pady=(0, 10))
+        c, b, _ = A._card(F, "ბრძანების ტექსტი", NAVY)
+        c.grid(row=4, column=0, columnspan=2, sticky="we", pady=(0, 10))
+        self.preview = tk.Label(b, text="", bg="#F2F6FD", fg=NAVY, wraplength=900, justify="left", anchor="w",
+                                font=f["base"], padx=10, pady=8)
+        self.preview.pack(fill="x", pady=(6, 0))
+        # გადახვევის არის სიგანეს მიჰყვება (ვიწრო ეკრანზე ტექსტი არ იჭრება)
+        b.bind("<Configure>", lambda e: self.preview.configure(wraplength=max(300, e.width - 24)), add="+")
+        self.clear_fields()
+        self.after(150, self._poll)
+
+    def _group(self, parent, key):
+        A, f = self.app, self.app.f
+        title, color, fields = SWAP_GROUPS[key]
+        c, b, _ = A._card(parent, title, color)
+        for k, label in fields:
+            tk.Label(b, text=label, bg=CARD, fg=MUTED, font=f["small"]).pack(anchor="w", pady=(8, 1))
+            row = tk.Frame(b, bg=CARD); row.pack(fill="x")
+            v = tk.StringVar()
+            if k == "role":
+                e = ttk.Combobox(row, textvariable=v, width=FIELD_W, font=f["entry"], style="empty.TCombobox",
+                                 values=list(dict.fromkeys(engine.USE_ROLES.values())))
+            else:
+                e = tk.Entry(row, textvariable=v, width=FIELD_W, font=f["entry"], relief="flat", bd=0,
+                             highlightthickness=1, highlightbackground=BORDER, highlightcolor=BLUE, fg=TEXT)
+            chip = tk.Label(row, text="", font=f["smallb"], padx=7, pady=2, bg=CARD)
+            if k == "address":                       # გრძელი ტექსტი — მთელ სიგანეზე; ლექსიკონის ხატულა სტატუსის მარჯვნივ
+                A._lex_slot(row, self)
+                chip.pack(side="right")
+                e.pack(side="left", ipady=4, padx=(0, 8), fill="x", expand=True)
+            else:
+                e.pack(side="left", ipady=4, padx=(0, 8))
+                chip.pack(side="left")
+            self.tips[k] = Tooltip(chip)
+            v.trace_add("write", lambda *a, kk=k: self._edited(kk))
+            A.hist[str(v)] = History(v)
+            self.vars[k], self.entries[k], self.chips[k] = v, e, chip
+            if k == "address":
+                v.trace_add("write", lambda *a: A._lex_soon(self))
+                e.bind("<FocusOut>", lambda ev: A._lex_check(self), add="+")
+        if key == "app":
+            tk.Label(b, text="სხვა განცხადებები  (თარიღი ; ნომერი — თითო ხაზზე)", bg=CARD, fg=MUTED,
+                     font=f["small"]).pack(anchor="w", pady=(10, 1))
+            self.more = tk.Text(b, height=2, width=34, font=f["entry"], relief="flat", highlightthickness=1, padx=6, pady=4,
+                                highlightbackground=BORDER, highlightcolor=BLUE, undo=True, wrap="none")
+            self.more.pack(anchor="w")
+            self.more.bind("<<Modified>>", self._more_mod)
+        return c
+
+    # ---------------------------------------------------------------- infra (SendView-ს მსგავსად)
+    def run(self, job, priority=1):
+        self._busy += 1
+        def wrap():
+            try:
+                job(self.q.put)
+            except Exception:
+                log_error(traceback.format_exc())
+            finally:
+                self.q.put(lambda: setattr(self, "_busy", self._busy - 1))
+        self.app.worker.submit(wrap, priority)
+
+    def _poll(self):
+        try:
+            while True:
+                self.q.get_nowait()()
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+    # ---------------------------------------------------------------- ფაილები
+    def pick(self):
+        A = self.app
+        init = A.settings.get("last_in") or os.path.expanduser("~")
+        paths = filedialog.askopenfilenames(title="ამონაწერი, თავფურცელი, ხელშეკრულება", initialdir=init,
+                                            filetypes=[("PDF / DjVu", "*.pdf *.PDF *.djvu *.DJVU *.djv"), ("ყველა ფაილი", "*.*")])
+        if paths:
+            A.settings["last_in"] = os.path.dirname(paths[0]); ud.save_settings(A.settings)
+            self.add(paths)
+
+    def add(self, paths):
+        have = {path_key(x["path"]) for x in self.files}
+        new = []
+        for p in expand_paths(paths):
+            if path_key(p) not in have:
+                have.add(path_key(p)); new.append(p)
+        for p in new:
+            self._row(p, "pending")
+            def job(put, p=p):
+                try:
+                    k = engine.classify_path(p)
+                except Exception:
+                    k = "other"
+                put(lambda: self._kind_ready(p, k))
+            self.run(job, priority=0)
+
+    def _row(self, p, k):
+        A = self.app
+        row = tk.Frame(self.flist, bg=CARD); row.pack(fill="x", pady=2)
+        rec = {"path": p, "kind": k, "row": row}
+        A._reg_row(p, row)
+        badge = A._menubtn(row, "", font=A.f["tiny"], width=13, padx=6, pady=3)
+        m = PopMenu(badge)
+        for kk, nm in engine.KINDS.items():
+            m.add_command(label=nm, command=lambda r=rec, kk=kk: self._set_kind(r, kk, reprocess=True),
+                          icon="dot", color=KIND_COLOR.get(kk, MUTED))
+        badge.configure(menu=m); badge.pack(side="left"); rec["badge"] = badge
+        name = os.path.basename(p)
+        lbl = tk.Label(row, text=" " + (name if len(name) <= 24 else name[:22] + "…"), bg=CARD, fg=TEXT, font=A.f["small"], anchor="w")
+        lbl.pack(side="left", fill="x", expand=True); Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
+        for w_ in (row, lbl):
+            w_.bind("<Double-Button-1>", lambda e, pp=p: open_file(pp))
+        x = tk.Label(row, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=A.f["base"])
+        x.pack(side="right"); x.bind("<Button-1>", lambda e, r=rec: self._remove(r))
+        self.files.append(rec)
+        self._set_kind(rec, k)
+        A.update_idletasks()
+
+    def _kind_ready(self, p, k):
+        for rec in self.files:
+            if rec["path"] == p and rec["kind"] == "pending":
+                self._set_kind(rec, k)
+        self.schedule()
+
+    def _set_kind(self, rec, k, reprocess=False):
+        rec["kind"] = k
+        rec["badge"].configure(text=SHORT_KIND[k] + " ▾", bg=KIND_COLOR[k], activebackground=KIND_COLOR[k])
+        if reprocess:
+            self.schedule()
+
+    def _remove(self, rec):
+        rec["row"].destroy()
+        self.files = [x for x in self.files if x is not rec]
+        self.schedule()
+
+    def new_case(self):
+        snap = {"files": [(x["path"], x["kind"]) for x in self.files],
+                "manual": {k: v.get() for k, v in self.vars.items() if self.chips[k].cget("text") == "✎ ხელით"},
+                "more": self.more.get("1.0", "end").strip() if getattr(self, "_more_manual", False) else None}
+        self.app._smooth_clear(self, lambda: (self._new_case(), self.app._offer_undo(self, snap)))
+
+    def _restore_case(self, snap):
+        self._new_case()
+        self._restore_manual = dict(snap["manual"])
+        if snap["more"] is not None:
+            self._restore_more = snap["more"]
+        for p, k in snap["files"]:
+            self._row(p, k)
+        self.schedule(150)
+
+    def _new_case(self):
+        self.gen += 1
+        if self._after:
+            self.app.after_cancel(self._after); self._after = None
+        for rec in self.files:
+            rec["row"].destroy()
+        self.files, self.result, self.extra = [], None, {}
+        self.clear_fields()
+
+    # ---------------------------------------------------------------- დამუშავება
+    def schedule(self, delay=900):
+        if self._after:
+            self.app.after_cancel(self._after)
+        self.gen += 1
+        self._after = None
+        if any(x["kind"] == "pending" for x in self.files):
+            return
+        self._after = self.app.after(delay, self.process)
+
+    def process(self):
+        self._after = None
+        if not self.files:
+            self.result = None; self.extra = {}; self.clear_fields(); return
+        gen = self.gen
+        paths = [x["path"] for x in self.files]
+        kinds = {x["path"]: x["kind"] for x in self.files}
+
+        def job(put):
+            if gen != self.gen:
+                return
+            try:
+                fld, extra = engine.process_swap(paths, kinds, log=lambda m: None)
+                put(lambda: self.fill(fld, extra) if gen == self.gen else None)
+            except Exception:
+                tb = traceback.format_exc(); log_error(tb)
+                put(lambda: messagebox.showerror("შეცდომა", tb[-800:]))
+        self.run(job)
+
+    def clear_fields(self):
+        self._filling = True
+        for k, v in self.vars.items():
+            v.set(""); self._status(k, "empty", "")
+        self.more.delete("1.0", "end"); self.more.edit_modified(False)
+        self._more_manual = False
+        self._filling = False
+        self._auto_addr = ""
+        for v in self.vars.values():
+            self.app.hist[str(v)].reset()
+        self.banner.hide()
+        self.app._lex_hide(self)
+        self._preview()
+
+    def fill(self, fld, extra):
+        self.result, self.extra = fld, extra
+        manual = {k: v.get() for k, v in self.vars.items() if self.chips[k].cget("text") == "✎ ხელით"}
+        manual.update(self.__dict__.pop("_restore_manual", None) or {})   # „დაბრუნება“ (ახალი ქეისის გაუქმება)
+        more_manual = self.more.get("1.0", "end").strip() if getattr(self, "_more_manual", False) else None
+        if more_manual is None:
+            more_manual = self.__dict__.pop("_restore_more", None)
+        self._filling = True
+        for k in self.vars:
+            fv = fld[k]
+            val = fv.best() or ""
+            # სახელები fix_symbols-ზე არ გადის (იურიდიული პირის დასახელებაში „N“ არ უნდა შეიცვალოს)
+            self.vars[k].set(val if k in ("cur_name", "new_name") else fix_symbols(val))
+            tip = "\n".join(f"{s}:  {v}" for v, s in fv.cands) or "ვერცერთ დოკუმენტში ვერ მოიძებნა"
+            self._status(k, fv.status(), tip, len(fv.cands))
+        self._auto_addr = self.vars["address"].get()          # (ლექსიკონი: ხელით შესწორების ამოცნობა)
+        self.more.delete("1.0", "end")
+        self.more.insert("1.0", "\n".join(f"{d} ; {q}" for d, q in extra.get("apps", [])[1:]))
+        self.more.edit_modified(False)
+        self._filling = False
+        for k, val in manual.items():                      # ხელით შეცვლილი ველი არ იკარგება
+            self._filling = True; self.vars[k].set(val); self._filling = False
+            self._status(k, "manual", "შეცვლილია ხელით (ხელახალი დამუშავებისას შენარჩუნდა)")
+        if more_manual is not None:
+            self.more.delete("1.0", "end"); self.more.insert("1.0", more_manual); self.more.edit_modified(False)
+            self._more_manual = True
+        for v in self.vars.values():
+            self.app.hist[str(v)].reset()
+        w = extra.get("warnings", [])
+        if w:
+            self.banner.show("⚠  " + "\n⚠  ".join(w))
+        else:
+            self.banner.hide()
+        self._preview()
+
+    def _status(self, k, st, tip, n=0):
+        txt = {"ok": f"✔ {n} წყარო", "single": "⚠ 1 წყარო", "conflict": "⚠ განსხვავება",
+               "missing": "✖ შეავსეთ", "manual": "✎ ხელით", "empty": ""}[st]
+        status_anim(self.entries[k], self.chips[k], st, txt)
+        self.tips[k].text = tip
+
+    def _edited(self, k):
+        if not self._filling:
+            self._status(k, "manual", "შეცვლილია ხელით")
+        self._preview()
+
+    def _more_mod(self, _e=None):
+        if self.more.edit_modified():
+            if not self._filling:
+                self._more_manual = True
+            self.more.edit_modified(False)
+            self._preview()
+
+    # ---------------------------------------------------------------- მნიშვნელობები / გადახედვა
+    def apps(self):
+        """[(თარიღი, ნომერი)] — პირველი ძირითადი ველებიდან, დანარჩენი „სხვა განცხადებებიდან“ (SendView.apps-ის ფორმატი)."""
+        return SendView.apps(self)
+
+    def values(self):
+        v = {k: var.get().strip() for k, var in self.vars.items()}
+        v["apps"] = self.apps()
+        return v
+
+    def _preview(self):
+        try:
+            c = render.build_swap_context(self.values())
+        except Exception:
+            return
+        dots = lambda x: x or "…"
+        others = c["სხვა_განცხადებები"]
+        apps = f"{dots(c['განცხადების_თარიღი'])} №{dots(c['განცხადების_ნომერი'])}"
+        for i, g in enumerate(others):
+            apps += (" და " if i == len(others) - 1 else ", ") + f"{g['თარიღი']} №{g['ნომერი']}"
+        word = "განცხადებების" if others else "განცხადების"
+        cur, new = dots(c["ამჟამინდელი_მოსარგებლე"]), dots(c["მომავალი_მოსარგებლე"])
+        self.preview.configure(text=(
+            f"{dots(c['მისამართი'])} არსებულ მიწის ნაკვეთზე (ს.კ.: {dots(c['საკადასტრო_კოდი'])}) … "
+            f"{dots(c['ხელშეკრულების_თარიღი'])} №{dots(c['ხელშეკრულების_ნომერი'])} ბრძანებით (ხელშეკრულებით) წარმოშობილ "
+            f"სახელშეკრულებო ურთიერთობაში {dots(c['მხარის_სტატუსი'])} {cur} ნაცვლად, {new} განსაზღვრის თაობაზე\n\n"
+            f"…ასევე, {cur} და {new} {apps} {word} გათვალისწინებით,\n\n"
+            f"1. … ნაცვლად განისაზღვროს {dots(c['მომავალი_მოსარგებლე_სახ'])} …\n"
+            f"3. დაევალოს {dots(c['მომავალი_მოსარგებლე_მიც'])} წინამდებარე ბრძანების … რეგისტრაცია."))
+
+    # ---------------------------------------------------------------- შექმნა
+    def validate(self, v):
+        probs = []
+        cd = parse_date(v["contract_date"])
+        if not cd:
+            probs.append("ხელშეკრულების თარიღი ცარიელია ან არასწორია")
+        if not render.num(v["contract_num"]):
+            probs.append("ხელშეკრულების ნომერი ცარიელია")
+        if not v["role"]:
+            probs.append("მხარის სტატუსი (მოიჯარედ…) ცარიელია")
+        if not CAD_RE_FULL.fullmatch(render.num(v["code"])):
+            probs.append("საკადასტრო კოდი ცარიელია ან უჩვეულო ფორმატისაა")
+        if not v["address"]:
+            probs.append("მისამართი ცარიელია")
+        for who, nk, ik in (("ამჟამინდელი", "cur_name", "cur_id"), ("მომავალი", "new_name", "new_id")):
+            if not v[nk]:
+                probs.append(f"{who} მოსარგებლის სახელი ცარიელია")
+            if len(re.sub(r"\D", "", v[ik])) not in (9, 11) or re.sub(r"\D", "", v[ik]) != v[ik].replace(" ", ""):
+                probs.append(f"{who} მოსარგებლის პირადი ნომერი / საიდენტიფიკაციო კოდი უნდა იყოს 11 ან 9 ციფრი")
+        if v["cur_id"] and v["cur_id"] == v["new_id"]:
+            probs.append("ამჟამინდელი და მომავალი მოსარგებლე ერთი და იგივე პირია — გადაამოწმეთ")
+        for i, (d, q) in enumerate(v["apps"], 1):
+            nm = "განცხადების" if i == 1 else f"{i}-ე განცხადების"
+            dd = parse_date(d)
+            if not dd:
+                probs.append(f"{nm} თარიღი ცარიელია ან არასწორია")
+            elif cd and dd < cd:
+                probs.append(f"{nm} თარიღი ხელშეკრულების თარიღზე ადრეა — გადაამოწმეთ")
+            qq = render.num(q).replace(" ", "")
+            if not qq or engine.app_num(qq) != qq:
+                probs.append(f"{nm} ნომერი ცარიელია ან უჩვეულო ფორმატისაა (მოსალოდნელია QN… ან …-61)")
+        return probs
+
+    def generate(self):
+        if self._busy or self._after or any(x["kind"] == "pending" for x in self.files):
+            messagebox.showinfo("ბრძანება", "დოკუმენტები ჯერ კიდევ მუშავდება — მოიცადეთ რამდენიმე წამი.")
+            return
+        v = self.values()
+        probs = self.validate(v)
+        if probs and not messagebox.askyesno("გადაამოწმეთ", "ყურადღება:\n\n• " + "\n• ".join(probs) + "\n\nმაინც შევქმნა ბრძანება?"):
+            return
+        safe = re.sub(r'[\\/:*?"<>|]', "_", f"ბრძანება - მხარის ჩანაცვლება - {render.num(v['code']) or 'ს.კ'}")
+        path = filedialog.asksaveasfilename(title="ბრძანების შენახვა", initialdir=self._out_dir(), initialfile=safe + ".docx",
+                                            defaultextension=".docx", filetypes=[("Word", "*.docx")])
+        if not path:
+            return
+        A = self.app
+        A.settings["swap_out_dir"] = os.path.dirname(path); ud.save_settings(A.settings)
+        try:
+            render.render_swap(ud.user_tpl("swap"), path, v)
+        except render.TemplateError as e:
+            messagebox.showerror("შაბლონის შეცდომა", "შაბლონში {{ }} ან {% %} ჩანაწერი დაზიანებულია.\n\n"
+                                 f"დეტალები: {e}\n\nგაასწორეთ შაბლონი ან აღადგინეთ საწყისი.")
+            return
+        except PermissionError:
+            messagebox.showerror("შეცდომა", "ფაილი ვერ შეინახა — შესაძლოა Word-ში უკვე ღიაა. დახურეთ და სცადეთ თავიდან.")
+            return
+        except Exception:
+            messagebox.showerror("შეცდომა", traceback.format_exc()[-800:])
+            return
+        self.status.configure(text="✔ შენახულია: " + path)
+        ud.open_path(path)
+
+    def _out_dir(self):
+        """ქეისის საქაღალდე (ამონაწერის/თავფურცლის): თუ მასში ან ზემოთ არის „4. …“/„ბრძანებ…“ ქვესაქაღალდე — ის."""
+        src = next((x["path"] for k in ("extract", "cover", "contract") for x in self.files if x["kind"] == k), None)
+        if src:
+            sdir = os.path.dirname(src); parent = os.path.dirname(sdir)
+            for base in (sdir, parent):
+                try:
+                    subs = sorted(e for e in os.listdir(base) if os.path.isdir(os.path.join(base, e)))
+                except Exception:
+                    continue
+                for e in subs:
+                    if "ბრძანებ" in e or re.match(r"^\s*4\s*[.)\-_ ]", e):
+                        return os.path.join(base, e)
+            return sdir
+        return self.app.settings.get("swap_out_dir") or os.path.join(os.path.expanduser("~"), "Documents")
+
+
+CAD_RE_FULL = re.compile(engine.CAD)
 
 
 def main():

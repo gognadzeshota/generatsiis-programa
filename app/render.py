@@ -170,6 +170,65 @@ def send_text(template_path, values):
     return "\n".join(p for p in paras if p)
 
 
+# ---------------------------------------------------------------- ბრძანება: მხარის ჩანაცვლება (სარგებლობა)
+def person_case(name, pid, case="gen"):
+    """„იანა პოტაპოვას (პ.ნ.: 01008004946)“ — case: gen (ნათესაობითი), nom (სახელობითი), dat (მიცემითი)."""
+    from georgian import dative_name
+    name = re.sub(r"\s+", " ", (name or "").strip())
+    pid = re.sub(r"\D", "", pid or "")
+    if not name:
+        return ""
+    if case == "gen":
+        s = genitive_name(name)
+    elif case == "dat":
+        s = dative_name(name)
+    else:
+        from georgian import is_org, org_quote
+        s = org_quote(name) if is_org(name) else name
+    return f"{s} ({id_label(pid)}: {pid})" if pid else s
+
+
+def swap_address(a):
+    """„ქ. თბილისში, …“ → „ქალაქ თბილისში, …“ (ბრძანებაში ქალაქი სრულად იწერება — როგორც ნიმუშში)."""
+    a = (a or "").strip()
+    return re.sub(r"^ქ\.\s*თბილისში\s*,", "ქალაქ თბილისში,", a)
+
+
+def build_swap_context(v):
+    """v: {contract_date, contract_num, address, code, role („მოიჯარედ“), cur_name, cur_id, new_name, new_id,
+           apps: [(თარიღი, ნომერი)] — პირველი ძირითადია}"""
+    apps = [(d, q) for d, q in v.get("apps", []) if (d or q)]
+    first = apps[0] if apps else ("", "")
+    item = lambda d, q: {"თარიღი": fix_symbols(date_long(parse_date(d))), "ნომერი": fix_symbols(num(q))}
+    return {
+        "მისამართი": fix_symbols(swap_address(v.get("address"))),
+        "საკადასტრო_კოდი": fix_symbols(num(v.get("code"))),
+        "ხელშეკრულების_თარიღი": fix_symbols(date_long(parse_date(v.get("contract_date")))),
+        "ხელშეკრულების_ნომერი": fix_symbols(num(v.get("contract_num"))),
+        "მხარის_სტატუსი": (v.get("role") or "").strip(),
+        # პირები fix_symbols-ზე არ გადის (სახელში „N“/ბრჭყალები არ შეიცვალოს) — პ.ნ./ს.ნ. აქვე სწორად იწერება
+        "ამჟამინდელი_მოსარგებლე": person_case(v.get("cur_name"), v.get("cur_id"), "gen"),
+        "მომავალი_მოსარგებლე": person_case(v.get("new_name"), v.get("new_id"), "gen"),
+        "მომავალი_მოსარგებლე_სახ": person_case(v.get("new_name"), v.get("new_id"), "nom"),
+        "მომავალი_მოსარგებლე_მიც": person_case(v.get("new_name"), v.get("new_id"), "dat"),
+        "განცხადების_თარიღი": item(*first)["თარიღი"],
+        "განცხადების_ნომერი": item(*first)["ნომერი"],
+        "სხვა_განცხადებები": [item(d, q) for d, q in apps[1:]],
+    }
+
+
+def render_swap(template_path, out_path, values):
+    ctx = build_swap_context(values)
+    try:
+        tpl = DocxTemplate(template_path)
+        tpl.render(ctx, autoescape=True)
+    except Exception as e:
+        raise TemplateError(str(e)) from e
+    tpl.save(out_path)
+    _safe_bold(out_path)
+    return out_path
+
+
 def _safe_bold(path):
     """მუქი შრიფტი დამატებითი შეხებაა: თუ რამე ვერ გამოვიდა, დოკუმენტი მაინც შენახულია —
     შეცდომის ფანჯარა არ უნდა ამოვარდეს (ადრე ამოვარდებოდა, თუმცა ფაილი უკვე შექმნილი იყო)."""

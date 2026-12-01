@@ -296,6 +296,10 @@ def _classify_text(s):
         return "poa"
     if "აუქციონ" in s or "ოქმი(ადმინისტრაციულიდაპირება)" in s or "საკუთრებისდამადასტურებელიმონმობა" in _kw(s):
         return "contract"
+    # სარგებლობის (იჯარის, უზუფრუქტის…) ბრძანება/ხელშეკრულება — „მხარის ჩანაცვლების“ ქეისი. ადრე „სხვად“ ითვლებოდა
+    if (re.search(r"იჯარ|უზუფრუქტ|ქირავნობ|თხოვებ|სარგებლობისუფლებით", s) and "ვბრძანებ" in s) or \
+            re.search(r"(?:იჯარის|უზუფრუქტის|ქირავნობის|თხოვების)ხელშეკრულება", s[:600]):
+        return "contract"
     return "other"
 
 
@@ -567,6 +571,247 @@ def process_send(paths, kinds=None, log=print):
         extra["warnings"].append("ხელმოწერილი ბრძანება ვერ მოიძებნა — ჩააგდეთ ბრძანების PDF (ან შეცვალეთ ფაილის ტიპი ფერად ნიშანზე).")
     if len(extra["apps"]) > 1:
         extra["warnings"].append(f"ბრძანება {len(extra['apps'])} განცხადებაზეა — წერილში ყველა ჩაიწერება.")
+    return fld, extra
+
+
+# ---------------------------------------------------------------- მხარის ჩანაცვლება (სარგებლობა)
+# სარგებლობის მხარე (ამონაწერის „სარგებლობის“ განყოფილება) → ბრძანებაში ჩასაწერი ფორმა („… მოიჯარედ … ნაცვლად“)
+USE_ROLES = {"მოიჯარე": "მოიჯარედ", "უზუფრუქტუარი": "უზუფრუქტუარად", "მოსარგებლე": "მოსარგებლედ",
+             "დამქირავებელი": "დამქირავებლად", "მონათხოვრე": "მონათხოვრედ", "აღნაგობის მქონე": "აღნაგობის მქონედ"}
+_ROLE_RE = re.compile(r"(%s|მეიჯარე|მესაკუთრე|მეუზუფრუქტე|გამქირავებელი|გამნათხოვრებელი)\s*:\s*([^;\n]{2,160}?)\s*;"
+                      % "|".join(USE_ROLES))
+_ID_TAIL = re.compile(r"[,\s]*(?:P/N|პ/ნ|ს/ნ|S/N|ID(?:\s*ნომერი)?|საიდ\S*\s*(?:ნომერი|კოდი)|პირადი\s*ნომერი)?\s*:?\s*(\d{9}|\d{11})\s*$")
+
+
+def parse_usage(text):
+    """ამონაწერის „სარგებლობის“ განყოფილება → [{"reg", "role", "holders": [(სახელი, ნომერი)], "doc_num", "doc_date"}].
+    ამონაწერში სვეტები ერთმანეთშია არეული (განცხადების ნომერი მარცხნივ, მხარეები მარჯვნივ), ამიტომ ჩანაწერებს
+    ვყოფთ „განცხადების“ სიტყვით — ყოველი ჩანაწერი მისით იწყება. ერთ ნაკვეთზე რამდენიმე მოსარგებლე შეიძლება იყოს
+    (მაგ. ბანკი და ფიზიკური პირი) — სწორს მერე ვარჩევთ თავფურცლის პირების მიხედვით."""
+    m = re.search(r"\n\s*სარგებლობა\s*\n", text or "")
+    if not m:
+        return []
+    sec = text[m.end():]
+    end = re.search(r"\n\s*(?:ვალდებულება|შეზღუდული\s*სარგებლობა|ყადაღა)\s*[\n/]", sec)
+    sec = sec[:end.start()] if end else sec
+    starts = [x.start() for x in re.finditer(r"განცხადების", sec)] or [0]
+    out = []
+    for a, b in zip(starts, starts[1:] + [len(sec)]):
+        chunk = sec[a:b]
+        e = {"reg": None, "role": None, "holders": [], "doc_num": None, "doc_date": None, "doc_kind": None}
+        r = re.search(r"\b8[89]\d{10}\b", chunk)
+        e["reg"] = r.group(0) if r else None
+        for rm in _ROLE_RE.finditer(chunk):
+            if rm.group(1) not in USE_ROLES:
+                continue
+            raw = norm(rm.group(2))
+            im = _ID_TAIL.search(raw)
+            name, pid = (norm(raw[:im.start()]).strip(" ,"), im.group(1)) if im else (raw.strip(" ,"), None)
+            e["role"] = e["role"] or rm.group(1)
+            if name:
+                e["holders"].append((name, pid))
+        n = norm(chunk)
+        dm = re.search(r"(ბრძანება|ხელშეკრულება|განკარგულება|გადაწყვეტილება|ოქმი)[^№N]{0,40}?[N№]\s*([^,]{1,40}?)\s*,\s*"
+                       r"დამოწმების\s*თარიღი\s*:?\s*(\d{2}/\d{2}/\d{4})", n)
+        if dm:
+            e["doc_kind"] = dm.group(1)
+            e["doc_num"] = re.sub(r"\s+", "", dm.group(2)).strip(".")
+            e["doc_date"] = dkey(dm.group(3))
+        if e["holders"]:
+            out.append(e)
+    return out
+
+
+def _digits(t):
+    return re.sub(r"\D", "", t or "")
+
+
+def process_swap(paths, kinds=None, log=print):
+    """„მხარის ჩანაცვლება (სარგებლობა)“ — ბრძანება მოსარგებლის (მოიჯარის…) შეცვლაზე.
+    წყაროები: ამონაწერი (ხელშეკრულება, მისამართი, ს.კ., ამჟამინდელი მოსარგებლე), განცხადების თავფურცელი
+    (ორივე მხარე, განცხადების ნომერი/თარიღი), სკანირებული ხელშეკრულება/ბრძანება (მხოლოდ ადასტურებს).
+    ვინ ვინაა: თავფურცლის ორი პირიდან ის, ვინც ამონაწერის „სარგებლობაშია“ — ამჟამინდელი, მეორე — მომავალი;
+    ამონაწერის გარეშე — ის, ვინც ხელშეკრულებაში წერია."""
+    docs = []
+    for p in paths:
+        try:
+            d = get_doc(p)
+        except Exception as e:
+            log(f"ვერ გაიხსნა: {os.path.basename(p)} ({e})")
+            continue
+        d.kind = (kinds or {}).get(p) or classify_path(p)
+        docs.append(d)
+    keys = ("contract_date", "contract_num", "address", "code", "role", "cur_name", "cur_id", "new_name", "new_id",
+            "cover_date", "qn")
+    fld = {k: F() for k in keys}
+    extra = {"apps": [], "skipped": [], "warnings": [], "notes": [], "cover_path": None, "contract_path": None,
+             "holders": []}
+    warn = extra["warnings"].append
+
+    # --- ამონაწერ(ებ)ი: უახლესი — პირველი
+    exs = []
+    for d in docs:
+        if d.kind == "extract":
+            r = parse_extract(d)
+            r["usage"] = parse_usage(d.text)
+            exs.append(r)
+    exs.sort(key=lambda r: _dt(r.get("prep")) or 0, reverse=True)
+
+    # --- თავფურცლები
+    covers = []
+    for d in docs:
+        if d.kind == "cover":
+            c = parse_cover(d)
+            c["path"] = d.path
+            c["ids"] = {_digits(p) for _, p in c.get("applicants", []) if p}
+            covers.append(c)
+    covers.sort(key=lambda c: parse_date(c.get("date") or "") or (0,))
+
+    # --- ვინ არის ამჟამინდელი მოსარგებლე: თავფურცლის პირი, რომელიც ამონაწერის „სარგებლობაშია“
+    use_ids = {}
+    for r in exs:
+        for e in r["usage"]:
+            for nm, pid in e["holders"]:
+                if pid:
+                    use_ids.setdefault(pid, (nm, e, r))
+    people = {}                                   # ნომერი → სახელი (თავფურცლიდან)
+    for c in covers:
+        for nm, pid in c.get("applicants", []):
+            people.setdefault(_digits(pid), nm)
+    cur = [pid for pid in people if pid in use_ids]
+    contract_docs = [d for d in docs if d.kind in ("contract", "order")]
+    ctexts = {}
+    for d in contract_docs:
+        t = d.text if len(squash(d.text)) >= 100 else d.all_text(ocr_limit=3)
+        ctexts[d.path] = t
+    if not cur and contract_docs:                 # ამონაწერი არ არის / ვერ ემთხვევა — ხელშეკრულებით
+        for pid in people:
+            if any(pid in _digits(t) for t in ctexts.values()):
+                cur.append(pid)
+    cur_id = cur[0] if cur else None
+    if len(cur) > 1:
+        warn("თავფურცლის ორივე პირი ამონაწერის სარგებლობის ჩანაწერშია — გადაამოწმეთ, ვინ ჩანაცვლდება.")
+    new_ids = [pid for pid in people if pid != cur_id]
+
+    # ამჟამინდელი მოსარგებლე
+    if cur_id:
+        nm, e, r = use_ids.get(cur_id, (None, None, None))
+        if nm:
+            fld["cur_name"].add(nm, "ამონაწერი")
+            fld["cur_id"].add(cur_id, "ამონაწერი")
+        fld["cur_name"].add(people.get(cur_id), "თავფურცელი")
+        fld["cur_id"].add(cur_id, "თავფურცელი")
+    elif exs and any(r["usage"] for r in exs):
+        holders = [h for r in exs for e in r["usage"] for h in e["holders"]]
+        extra["holders"] = holders
+        if len(holders) == 1:                      # თავფურცელი არ არის — ერთადერთი მოსარგებლე ამონაწერიდან
+            fld["cur_name"].add(holders[0][0], "ამონაწერი")
+            fld["cur_id"].add(holders[0][1], "ამონაწერი")
+            cur_id = holders[0][1]
+        elif covers:
+            warn("თავფურცლის პირებიდან არცერთი არ ჩანს ამონაწერის სარგებლობის ჩანაწერში — მხარეები ხელით მიუთითეთ.")
+    # მომავალი მოსარგებლე
+    if new_ids:
+        pid = new_ids[0]
+        n_cov = sum(1 for c in covers if pid in c["ids"])
+        for c in covers:
+            if pid in c["ids"]:
+                fld["new_name"].add(people[pid], "თავფურცელი" + (f" ({c.get('date')})" if n_cov > 1 else ""))
+                fld["new_id"].add(pid, "თავფურცელი" + (f" ({c.get('date')})" if n_cov > 1 else ""))
+        if len(new_ids) > 1:
+            warn("თავფურცლებზე ორზე მეტი პირია — მომავალ მოსარგებლედ აღებულია "
+                 f"{people[pid]}; საჭიროებისას შეცვალეთ.")
+
+    # --- ხელშეკრულება, მისამართი, ს.კ. — ამონაწერის იმ ჩანაწერიდან, სადაც ამჟამინდელი მოსარგებლეა
+    entry, ex = None, None
+    for r in exs:
+        for e in r["usage"]:
+            if cur_id and any(p == cur_id for _, p in e["holders"]):
+                entry, ex = entry or e, ex or r
+    if entry is None and exs:
+        ex = exs[0]
+        if len(ex["usage"]) == 1:
+            entry = ex["usage"][0]
+    if entry:
+        fld["contract_num"].add(entry["doc_num"], "ამონაწერი")
+        fld["contract_date"].add(entry["doc_date"], "ამონაწერი")
+        if entry["role"] in USE_ROLES:
+            fld["role"].add(USE_ROLES[entry["role"]], "ამონაწერი")
+        if len(ex["usage"]) > 1:
+            extra["notes"].append("ამონაწერში რამდენიმე მოსარგებლეა — აღებულია ჩანაწერი, სადაც ამჟამინდელი მოსარგებლეა.")
+    if ex:
+        fld["code"].add(ex.get("code"), "ამონაწერი")
+        if ex.get("address"):
+            fld["address"].add(address_to_locative(ex["address"]), "ამონაწერი — გადაამოწმეთ ბრუნვა")
+
+    # --- სკანირებული ხელშეკრულება/ბრძანება — ადასტურებს (OCR-ის ნომრებს მხოლოდ თანხვედრისას ვიყენებთ)
+    for d in contract_docs:
+        t = ctexts.get(d.path) or ""
+        sq, dg = squash(t), _digits(t)
+        extra["contract_path"] = extra["contract_path"] or d.path
+        src = "ხელშეკრულება" + (" (სკანი)" if len(squash(d.text)) < 100 else "")
+        if cur_id and cur_id in dg:
+            fld["cur_id"].add(cur_id, src)
+            if fld["cur_name"].best() and fld["cur_name"].best().split()[-1][:-1] in sq:
+                fld["cur_name"].add(fld["cur_name"].best(), src)
+        code = fld["code"].best()
+        codes = CAD_RE.findall(t)
+        if code and code in codes:
+            fld["code"].add(code, src)
+        elif not code and codes:
+            fld["code"].add(codes[0], src)
+        cn = fld["contract_num"].best()
+        if cn and squash(cn) in sq.replace("№", "").replace("N", ""):
+            fld["contract_num"].add(cn, src)
+        cd = fld["contract_date"].best()
+        if cd:
+            y, mo, dd = parse_date(cd)
+            if re.search(r"(?<!\d)0?%d[./]0?%d[./]%d(?!\d)" % (dd, mo, y), t):
+                fld["contract_date"].add(cd, src)
+        if fld["role"].best() == "მოიჯარედ" and "იჯარ" in sq:
+            fld["role"].add("მოიჯარედ", src)
+        if not fld["role"].cands:
+            for w, r_ in (("უზუფრუქტ", "უზუფრუქტუარად"), ("იჯარ", "მოიჯარედ"), ("ქირავნობ", "დამქირავებლად"),
+                          ("თხოვებ", "მონათხოვრედ")):
+                if w in sq:
+                    fld["role"].add(r_, src)
+                    break
+
+    # --- განცხადებები: ძირითადი — უადრესი, სადაც ორივე მხარეა; მის შემდეგ შემოსული ამავე პირების განცხადებებიც
+    # (მაგ. „წარმოადგინა იჯარის ხელშეკრულება“) ემატება. უფრო ადრინდელი (წინა, დასრულებული მოთხოვნა) — არა.
+    pair = {x for x in (cur_id, new_ids[0] if new_ids else None) if x}
+    joint = [c for c in covers if pair and pair <= c["ids"]]
+    base = joint[0] if joint else None
+    chosen = []
+    for c in covers:
+        if not c.get("qn"):
+            continue
+        mine = bool(c["ids"] & pair) or not pair
+        if base is None:
+            ok = mine
+        else:
+            ok = mine and (parse_date(c.get("date") or "") or (0,)) >= (parse_date(base.get("date") or "") or (0,))
+        (chosen if ok else extra["skipped"]).append((c.get("date"), c["qn"]))
+    if base:
+        chosen.sort(key=lambda a: (a[1] != base["qn"], parse_date(a[0] or "") or (0,)))
+    extra["apps"] = chosen
+    if chosen:
+        n_src = "თავფურცელი"
+        fld["cover_date"].add(chosen[0][0], n_src)
+        fld["qn"].add(chosen[0][1], n_src)
+        extra["cover_path"] = next((c["path"] for c in covers if c["qn"] == chosen[0][1]), None)
+    for d, q in extra["skipped"]:
+        warn(f"განცხადება №{q} ({d}) უფრო ადრინდელია და ბრძანებაში არ ჩაიწერა — საჭიროებისას დაამატეთ „სხვა განცხადებებში“.")
+    if len(chosen) > 1:
+        extra["notes"].append(f"ბრძანებაში {len(chosen)} განცხადება ჩაიწერა.")
+    if not exs:
+        warn("ამონაწერი ვერ მოიძებნა — ხელშეკრულება, მისამართი და ს.კ. გადაამოწმეთ (ან ჩააგდეთ ამონაწერი).")
+    if not covers:
+        warn("განცხადების თავფურცელი ვერ მოიძებნა — მომავალი მოსარგებლე და განცხადება ხელით მიუთითეთ.")
+    elif not new_ids:
+        warn("თავფურცელზე მომავალი მოსარგებლე ვერ მოიძებნა — მიუთითეთ ხელით.")
+    if cur_id and new_ids and not joint:
+        warn("არცერთ თავფურცელზე ორივე მხარე ერთად არ წერია — გადაამოწმეთ განცხადებები.")
     return fld, extra
 
 

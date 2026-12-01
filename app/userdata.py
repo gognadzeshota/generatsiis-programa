@@ -18,6 +18,7 @@ TEMPLATES = {
     "letter1": ("werili_1.docx", "წერილი — ერთი კონფიგურაცია"),
     "letterN": ("werili_N.docx", "წერილი — რამდენიმე კონფიგურაცია"),
     "send": ("werili_mxare.docx", "წერილი განმცხადებელს — ბრძანების გაგზავნა"),
+    "swap": ("brdzaneba_chanacvleba.docx", "ბრძანება — მხარის ჩანაცვლება (სარგებლობა)"),
 }
 
 
