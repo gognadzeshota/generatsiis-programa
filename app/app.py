@@ -49,7 +49,7 @@ import render  # noqa: E402
 import userdata as ud  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "53"
+VERSION = "54"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -7150,12 +7150,24 @@ def _fix_key_char(e):
     ჩასმას ვაჩერებთ. ადრე ჯერ Tk „მოჯიბაკეს“ (áƒ…) სვამდა, შემდეგ ვასწორებდით — ეს შუალედური მდგომარეობა
     ისტორიაში ჩაიწერებოდა: Ctrl+Z-ზე აკრეფილი ასოები ჯერ უცნაურ სიმბოლოებად იქცეოდა და მხოლოდ მეორედ ქრებოდა."""
     ch = e.char or ""
-    # მხოლოდ მაშინ, როცა Tk ასოს „მოჯიბაკედ“ კითხულობს (Windows-1252-ის 0x80–0xFF სიმბოლოები: á, ƒ, Ã…)
-    if not ch or not all(c in _CP1252_HIGH for c in ch):
+    try:
+        if e.state & 0x4 or e.state & 0x20000:          # Ctrl / Alt — მალსახმობები (Ctrl+C…) ჩვენი საქმე არ არის
+            return None
+    except Exception:
+        pass
+    # v54: ადრე ვასწორებდით მხოლოდ „მოჯიბაკეს“ (Windows-1252-ის 0x80–0xFF: á, ƒ, Ã…). ზოგ კომპიუტერზე/განლაგებაზე
+    # Tk ქართულ ასოს „?“-ად აწვდის ან საერთოდ ცარიელს — მაშინ ქართული აკრეფა არ მუშაობდა. ახლა ამ შემთხვევებშიც
+    # ასოს მიმდინარე განლაგებიდან ვიღებთ (ToUnicodeEx) და თავად ვსვამთ.
+    mojibake = bool(ch) and all(c in _CP1252_HIGH for c in ch)
+    lost = ch in ("", "?")
+    if not mojibake and not lost:
         return None
     good = _vk_char(e.keycode)
+    _key_diag(e, ch, good)
     if not good or good == ch or not good.isprintable():
         return None
+    if lost and not all("\u10a0" <= c <= "\u10ff" or "\u1c90" <= c <= "\u1cbf" for c in good):
+        return None                                      # „?“/ცარიელი — მხოლოდ ქართულ ასოს ვასწორებთ
     w = e.widget
     try:
         if str(w.cget("state")) in ("disabled", "readonly"):
@@ -7184,6 +7196,22 @@ def _fix_key_char(e):
     except Exception:
         log_error(traceback.format_exc())
     return "break"
+
+
+_KEY_DIAG = [0]
+
+
+def _key_diag(e, ch, good):
+    """დიაგნოსტიკა (keys.log): პირველი 40 შესწორებული/საეჭვო ღილაკი სესიაში — რას აწვდის Tk და რა უნდა ყოფილიყო."""
+    if _KEY_DIAG[0] >= 40:
+        return
+    _KEY_DIAG[0] += 1
+    try:
+        with open(os.path.join(ud.DATA_DIR, "keys.log"), "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} v{VERSION} char={ch!r} keycode={e.keycode} "
+                     f"keysym={e.keysym!r} state={e.state:#x} layout={good!r} widget={e.widget.winfo_class()}\n")
+    except Exception:
+        pass
 
 
 def _prepend_class_binding(root, cls, seq, func):
