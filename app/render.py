@@ -10,7 +10,10 @@ def persons_phrase(persons, rep=None):
     """persons: [(სახელი, პ.ნ.)], rep: (სახელი, პ.ნ.) ან None.
     უწარმომადგენლოდ: „ზოირაბ ხასმამედ ოღლის (პ.ნ.: …)“
     წარმომადგენლით: „… და ტელმან ახმედოვის (პ.ნ.: …) წარმომადგენლის, ნინო აფშინაშვილის (პ.ნ.: …),“"""
-    items = [f"{genitive_name(n)} ({id_label(p)}: {p})" if p else genitive_name(n) for n, p in persons if n]
+    persons = [(n, p) for n, p in persons if n]
+    # v52: „და“-ს წინ მდგარი სახელი — „-ისა“: „ლევან ერისთავისა (პ.ნ.: …) და გია გაგუნაშვილის (პ.ნ.: …)“
+    items = [f"{genitive_and(n) if i == len(persons) - 2 else genitive_name(n)}" + (f" ({id_label(p)}: {p})" if p else "")
+             for i, (n, p) in enumerate(persons)]
     s = join_ka(items)
     if rep and rep[0]:
         r = genitive_name(rep[0])
@@ -18,6 +21,12 @@ def persons_phrase(persons, rep=None):
             r += f" ({id_label(rep[1])}: {rep[1]})"
         s += f" წარმომადგენლის, {r},"
     return s
+
+
+def genitive_and(name):
+    """ნათესაობითი „და“-ს წინ: ერისთავის → ერისთავისა, პოტაპოვას → პოტაპოვასა, შპს „X“-ის → შპს „X“-ისა."""
+    g = genitive_name(name)
+    return g + "ა" if g.endswith("ს") else g
 
 
 def num(x):
@@ -209,6 +218,8 @@ def build_swap_context(v):
         # პირები fix_symbols-ზე არ გადის (სახელში „N“/ბრჭყალები არ შეიცვალოს) — პ.ნ./ს.ნ. აქვე სწორად იწერება
         "ამჟამინდელი_მოსარგებლე": person_case(v.get("cur_name"), v.get("cur_id"), "gen"),
         "მომავალი_მოსარგებლე": person_case(v.get("new_name"), v.get("new_id"), "gen"),
+        # „ასევე, X-ისა (პ.ნ.: …) და Y-ის (პ.ნ.: …) … განცხადების“ — „და“-ს წინ „-ისა“
+        "მხარეები": persons_phrase([(v.get("cur_name"), v.get("cur_id")), (v.get("new_name"), v.get("new_id"))]),
         "მომავალი_მოსარგებლე_სახ": person_case(v.get("new_name"), v.get("new_id"), "nom"),
         "მომავალი_მოსარგებლე_მიც": person_case(v.get("new_name"), v.get("new_id"), "dat"),
         "განცხადების_თარიღი": item(*first)["თარიღი"],

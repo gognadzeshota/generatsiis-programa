@@ -49,7 +49,7 @@ import render  # noqa: E402
 import userdata as ud  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "52"
+VERSION = "53"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -1335,7 +1335,8 @@ class FindBar(tk.Frame):
         self.app = A = app
         f = A.f
         top = tk.Frame(self, bg=NAVY); top.pack(fill="x", padx=8, pady=6)
-        tk.Label(top, text="🔍", bg=NAVY, fg="white", font=f["base"]).pack(side="left")
+        self._topbar = top
+        tk.Label(top, image=icons.icon(A, "search", 18, "#FFFFFF"), bg=NAVY).pack(side="left", padx=(2, 0))
         self.q = tk.StringVar()
         self.entry = tk.Entry(top, textvariable=self.q, width=36, font=f["entry"], relief="flat", bd=0,
                               highlightthickness=1, highlightbackground=BORDER, highlightcolor=BLUE)
@@ -1422,6 +1423,9 @@ class FindBar(tk.Frame):
         for ch in self.docs.winfo_children():
             ch.destroy()
         self.docs.pack_forget()
+        self._rc_in = {}
+        self.__dict__.pop("_rc_inner", None)
+        self.after(40, lambda: self.app.rounder.touch(self))
         if not rx:
             self.count.configure(text="")
             return
@@ -1475,10 +1479,16 @@ class FindBar(tk.Frame):
         if not res:
             return
         self.docs.pack(fill="x", padx=1, pady=(0, 1))
+        # v52: ქვედა კუთხეებში შიგთავსი თეთრი სიაა — ადრე კუთხეები ზოლის მუქ ფერს იღებდა და თეთრ ფონზე
+        # მუქი „სიმბოლოები“ ჩანდა
+        self._rc_inner = self.docs                          # ქვემოთ: თეთრი სია მუქი 1px ჩარჩოთი (რკალიც)
+        self._rc_in = {"nw": self._topbar, "ne": self._topbar}   # ზემოთ: მუქი ზოლი
+        self.after(40, lambda: self.app.rounder.touch(self))
         tk.Label(self.docs, text=f"დოკუმენტებში: {len(res)}" + ("+" if len(res) > 60 else "") + "   (დააწკაპუნეთ — ფაილი გაიხსნება)",
                  bg=CARD, fg=NAVY, font=A.f["smallb"], anchor="w").pack(fill="x", padx=8, pady=(6, 2))
         for path, pg, ctx in res[:10]:
-            lb = tk.Label(self.docs, text=f"📄 {os.path.basename(path)} — გვ. {pg}:  …{ctx}…", bg=CARD, fg=TEXT,
+            lb = tk.Label(self.docs, text=f" {os.path.basename(path)} — გვ. {pg}:  …{ctx}…", bg=CARD, fg=TEXT,
+                          image=icons.icon(A, "doc", 14, BLUE), compound="left",
                           font=A.f["small"], anchor="w", justify="left", wraplength=560, cursor="hand2")
             lb.pack(fill="x", padx=8, pady=1)
             lb.bind("<Button-1>", lambda e, p=path: ud.open_path(p))
@@ -2812,11 +2822,16 @@ class App(BaseTk):
 
         tk.Label(h, text="ყველაფერი თქვენს კომპიუტერზე მუშავდება — ფაილები ინტერნეტში არ იგზავნება.",
                  bg=BG, fg=MUTED, font=f["small"]).pack(side="bottom", pady=12)
-        body = tk.Frame(h, bg=BG); body.pack(fill="both", expand=True, padx=28, pady=(26, 0))
+        # v52: მთავარი ეკრანიც გადახვევადია (იგივე ScrollArea — რბილი, iPhone-ის მსგავსი); განყოფილებები მატულობს
+        # და პატარა ეკრანზე ქვედა ფილები აღარ იჭრება
+        self.home_scroll = sa = ScrollArea(h, BG); sa.pack(fill="both", expand=True, padx=(28, 6))
+        self.scrollables.append(sa)
+        body = tk.Frame(sa.inner, bg=BG); body.pack(fill="x", pady=(26, 18))
         wrap = tk.Frame(body, bg=BG); wrap.pack(anchor="n")
         self.home_wrap = wrap
         self.ov_card = self._build_overview(wrap)
-        self.ov_card.grid(row=0, column=0, rowspan=2, sticky="ns", padx=(0, 18))
+        # „დღეს“ — მხოლოდ „კონფიგურაციის მოხსნის“ გვერდით (ურბანულის ვადები მხოლოდ მას ეხება)
+        self.ov_card.grid(row=0, column=0, sticky="ns", padx=(0, 18))
         # v52: განყოფილებები (HOME_SECTIONS) — თითოეულში 3 ადგილი; ცარიელი ადგილი — წყვეტილი ჩარჩო ფილის ზომით
         # (ფილები სვეტებად ერთმანეთის ქვეშ დგას — სიმეტრია). ადრე მეორე სექცია „სხვა დოკუმენტები“ ცარიელი იყო.
         for i, (title, icon, color, keys) in enumerate(self.HOME_SECTIONS):
@@ -2833,7 +2848,6 @@ class App(BaseTk):
                 g._no_round = True
                 g.pack(side="left", padx=6, pady=(0, 4))
                 self._paint_ghost(g)
-        self.ov_card.grid(rowspan=len(self.HOME_SECTIONS))
         h.bind("<Configure>", lambda e: self._home_fit() if e.widget is h else None, add="+")
         self._ov_shown = True
         self.after(200, self.reminders_changed)
@@ -4977,6 +4991,7 @@ class DocflowProgress(tk.Toplevel):
         self._after = None
         f = self.f
         # v46: პროგრამის სტილის ფანჯარა (იხ. chrome); ✕ — ფანჯარა იმალება, მომზადება ფონურად გრძელდება
+        self._keep_open = True                   # მიმდინარეობის ფანჯარა გარეთ დაწკაპუნებით არ იხურება
         card = chrome(self, app, f"docflow-ში მზადდება: {number}", "upload", BLUE, self.withdraw)
         self.head, self.title_lbl = self._hdr, self._title_lbl
         body = tk.Frame(card, bg=CARD); body.pack(fill="both", padx=18, pady=(0, 8))
@@ -5691,12 +5706,43 @@ def _dwm_now():
             pass
 
 
+def close_on_outside(top, app, close):
+    """პროგრამაში ფანჯრის გარეთ დაწკაპუნება = დახურვა. მოდალური ფანჯრის დროს Tk დაწკაპუნებას თავად მას გადასცემს
+    (grab), ამიტომ მდებარეობას მაჩვენებლით ვამოწმებთ. ამ ფანჯრიდან გახსნილ სხვა ფანჯარაში (დასტური, ჩამოსაშლელი
+    სია) დაწკაპუნება მას არ ხურავს."""
+    def on_click(e):
+        try:
+            if not top.winfo_exists() or not top.winfo_viewable() or getattr(top, "_closing", False):
+                return
+            if ModernWindow._modal and ModernWindow._modal[-1] is not top:
+                return                                   # ზემოთ სხვა მოდალური ფანჯარაა — ის იხურება
+            px, py = top.winfo_pointerxy()
+            x, y = top.winfo_rootx(), top.winfo_rooty()
+            if x <= px < x + top.winfo_width() and y <= py < y + top.winfo_height():
+                return
+            w = e.widget
+            if isinstance(w, str):
+                return
+            wt = w.winfo_toplevel()
+            if wt is not top and wt is not app:
+                return                                   # სხვა ჩვენი ფანჯარა (მაგ. ამ ფანჯრიდან გახსნილი)
+        except (tk.TclError, KeyError, AttributeError):
+            return
+        top.after_idle(close)
+    fid = app.bind_all("<Button-1>", on_click, add="+")
+    top.bind("<Destroy>", lambda e: _unbind(app, "all", "<Button-1>", fid) if e.widget is top else None, add="+")
+
+
 def chrome(top, app, title, icon=None, color=BLUE, close=None, drag=True, subtitle=None, radius=12, header=True):
     """ფანჯრის „ჩარჩო“ პროგრამის სტილში: უჩარჩოო ფანჯარა, მომრგვალებული თეთრი ბარათი, სათაური.
     აბრუნებს ბარათს (შიგთავსი მასში იდება). სათაური: ხატულა ფერად რბილ კვადრატში, სათაური, ქვესათაური, ✕.
     drag=True — ფანჯარა სათაურით გადაიწევა (ჩარჩო აღარ აქვს, ამიტომ სხვაგვარად ვერ გადაიწევდა)."""
     top.configure(bg=POP_BORDER)
     top.overrideredirect(True)
+    # v52: ცენტრში გახსნილი ფანჯარა (შეტყობინება, ლექსიკონი, უქმე დღეები…) პროგრამის სხვა ადგილას დაწკაპუნებით
+    # იხურება — ✕-ის მსგავსად. ჩამოსაშლელებს (anchor) ეს ქცევა უკვე ჰქონდათ; docflow-ის მიმდინარეობა — გამონაკლისი
+    if close is not None and getattr(top, "anchor", None) is None and not getattr(top, "_keep_open", False):
+        close_on_outside(top, app, close)
     holder = top
     if ui.rounded_popup(top, ud.IS_WIN):
         holder = tk.Frame(top, bg=POP_BORDER)
@@ -6330,8 +6376,10 @@ class ControlPanel(ModernWindow):
                            padx=7, pady=6)
             rb.pack(side="right")
             Tooltip(rb).text = "საწყისი შაბლონის აღდგენა (თქვენი ასლი შეინახება)"
-            light_btn(app, r, "რედაქტირება", lambda k=k: self._do(lambda: app.edit_template(k)), fg=NAVY,
-                      icon="edit", padx=10, pady=6).pack(side="right", padx=(0, 6))
+            eb = light_btn(app, r, "რედაქტირება", lambda k=k: self._do(lambda: app.edit_template(k)), fg=NAVY,
+                           icon="edit", padx=10, pady=6)
+            eb.pack(side="right", padx=(0, 6))
+            grp_w = eb.winfo_reqwidth() + 6 + rb.winfo_reqwidth()     # „რედაქტირება“ + „↶“ — მარჯვენა სვეტის სიგანე
         tk.Frame(B, bg=BORDER, height=1).pack(fill="x", pady=(12, 10))
         section_label(app, B, "ცნობარები").pack(fill="x", pady=(0, 6))
         g = tk.Frame(B, bg=CARD)
@@ -6353,8 +6401,13 @@ class ControlPanel(ModernWindow):
         tk.Label(r, text="ხელმოწერის მოლოდინი", bg=CARD, fg=TEXT, font=f["base"]).pack(side="left", padx=(10, 8))
         tk.Label(r, text=f"{n}", bg=FEE_BG if n else "#F3F5F8", fg=NAVY if n else MUTED, font=f["smallb"],
                  padx=8).pack(side="left")
-        b = light_btn(app, r, "გახსნა", self._r2, fg=NAVY, icon="chevron", padx=10, pady=6)
-        b.pack(side="right")
+        # v52: „გახსნა“ — ზუსტად შაბლონების ღილაკების სვეტის სიგანით (ადრე უფრო ვიწრო იყო და ასიმეტრიულად იდგა)
+        hold = tk.Frame(r, bg=CARD, width=grp_w)
+        hold.pack(side="right", fill="y")
+        b = light_btn(app, hold, "გახსნა", self._r2, fg=NAVY, icon="chevron", padx=10, pady=6)
+        hold.configure(height=b.winfo_reqheight())
+        hold.pack_propagate(False)
+        b.pack(fill="both", expand=True)
         if not n:
             b.configure(state="disabled")
         self.show()
@@ -8832,7 +8885,7 @@ class SwapView(tk.Frame):
             f"{dots(c['მისამართი'])} არსებულ მიწის ნაკვეთზე (ს.კ.: {dots(c['საკადასტრო_კოდი'])}) … "
             f"{dots(c['ხელშეკრულების_თარიღი'])} №{dots(c['ხელშეკრულების_ნომერი'])} ბრძანებით (ხელშეკრულებით) წარმოშობილ "
             f"სახელშეკრულებო ურთიერთობაში {dots(c['მხარის_სტატუსი'])} {cur} ნაცვლად, {new} განსაზღვრის თაობაზე\n\n"
-            f"…ასევე, {cur} და {new} {apps} {word} გათვალისწინებით,\n\n"
+            f"…ასევე, {dots(c['მხარეები'])} {apps} {word} გათვალისწინებით,\n\n"
             f"1. … ნაცვლად განისაზღვროს {dots(c['მომავალი_მოსარგებლე_სახ'])} …\n"
             f"3. დაევალოს {dots(c['მომავალი_მოსარგებლე_მიც'])} წინამდებარე ბრძანების … რეგისტრაცია."))
 
