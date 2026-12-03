@@ -104,6 +104,131 @@ def capture(root):
     return None
 
 
+class _BLEND(ctypes.Structure):
+    _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte), ("SourceConstantAlpha", ctypes.c_ubyte),
+                ("AlphaFormat", ctypes.c_ubyte)]
+
+
+class Snapshot:
+    """პროგრამის შიდა არის კადრი Windows-ის ბიტმაპად (BitBlt) — PIL/PNG/Tk-ის გარეშე, რამდენიმე მილიწამში."""
+    def __init__(self, root):
+        u, g = _load()
+        self.u, self.g = u, g
+        self.mdc = None
+        w, h = root.winfo_width(), root.winfo_height()
+        if w < 50 or h < 50:
+            raise OSError("small")
+        src = root.winfo_id()
+        hdc = u.GetDC(src)
+        if not hdc:
+            raise OSError("dc")
+        try:
+            self.mdc = g.CreateCompatibleDC(hdc)
+            self.bmp = g.CreateCompatibleBitmap(hdc, w, h)
+            self.old = g.SelectObject(self.mdc, self.bmp)
+            if not g.BitBlt(self.mdc, 0, 0, w, h, hdc, 0, 0, SRCCOPY):
+                self.free()
+                raise OSError("blt")
+        finally:
+            u.ReleaseDC(src, hdc)
+        self.w, self.h = w, h
+
+    def free(self):
+        try:
+            if self.mdc:
+                self.g.SelectObject(self.mdc, self.old)
+                self.g.DeleteObject(self.bmp)
+                self.g.DeleteDC(self.mdc)
+        except Exception:
+            pass
+        self.mdc = None
+
+
+def _ulw_api(u):
+    if getattr(u, "_ulw_ok", False):
+        return
+    u.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                  ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND,
+                                  wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+    u.CreateWindowExW.restype = wintypes.HWND
+    u.UpdateLayeredWindow.argtypes = [wintypes.HWND, wintypes.HDC, ctypes.POINTER(wintypes.POINT),
+                                      ctypes.POINTER(wintypes.SIZE), wintypes.HDC, ctypes.POINTER(wintypes.POINT),
+                                      wintypes.COLORREF, ctypes.POINTER(_BLEND), wintypes.DWORD]
+    u.UpdateLayeredWindow.restype = wintypes.BOOL
+    u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.DestroyWindow.argtypes = [wintypes.HWND]
+    u._ulw_ok = True
+
+
+class Overlay:
+    """კადრი (Snapshot) პროგრამის თავზე, ცალკე „ფენოვან“ ფანჯარაში; გამჭვირვალობა — alpha(0…255).
+    დაწკაპუნება მასში გადის (WS_EX_TRANSPARENT), ამოცანების ზოლში არ ჩანს, ფოკუსს არ იღებს."""
+    def __init__(self, root, snap):
+        u, _g = _load()
+        _ulw_api(u)
+        self.u, self.snap = u, snap
+        self.x, self.y = root.winfo_rootx(), root.winfo_rooty()
+        owner = int(root.wm_frame(), 16)
+        self.hwnd = u.CreateWindowExW(0x80000 | 0x80 | 0x08000000 | 0x20, "STATIC", None, 0x80000000,
+                                      self.x, self.y, snap.w, snap.h, owner, None, None, None)
+        if not self.hwnd:
+            raise OSError("wnd")
+        bl = _BLEND(0, 0, 255, 0)
+        sdc = u.GetDC(None)
+        try:
+            u.UpdateLayeredWindow(self.hwnd, sdc, ctypes.byref(wintypes.POINT(self.x, self.y)),
+                                  ctypes.byref(wintypes.SIZE(snap.w, snap.h)), snap.mdc,
+                                  ctypes.byref(wintypes.POINT(0, 0)), 0, ctypes.byref(bl), 2)
+        finally:
+            u.ReleaseDC(None, sdc)
+        u.ShowWindow(self.hwnd, 4)                 # SW_SHOWNOACTIVATE
+
+    def alpha(self, a):
+        if self.hwnd:
+            bl = _BLEND(0, 0, max(0, min(255, int(a))), 0)
+            self.u.UpdateLayeredWindow(self.hwnd, None, None, None, None, None, 0, ctypes.byref(bl), 2)
+
+    def close(self):
+        try:
+            if self.hwnd:
+                self.u.DestroyWindow(self.hwnd)
+        except Exception:
+            pass
+        self.hwnd = None
+
+
+def fade_async(ov, ms, done):
+    """ფენის გაქრობა ცალკე ნაკადში — მთავარი ნაკადი ამ დროს ახალ ეკრანს ხატავს (Tk ხატვისას GIL-ს ათავისუფლებს),
+    ამიტომ გადასვლა დაჭერისთანავე იწყება. done — სია: დასრულებისას [True] (Tk-ს ნაკადიდან არ ვეხებით)."""
+    import threading
+    import time
+
+    def run():
+        try:
+            dwm = ctypes.windll.dwmapi.DwmFlush
+        except Exception:
+            dwm = None
+        t0 = time.perf_counter()
+        while True:
+            t = min(1.0, (time.perf_counter() - t0) * 1000 / ms)
+            e = t * t * (3 - 2 * t)
+            try:
+                ov.alpha(255 * (1 - e))
+            except Exception:
+                break
+            if t >= 1:
+                break
+            if dwm:
+                try:
+                    dwm()
+                except Exception:
+                    time.sleep(0.008)
+            else:
+                time.sleep(0.008)
+        done.append(True)
+    threading.Thread(target=run, daemon=True).start()
+
+
 # ---------------------------------------------------------------- აკეცვა შავი ფანჯრების გარეშე
 # მიზეზი (Tk-ს წყაროდან, win/tkWinX.c): Tk WM_PAINT-ზე არაფერს ხატავს — BeginPaint/EndPaint-ით ადგილს
 # „დახატულად“ აცხადებს და ხატვას მოგვიანებით, თავისუფალ დროს (idle) აკეთებს; WM_ERASEBKGND-ზეც არაფერს

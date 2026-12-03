@@ -50,7 +50,7 @@ import render  # noqa: E402
 import userdata as ud  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "55"
+VERSION = "56"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -2180,6 +2180,14 @@ class App(BaseTk):
         self.settings = ud.load_settings()
         # დღის/ღამის რეჟიმი (theme.py) — ვიჯეტების აწყობამდე, რომ პირველივე კადრი სწორ ფერებში დაიხატოს
         theme.install(self, self.settings.get("theme", "light"))
+        self._perf = None
+        if self.settings.get("perf_log"):              # დიაგნოსტიკა (perf.py) — ჩვეულებრივ გამორთულია
+            try:
+                import perf
+                self._perf = os.path.join(ud.DATA_DIR, "perf.log")
+                perf.start(self, self._perf)
+            except Exception:
+                self._perf = None
         self.title("გენერაცია")
         self.configure(bg=BG)
         self.geometry("1360x780")
@@ -2879,38 +2887,103 @@ class App(BaseTk):
         self.after(60000, self._rem_minute)
 
     def toggle_theme(self):
-        """დღის ↔ ღამის რეჟიმი. ძველი სურათი (ეკრანის ფოტო) ზემოდან რბილად ქრება — გადასვლა „ციმციმის“ გარეშეა;
-        ქეისი, ველები და ღია ეკრანი უცვლელი რჩება."""
+        """დღის ↔ ღამის რეჟიმი — ერთიანად, ერთ კადრში. v55: ადრე ეკრანის ფოტო ზემოდან რბილად ქრებოდა და
+        მთელი პროგრამა (ყველა ეკრანი) ერთბაშად გადაირთვებოდა — ~1 წამი. ახლა ხატვა წამით ჩერდება (_freeze),
+        გადაირთვება მხოლოდ ხილული ეკრანი + ღია ფანჯრები და ყველაფერი ერთად ჩნდება; დამალული ეკრანები —
+        ფონურად ან მათი გამოჩენისას (theme.ensure). ქეისი, ველები და ღია ეკრანი უცვლელი რჩება."""
         mode = "light" if theme.is_dark() else "dark"
         self.settings["theme"] = mode
         ud.save_settings(self.settings)
-        cover = self._cover_show()
+        t0 = time.perf_counter()
+        cur = self.current
+        self._snaps_clear()                     # შენახული კადრები ძველი ფერებითაა
+        trans = self._trans_begin(cur, cur)     # ძველი ფერები ზემოდან — ახალი ერთიანად, რბილად „გამოჩნდება“
+        # ზემოდან ძველი კადრი დევს → ხატვის შეჩერება არ სჭირდება (შეჩერებისას Tk ყველაფერს ორჯერ ხატავდა)
+        frz = trans is None
+        if frz:
+            self._freeze(True)
+        others = [fr for fr in self._screens() if fr is not cur]
         try:
+            # დამალული ეკრანები ამ დროს ეკრანიდან იხსნება: დადებულ (თუნდაც დაფარულ) ეკრანს Tk ფერის შეცვლისას
+            # მთლიანად ხელახლა ხატავს — ოთხივეს გადახატვა ~1 წამს იკავებდა. უკან ფონურად დაიდება (_remap_later)
+            for fr in others:
+                fr.place_forget()
             # ქეშში დარჩენილი (ეკრანზე აღარ ნაჩვენები) სურათები თავიდან აღარ დაიხატოს — მხოლოდ ხილულები.
-            # ხატულების ქეში (icons._cache) არ იშლება: Label-ები მათ საკუთარ მითითებას არ ინახავს — ქეშის გასუფთავება
-            # სურათს წაშლიდა და ხატულის ადგილას თეთრი კვადრატი ჩნდებოდა
+            # ხატულების (icons._cache) და მოსანიშნი კვადრატების (Rounder.cb_imgs) ქეში არ იშლება: Label/Checkbutton
+            # მათ საკუთარ მითითებას არ ინახავს — სურათი წაიშლებოდა (თეთრი კვადრატი / თეთრი მოსანიშნი სტრიქონი)
             ui._imgs.clear()
-            t0 = time.perf_counter()
             if getattr(self, "rounder", None) is not None:
                 self.rounder.imgs.clear()
-                self.rounder.cb_imgs = None
-            theme.set_mode(self, mode)
-            for w in theme._walk(self):
+            theme.set_mode(self, mode, defer=others)
+            for w in theme._walk(cur):
                 if isinstance(w, RButton):
                     w.refresh()
-            try:                                  # გადართვის ხანგრძლივობა (დიაგნოსტიკა)
-                with open(os.path.join(ud.DATA_DIR, "theme.log"), "a", encoding="utf-8") as fh:
-                    fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {mode} {time.perf_counter() - t0:.2f}s "
-                             f"images={len(theme._live)}\n")
-            except OSError:
-                pass
+            for w in (self.theme_btn, getattr(self, "bell_btn", None)):
+                if w is not None:
+                    w.refresh()
             self.theme_btn.configure(icon="sun" if mode == "dark" else "moon")
             self.theme_tip.text = "დღის რეჟიმი" if mode == "dark" else "ღამის რეჟიმი"
         except Exception:
             log_error(traceback.format_exc())
-        self.update_idletasks()
-        if cover is not None:
-            self.after(30, lambda: self._cover_fade(cover, time.perf_counter()))
+        finally:
+            if frz:
+                self._freeze(False)
+        paint_sync(self)
+        self._remap_later()
+        if trans is not None:
+            trans["prev"] = None                  # ძველი ფერების კადრი არ ინახება
+            self._trans_end(trans)
+            sn = self.__dict__.get("_snaps", {}).pop(None, None)
+            if sn is not None:
+                sn.free()
+        try:                                      # გადართვის ხანგრძლივობა (დიაგნოსტიკა)
+            with open(os.path.join(ud.DATA_DIR, "theme.log"), "a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {mode} {time.perf_counter() - t0:.2f}s "
+                         f"images={len(theme._live)} pending={len(theme._pending)}\n")
+        except OSError:
+            pass
+
+    def _remap_later(self, delay=1200):
+        """რეჟიმის გადართვის შემდეგ დამალული ეკრანები სათითაოდ, ფონურად ბრუნდება (ფერები — ჯერ ეკრანის
+        დადებამდე, როცა გადახატვა არ ღირს). ერთი ეკრანის დადებას ~0.3 წმ სჭირდება, ამიტომ მხოლოდ მაშინ, როცა
+        მომხმარებელი წამზე მეტია არაფერს აჭერს; თუ მანამდე გახსნის — _show თავად დადებს."""
+        def step():
+            pend = [fr for fr in self._screens() if not fr.winfo_manager()]
+            if not pend:
+                return
+            if time.perf_counter() - getattr(self, "_last_input", 0) < 1.0 or getattr(self, "_sec_drag", None):
+                self.after(500, step)
+                return
+            fr = pend[0]
+            try:
+                theme.ensure(fr)
+                fr.place(x=0, y=0, relwidth=1, relheight=1)
+                fr.lower(self.current)
+            except tk.TclError:
+                pass
+            self.after(400, step)
+        if not getattr(self, "_input_hook", False):
+            self._input_hook = True
+            for ev in ("<ButtonPress>", "<KeyPress>"):
+                self.bind_all(ev, lambda e: setattr(self, "_last_input", time.perf_counter()), add="+")
+        self.after(delay, step)
+
+    def _freeze(self, on):
+        """ხატვის შეჩერება/გაგრძელება (WM_SETREDRAW) პროგრამის შიდა არეზე. შეჩერებისას Tk ეკრანზე არაფერს ხატავს —
+        ეკრანზე ძველი კადრი რჩება; გაგრძელებისას ახალი მდგომარეობა ერთიანად, ერთ კადრში ჩნდება (paint_sync)."""
+        if not ud.IS_WIN:
+            return
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            hwnd = self.winfo_id()
+            if on:
+                u.SendMessageW(hwnd, 0x000B, 0, 0)
+            else:
+                u.SendMessageW(hwnd, 0x000B, 1, 0)
+                u.RedrawWindow(hwnd, None, None, 0x0001 | 0x0080)       # INVALIDATE | ALLCHILDREN
+        except Exception:
+            pass
 
     # მთავარი ეკრანის განყოფილებები: (სათაური, ხატულა, ზოლის ფერი, ფილები — STAGES-ის გასაღებები). ახალი დოკუმენტი →
     # STAGES + აქ შესაბამის განყოფილებაში (ან ახალი განყოფილება). ეკრანის ეტაპების ზოლი იმავე განყოფილების ფილებს აჩვენებს.
@@ -2998,18 +3071,58 @@ class App(BaseTk):
             self._sec_put(t, y1)
             return
         self._sec_tw[t] = (y0, y1, time.perf_counter(), ms or self.SEC_MS)
+        self._sec_kick()
+
+    def _sec_kick(self):
         if not self._sec_tick_on:
             self._sec_tick_on = True
             self.after(0, self._sec_tick)
 
+    SEC_FOLLOW = 0.045       # გადაწეული განყოფილება გადათრეულს მიჰყვება (წმ, რბილი „მიწევა“ — ჯანჯღარის გარეშე)
+
+    def _sec_targets(self):
+        """გადათრევისას: გადათრეული — მაუსთან; სხვები — უწყვეტად, გადათრეულის მდებარეობის პროპორციულად
+        (როცა გადათრეულის ცენტრი სხვის ცენტრს კვეთს, ის თანდათან, მასთან ერთად გადაიწევა მის ადგილზე)."""
+        d = self._sec_drag
+        t = d["sid"]
+        w = self._secs[t]
+        hd = w.winfo_reqheight()
+        g = self.SEC_GAP
+        _, total = self._sec_slots(self._sec_order)
+        y = d["py"] - d["grab"]
+        y = max(-10, min(total - hd + 10, y))
+        cd = y + hd / 2
+        out, base = {t: y}, 0
+        for o in [x for x in d["order0"] if x != t]:
+            ho = self._secs[o].winfo_reqheight()
+            pivot = base + ho / 2 + (hd + g) / 2
+            f = max(0.0, min(1.0, 0.5 + (pivot - cd) / (ho + g)))
+            out[o] = base + f * (hd + g)
+            d["f"][o] = f
+            base += ho + g
+        return out
+
     def _sec_tick(self):
         """ერთი კადრი: ჯერ ეკრანის განახლების ლოდინი (DwmFlush), შემდეგ ყველა მოძრავის გადაადგილება და სრული
         დახატვა — როგორც ScrollArea-ში (განყოფილება „არ იწელება“, კუთხეები ფილასთან ერთად მოძრაობს)."""
+        busy = False
         try:
             if ud.IS_WIN:
                 _dwm_flush()
             now = time.perf_counter()
             ui.SCROLL_T[0] = now                  # მოძრაობისას ფილების „hover“ არ ირთვება
+            d = self._sec_drag
+            if d and d.get("on"):
+                busy = True
+                dt = max(0.001, now - d.get("tt", now))
+                d["tt"] = now
+                k = 1 - math.exp(-dt / self.SEC_FOLLOW)
+                for t, ty in self._sec_targets().items():
+                    if t == d["sid"]:
+                        self._sec_put(t, ty)              # თითს უშუალოდ მიჰყვება
+                    else:
+                        cy = self._sec_y.get(t, ty)
+                        self._sec_put(t, ty if abs(ty - cy) < 0.5 else cy + (ty - cy) * k)
             for t, (y0, y1, t0, ms) in list(self._sec_tw.items()):
                 k = min(1.0, (now - t0) * 1000 / ms)
                 e = 1 - (1 - k) ** 3                  # ease-out: სწრაფი დასაწყისი, რბილი გაჩერება
@@ -3019,7 +3132,7 @@ class App(BaseTk):
             paint_sync(self.home_wrap)
         except tk.TclError:
             self._sec_tw.clear()
-        if self._sec_tw:
+        if busy or self._sec_tw:
             self.after(1, self._sec_tick)
         else:
             self._sec_tick_on = False
@@ -3037,8 +3150,11 @@ class App(BaseTk):
             if abs(e.y_root - d["y0"]) < 5:
                 return
             d["on"] = True
-            self._sec_tw.pop(t, None)
+            for x in list(self._sec_tw):
+                self._sec_tw.pop(x, None)
             d["grab"] = d["y0"] - self.home_wrap.winfo_rooty() - self._sec_y.get(t, 0)
+            d["order0"] = list(self._sec_order)
+            d["f"], d["tt"] = {}, time.perf_counter()
             w.lift()
             if t == self.HOME_SECTIONS[0][0]:
                 self.ov_card.lift()
@@ -3047,35 +3163,22 @@ class App(BaseTk):
                 rd.relift(w)
                 if t == self.HOME_SECTIONS[0][0]:
                     rd.relift(self.ov_card)
-        ui.SCROLL_T[0] = time.perf_counter()
-        _, total = self._sec_slots(self._sec_order)
-        h = w.winfo_reqheight()
-        y = e.y_root - self.home_wrap.winfo_rooty() - d["grab"]
-        y = max(-10, min(total - h + 10, y))
-        if ud.IS_WIN:
-            _dwm_flush()
-        self._sec_put(t, y)
-        # ახალი ადგილი: რიგი, რომელშიც გადათრეული განყოფილების ადგილი ყველაზე ახლოსაა მის ამჟამინდელ მდებარეობასთან
-        others = [x for x in self._sec_order if x != t]
-        best, best_d = self._sec_order, None
-        for k in range(len(others) + 1):
-            cand = others[:k] + [t] + others[k:]
-            sl, _ = self._sec_slots(cand)
-            dist = abs(sl[t][0] - y)
-            if best_d is None or dist < best_d:
-                best, best_d = cand, dist
-        if best != self._sec_order:
-            self._sec_order = best
-            self._home_layout(animate=True)
-        paint_sync(self.home_wrap)
+        d["py"] = e.y_root - self.home_wrap.winfo_rooty()
+        self._sec_kick()
 
     def _sec_release(self, e):
         d, self._sec_drag = self._sec_drag, None
         if not d or not d.get("on"):
             return
         t = d["sid"]
+        # საბოლოო რიგი: ვინც ნახევარზე მეტად გადაიწია (f ≥ 0.5) — გადათრეულის შემდეგ დგება
+        others = [x for x in d["order0"] if x != t]
+        before = [x for x in others if d["f"].get(x, 0) < 0.5]
+        after = [x for x in others if d["f"].get(x, 0) >= 0.5]
+        self._sec_order = before + [t] + after
         slots, _ = self._sec_slots(self._sec_order)
-        self._sec_anim(t, slots[t][0], ms=220)          # „ჩაჯდება“ თავის ადგილზე
+        for x, (y, _h) in slots.items():
+            self._sec_anim(x, y, ms=230)                 # ყველა რბილად „ჩაჯდება“ თავის ადგილზე
         if self.settings.get("home_order") != self._sec_order:
             self.settings["home_order"] = list(self._sec_order)
             ud.save_settings(self.settings)
@@ -3571,9 +3674,9 @@ class App(BaseTk):
         # v26: ეკრანზე მხოლოდ ხილული ეკრანი დგას. v25-ში ოთხივე ერთმანეთზე იდო და ყოველთვის იხატებოდა —
         # ჩაკეცილი პროგრამის აკეცვისას Windows ოთხივეს თავიდან ხატავდა და ~1 წამი ფანჯარა შავი ჩანდა.
         # დამალული ეკრანი ეკრანიდან იხსნება (place_forget) — მისი შიგთავსი და განლაგება ხელუხლებელია.
-        frame.place(x=0, y=0, relwidth=1, relheight=1)
         prev = self.current
         if prev is frame:
+            frame.place(x=0, y=0, relwidth=1, relheight=1)
             return
         self.current = frame
         try:                                         # ფოკუსი დამალულ ეკრანის ველში არ უნდა დარჩეს (აკრეფა იქ წავიდოდა)
@@ -3582,16 +3685,115 @@ class App(BaseTk):
                 self.focus_set()
         except Exception:
             pass
-        cover = self._cover_show() if prev is not None else None
-        frame.lift()
-        if cover is None:
-            self._unmap_others()
-            return
+        # v55: ეკრანის ფოტო (wincap) აღარ გამოიყენება — მისი გადაღება/ჩვენება 0.5–1.7 წამს იკავებდა და ახალი
+        # ეკრანი ამ დროს ქვემოდან ნელა „ამოდიოდა“. ახლა ხატვა ჩერდება, ახალი ეკრანი ფარულად ლაგდება და იხატება,
+        # შემდეგ ერთ კადრში ჩნდება — ძველიდან ახალზე პირდაპირ, შუალედური მდგომარეობის გარეშე.
+        t0 = time.perf_counter()
+        trans = self._trans_begin(prev, frame) if prev is not None else None
+        frz = trans is None
+        if frz:
+            self._freeze(True)
         try:
-            self.update_idletasks()                  # ახალი ეკრანი იხატება ფოტოს ქვეშ
+            theme.ensure(frame)                      # ღამის/დღის რეჟიმი ჯერ არ გადაერთო ამ ეკრანზე
+            # v55: ყველა ეკრანი ერთხელ დაიდება და დადებული რჩება — გადართვა = მხოლოდ წინ ამოწევა. ადრე დამალული
+            # ეკრანი ეკრანიდან იხსნებოდა (place_forget) და ყოველ გამოჩენაზე Windows მის ათასობით ელემენტს თავიდან
+            # ქმნიდა/ალაგებდა (~0.5 წმ). ჩაკეცვა-აკეცვის შავ კადრებს ახლა wincap.RestoreGuard ფარავს.
+            for fr in self._screens():
+                if not fr.winfo_manager():
+                    fr.place(x=0, y=0, relwidth=1, relheight=1)
+            frame.lift()
+            if frz:
+                self.update_idletasks()
         except tk.TclError:
             pass
-        self.after(30, lambda: self._cover_fade(cover, time.perf_counter()))
+        finally:
+            if frz:
+                self._freeze(False)
+        paint_sync(self)
+        if self._perf:
+            import perf
+            perf.mark(f"show {frame.winfo_name()}: {1000 * (time.perf_counter() - t0):.0f}ms theme={theme.MODE}",
+                      self._perf)
+        self._trans_end(trans)
+
+    XFADE_MS = 180                           # ძველი ეკრანიდან ახალზე გადადნობა (რბილი გახსნა)
+
+    def _trans_begin(self, prev, frame):
+        """გადასვლის დასაწყისი (დაჭერისთანავე): ძველი ეკრანის კადრი ზემოდან. თუ ახალი ეკრანი უკვე გვინახავს
+        (მისი ბოლო კადრი შენახულია), ის ძველის ქვეშ იდება და გადადნობა მაშინვე იწყება — ცალკე ნაკადში, სანამ
+        Tk ნამდვილ ეკრანს ხატავს. პირველ გახსნაზე გადადნობა ეკრანის დახატვის შემდეგ იწყება."""
+        self._trans_abort()
+        if not ud.IS_WIN or self.state() not in ("zoomed", "normal"):
+            return None
+        try:
+            import wincap
+            old = wincap.Snapshot(self)
+        except Exception:
+            return None
+        snaps = self.__dict__.setdefault("_snaps", {})
+        new = snaps.get(frame)
+        if new is not None and (new.w, new.h) != (old.w, old.h):
+            new.free()
+            snaps.pop(frame, None)
+            new = None
+        st = {"old": old, "prev": prev, "frame": frame, "under": None, "top": None}
+        try:
+            if new is not None:
+                st["under"] = wincap.Overlay(self, new)
+            st["top"] = wincap.Overlay(self, old)
+        except Exception:
+            self._trans_close(st)
+            old.free()
+            return None
+        if new is not None:
+            st["done"] = []
+            wincap.fade_async(st["top"], self.XFADE_MS, st["done"])
+        self._trans = st
+        return st
+
+    def _trans_end(self, st):
+        if st is None:
+            return
+        snaps = self.__dict__.setdefault("_snaps", {})
+        was = snaps.get(st["prev"])
+        if was is not None and was is not st["old"]:
+            was.free()
+        snaps[st["prev"]] = st["old"]               # წასული ეკრანის კადრი — შემდეგ დაბრუნებაზე მყისიერი გადასვლისთვის
+        if "done" not in st:
+            import wincap
+            st["done"] = []
+            wincap.fade_async(st["top"], self.XFADE_MS, st["done"])
+        self._trans_poll(st)
+
+    def _trans_poll(self, st):
+        if getattr(self, "_trans", None) is not st:
+            return
+        if st["done"]:
+            self._trans_close(st)
+            self._trans = None
+            return
+        self.after(15, lambda: self._trans_poll(st))
+
+    def _trans_close(self, st):
+        for k in ("top", "under"):
+            ov = st.get(k)
+            if ov is not None:
+                ov.close()
+                st[k] = None
+
+    def _trans_abort(self):
+        st = getattr(self, "_trans", None)
+        if st is not None:
+            self._trans_close(st)
+            self._trans = None
+
+    def _snaps_clear(self):
+        for sn in self.__dict__.get("_snaps", {}).values():
+            try:
+                sn.free()
+            except Exception:
+                pass
+        self._snaps = {}
 
     def _cover_show(self):
         if not ud.IS_WIN or self.state() not in ("zoomed", "normal"):
@@ -6115,7 +6317,19 @@ class ModernWindow(tk.Toplevel):
         y = max(4, min(y, sh - h - 4))
         return x, y, w, h
 
-    def show(self):
+    def _swap_in(self, old):
+        if old is None:
+            self.show()
+            return
+        # ჯერ ახალი ფანჯარა ჩნდება (ძველის თავზე), შემდეგ ძველი ქრება — შუალედში ცარიელი ადგილი არ ჩანს
+        if ModernWindow._drop is old:
+            ModernWindow._drop = None
+        self.show(instant=True)
+        old.close(refocus=False, instant=True)
+
+    def show(self, instant=False):
+        """instant=True — ერთი ფანჯრის მეორით შეცვლა (მართვის პანელი ↔ შაბლონები): ცურვისა და გამოჩენის ანიმაციის
+        გარეშე, იმავე ადგილას — ერთი ფანჯარა მაშინვე მეორედ „იქცევა“."""
         if not self.body.winfo_manager():
             self.body.pack(fill="both", expand=True, padx=self._pad[0], pady=(self._pad[1], 12 if self.foot is None else 6))
         d = ModernWindow._drop
@@ -6125,7 +6339,7 @@ class ModernWindow(tk.Toplevel):
             except Exception:
                 pass
         x, y, w, h = self._geom()
-        dy = -8 if self.anchor is not None else 10
+        dy = 0 if instant else (-8 if self.anchor is not None else 10)
         self._x, self._yf = x, y
         self.geometry(f"{w}x{h}+{x}+{y + dy}")
         try:
@@ -6138,8 +6352,14 @@ class ModernWindow(tk.Toplevel):
         except tk.TclError:
             return self
         self._shown = True
-        self._slide(y + dy, y, time.perf_counter())
-        fade_window(self, 0.0, 1.0, 170)
+        if instant:
+            try:
+                self.attributes("-alpha", 1.0)
+            except tk.TclError:
+                pass
+        else:
+            self._slide(y + dy, y, time.perf_counter())
+            fade_window(self, 0.0, 1.0, 170)
         try:
             self.lift()
             self.focus_force()
@@ -6241,7 +6461,7 @@ class ModernWindow(tk.Toplevel):
             return
         self.after(400, self._watch)
 
-    def close(self, result=None, refocus=True):
+    def close(self, result=None, refocus=True, instant=False):
         if self._closing:
             return
         self._closing = True
@@ -6287,10 +6507,13 @@ class ModernWindow(tk.Toplevel):
                     parent.focus_force()
                 except Exception:
                     pass
-        try:
-            fade_window(self, float(self.attributes("-alpha")), 0.0, 130, kill)
-        except Exception:
+        if instant:
             kill()
+        else:
+            try:
+                fade_window(self, float(self.attributes("-alpha")), 0.0, 130, kill)
+            except Exception:
+                kill()
         if cb:
             try:
                 cb()
@@ -6577,7 +6800,7 @@ class ControlPanel(ModernWindow):
     TPL_COLOR = {"order": BLUE, "letter1": "#7A4FD6", "letterN": "#7A4FD6", "send": "#C2417A", "swap": BLUE}
     TPL_ORDER = ("letter1", "letterN", "order", "send", "swap")
 
-    def __init__(self, app, anchor):
+    def __init__(self, app, anchor, replace=None):
         super().__init__(app, "მართვის პანელი", "sliders", BLUE, width=560, anchor=anchor, align="right",
                          subtitle="ყველა ფილის პარამეტრები")
         f = app.f
@@ -6636,7 +6859,7 @@ class ControlPanel(ModernWindow):
         b.pack(fill="both", expand=True)
         if not n:
             b.configure(state="disabled")
-        self.show()
+        self._swap_in(replace)
 
     def _do(self, fn):
         # v46: ფოკუსი მთავარ ფანჯარას აღარ უბრუნდება — ადრე პანელის დახურვის ბოლოს (≈130 მწმ) ფოკუსი ბრუნდებოდა
@@ -6645,9 +6868,8 @@ class ControlPanel(ModernWindow):
         self.app.after(180, fn)
 
     def _templates(self):
-        anchor = self.anchor
-        self.close(refocus=False)
-        self.app.after(180, lambda: TemplatesWindow(self.app, anchor))
+        """შაბლონების ფანჯარა პანელის ადგილას — მაშინვე (ადრე პანელი ჯერ ქრებოდა, შემდეგ 0.2 წამში ჩნდებოდა ახალი)."""
+        TemplatesWindow(self.app, self.anchor, replace=self)
 
     def _r2(self):
         anchor = self.anchor
@@ -6979,7 +7201,7 @@ class TemplatesWindow(ModernWindow):
         order = list(ControlPanel.TPL_ORDER) + [k for k in ud.TEMPLATES if k not in ControlPanel.TPL_ORDER]
         return [k for k in order if k in ud.TEMPLATES]
 
-    def __init__(self, app, anchor):
+    def __init__(self, app, anchor, replace=None):
         super().__init__(app, "დოკუმენტების შაბლონები", "template", BLUE, width=560, anchor=anchor, align="right",
                          subtitle="რედაქტირება და აღდგენა")
         f = app.f
@@ -7028,7 +7250,8 @@ class TemplatesWindow(ModernWindow):
         if self._sa is not None:
             self.H = None
             self.after(10, self._fit)
-        self.show()
+        self._swap_in(replace)
+
 
     def _fit(self):
         """გადახვევის არე — MAX_ROWS სტრიქონის სიმაღლით."""
@@ -7054,9 +7277,7 @@ class TemplatesWindow(ModernWindow):
         self.app.after(180, fn)
 
     def _back(self):
-        anchor = self.anchor
-        self.close(refocus=False)
-        self.app.after(180, lambda: ControlPanel(self.app, anchor))
+        self.app._panel_win = ControlPanel(self.app, self.anchor, replace=self)
 
 
 # ---------------------------------------------------------------- შეხსენებები

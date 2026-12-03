@@ -16,6 +16,7 @@ PIL-ით დახატული სურათები (ღილაკი
 import base64
 import colorsys
 import io
+import time
 import weakref
 import tkinter as tk
 from tkinter import ttk
@@ -459,8 +460,18 @@ def _patch_sub():
     tk.Listbox.itemconfigure = tk.Listbox.itemconfig = _sub(tk.Listbox.itemconfigure)
 
 
-_patch()
-_patch_sub()
+def _disabled():
+    """დიაგნოსტიკა: settings.json → "theme_off": true — ფენა საერთოდ არ ირთვება (სიჩქარის შედარებისთვის)."""
+    try:
+        import userdata
+        return bool(userdata.load_settings().get("theme_off"))
+    except Exception:
+        return False
+
+
+if not _disabled():
+    _patch()
+    _patch_sub()
 
 
 def install(root, mode="light"):
@@ -529,8 +540,14 @@ def _png(pic):
 
 def photo(master, render):
     """render() → PIL სურათი (ფერებს bg()/fg()-ით იღებს დახატვის მომენტში). რეჟიმის შეცვლისას იმავე Tk
-    სურათში თავიდან იხატება."""
-    im = tk.PhotoImage(master=master, data=_png(render()))
+    სურათში თავიდან იხატება. v55: ImageTk (PIL → Tk პირდაპირ) — ადრე PNG-ად კოდირდებოდა და Tk-ში
+    იშიფრებოდა: ყოველი ღილაკის/კუთხის სურათი რამდენჯერმე ნელი იყო."""
+    pic = render()
+    try:
+        from PIL import ImageTk
+        im = ImageTk.PhotoImage(pic, master=master)
+    except Exception:
+        im = tk.PhotoImage(master=master, data=_png(pic))
     im._th_render = render
     try:
         _live.add(im)
@@ -539,20 +556,63 @@ def photo(master, render):
     return im
 
 
-def _redraw_images():
-    for im in list(_live):
-        try:
-            data = _png(im._th_render())
-            tmp = tk.PhotoImage(master=_root, data=data)
+def _redraw_one(im):
+    try:
+        pic = im._th_render()
+        if hasattr(im, "paste"):
+            im.paste(pic)
+        else:
+            tmp = tk.PhotoImage(master=_root, data=_png(pic))
             im.blank()
             im.tk.call(str(im), "copy", str(tmp))
             del tmp
-        except Exception:
+    except Exception:
+        pass
+
+
+_img_pending = []
+
+
+def _redraw_images(now=None):
+    """now — ხილულ ეკრანზე გამოყენებული სურათების სახელები: ისინი ახლავე; დანარჩენი — ფონურად (_chunk)."""
+    del _img_pending[:]
+    for im in list(_live):
+        if now is None or str(im) in now:
+            _redraw_one(im)
+        else:
+            _img_pending.append(im)
+
+
+def _used_images(sub):
+    """ქვეხის ვიჯეტებში ნაჩვენები სურათების სახელები (Label/Button image, Canvas-ის სურათები)."""
+    names = set()
+    for w in _walk(sub):
+        try:
+            if isinstance(w, tk.Canvas):
+                for it in w.find_all():
+                    if w.type(it) == "image":
+                        n = _orig_itemcget(w, it, "image")
+                        if n:
+                            names.add(str(n))
+            else:
+                for k in ("image", "selectimage"):
+                    try:
+                        n = _orig_cget(w, k)
+                    except tk.TclError:
+                        continue
+                    if n:
+                        names.add(str(n))
+        except tk.TclError:
             pass
+    return names
 
 
 # ---------------------------------------------------------------- გადართვა
 _COLOR_OPTS = BG_KEYS | FG_KEYS
+_FAST = {"Frame", "Label", "Canvas", "Toplevel", "Labelframe"}
+_old = {"mode": "light", "rev": {}}
+_pending = {}                     # ვიჯეტის სახელი → ვიჯეტი: ჯერ არ გადართულა (დამალული ეკრანები — ნაწილ-ნაწილ)
+_job = [None]
 
 
 def _walk(w):
@@ -561,85 +621,104 @@ def _walk(w):
         yield from _walk(c)
 
 
-def _snapshot(root):
-    """ყველა ვიჯეტის ფერი დღის ფერებად (ძველი რეჟიმის თარგმანის უკუგდებით)."""
-    snap = []
-    for w in _walk(root):
+def _light_old(n):
+    """ეკრანზე ნაჩვენები (ძველი რეჟიმის) ფერი → დღის ფერი."""
+    if _old["mode"] == "dark":
+        return _old["rev"].get(n, n)
+    return n
+
+
+def _collect(w):
+    """ერთი ვიჯეტის დღის ფერები. სწრაფი გზა: ფრეიმს/წარწერას/Canvas-ს ფერები ჩვენვე გვაქვს დამახსოვრებული —
+    Tk-ს აღარ ვეკითხებით (ათასობით ვიჯეტზე ეს გადართვის უმეტეს დროს იკავებდა)."""
+    mem = w.__dict__.get("_th_l") or {}
+    cls = w.winfo_class()
+    opts = {}
+    if cls in _FAST and "background" in mem:
+        opts = {k: v for k, v in mem.items() if k in _COLOR_OPTS}
+        if cls == "Label" and "foreground" not in opts:
+            opts["foreground"] = "#000000"
+    else:
         try:
             conf = tk.Misc.configure(w) if not hasattr(w, "_o") else tk.Canvas.configure(w)
         except Exception:
-            continue
-        opts = {}
-        mem = w.__dict__.get("_th_l") or {}
+            conf = {}
         for k, v in (conf or {}).items():
             if k in _COLOR_OPTS and isinstance(v, tuple) and len(v) >= 5:
                 if k in mem:
                     opts[k] = mem[k]
                     continue
-                cur = str(v[4]) if v[4] is not None else ""
-                n = norm(cur)
+                n = norm(str(v[4]) if v[4] is not None else "")
                 if n:
-                    opts[k] = light(n)
-        items = []
-        if isinstance(w, tk.Canvas):
-            try:
-                imem = w.__dict__.get("_th_items") or {}
-                for it in w.find_all():
-                    t = w.type(it)
-                    io_ = {}
-                    for k in ("fill", "outline"):
-                        if (str(it), k) in imem:
-                            if imem[(str(it), k)]:
-                                io_[k] = imem[(str(it), k)]
-                            continue
-                        try:
-                            v = _orig_itemcget(w, it, k)
-                        except tk.TclError:
-                            continue
-                        n = norm(v) if v else None
-                        if n:
-                            io_[k] = light(n)
-                    if io_:
-                        items.append((it, t, io_))
-            except tk.TclError:
-                pass
-        tags = []
-        if isinstance(w, tk.Text):
-            try:
-                tmem = w.__dict__.get("_th_tags") or {}
-                for tg in w.tag_names():
-                    to = {}
-                    for k in ("background", "foreground", "selectbackground", "selectforeground"):
-                        if (str(tg), k) in tmem:
-                            if tmem[(str(tg), k)]:
-                                to[k] = tmem[(str(tg), k)]
-                            continue
-                        try:
-                            v = w.tag_cget(tg, k)
-                        except tk.TclError:
-                            continue
-                        n = norm(str(v)) if v else None
-                        if n:
-                            to[k] = light(n)
-                    if to:
-                        tags.append((tg, to))
-            except tk.TclError:
-                pass
-        snap.append((w, opts, items, tags))
-    return snap
-
-
-def _apply(snap):
-    for w, opts, items, tags in snap:
+                    opts[k] = _light_old(n)
+    items = []
+    if isinstance(w, tk.Canvas):
         try:
-            if opts:
-                # ჯერ ფონი — ტექსტი მის მიხედვით ითარგმნება
-                o = {k: v for k, v in opts.items() if k in BG_KEYS}
-                o.update({k: v for k, v in opts.items() if k in FG_KEYS})
-                # ზოგიერთი ვიჯეტი (Label-ის გლიფი, RButton) configure-ს თავისებურად ამუშავებს — ბაზის ვერსიით
-                tk.Misc.configure(w, **o) if not isinstance(w, tk.Canvas) else tk.Canvas.configure(w, **o)
-        except Exception:
+            imem = w.__dict__.get("_th_items") or {}
+            for it in w.find_all():
+                t = None
+                io_ = {}
+                for k in ("fill", "outline"):
+                    lv = imem.get((str(it), k))
+                    if lv is not None:
+                        if lv:
+                            io_[k] = lv
+                        continue
+                    if t is None:
+                        t = w.type(it)
+                    if t in ("image", "window", "bitmap") or (k == "outline" and t in ("text", "line")):
+                        continue
+                    try:
+                        v = _orig_itemcget(w, it, k)
+                    except tk.TclError:
+                        continue
+                    n = norm(v) if v else None
+                    if n:
+                        io_[k] = _light_old(n)
+                if io_:
+                    items.append((it, t or w.type(it), io_))
+        except tk.TclError:
             pass
+    tags = []
+    if isinstance(w, tk.Text):
+        try:
+            tmem = w.__dict__.get("_th_tags") or {}
+            for tg in w.tag_names():
+                to = {}
+                for k in ("background", "foreground", "selectbackground", "selectforeground"):
+                    lv = tmem.get((str(tg), k))
+                    if lv is not None:
+                        if lv:
+                            to[k] = lv
+                        continue
+                    try:
+                        v = w.tag_cget(tg, k)
+                    except tk.TclError:
+                        continue
+                    n = norm(str(v)) if v else None
+                    if n:
+                        to[k] = _light_old(n)
+                if to:
+                    tags.append((tg, to))
+        except tk.TclError:
+            pass
+    return opts, items, tags
+
+
+def _apply_one(w):
+    try:
+        if not w.winfo_exists():
+            return
+        opts, items, tags = _collect(w)
+        if opts:
+            # ჯერ ფონი — ტექსტი მის მიხედვით ითარგმნება. Misc._configure — app.py-ის configure-ის „პაჩის“
+            # (Rounder.touch) გარეშე: ათასობით კუთხის თავიდან დახატვა აქ საჭირო არ არის
+            o = {k: v for k, v in opts.items() if k in BG_KEYS}
+            o.update({k: v for k, v in opts.items() if k in FG_KEYS})
+            try:
+                w._configure("configure", o, None)
+            except tk.TclError:
+                pass
         for it, t, io_ in items:
             try:
                 w.__dict__["_th_item"] = t
@@ -653,18 +732,46 @@ def _apply(snap):
                 w.tag_configure(tg, **to)
             except Exception:
                 pass
-
-
-def _combobox_popdowns(root):
-    for w in _walk(root):
         if isinstance(w, ttk.Combobox):
             try:
                 pd = w.tk.call("ttk::combobox::PopdownWindow", w)
-                lb = f"{pd}.f.l"
-                w.tk.call(lb, "configure", "-background", bg("#FFFFFF"), "-foreground", fg("#1E2A38"),
+                w.tk.call(f"{pd}.f.l", "configure", "-background", bg("#FFFFFF"), "-foreground", fg("#1E2A38"),
                           "-selectbackground", bg("#2E6BD9"), "-selectforeground", "#FFFFFF")
             except tk.TclError:
                 pass
+    except tk.TclError:
+        pass
+
+
+def ensure(sub):
+    """დამალული ეკრანი ჩნდება — მისი ჯერ გადაურთველი ვიჯეტები ახლავე (app._show-იდან, ხატვის შეჩერებისას)."""
+    if not _pending:
+        return
+    pre = str(sub)
+    for name in [n for n in _pending if n == pre or n.startswith(pre + ".")]:
+        w = _pending.pop(name, None)
+        if w is not None:
+            _apply_one(w)
+
+
+def _flush_all():
+    while _pending:
+        _, w = _pending.popitem()
+        _apply_one(w)
+
+
+def _chunk():
+    """დამალული ეკრანები — ფონურად, პატარა ნაწილებად (პროგრამა ამ დროსაც პასუხობს)."""
+    _job[0] = None
+    t0 = time.perf_counter()
+    while _img_pending and time.perf_counter() - t0 < 0.012:
+        _redraw_one(_img_pending.pop())
+    while _pending and time.perf_counter() - t0 < 0.012:
+        name = next(iter(_pending))
+        w = _pending.pop(name)
+        _apply_one(w)
+    if (_pending or _img_pending) and _root is not None:
+        _job[0] = _root.after(15, _chunk)
 
 
 def title_bar(win):
@@ -691,13 +798,21 @@ def on_change(fn):
     _listeners.append(fn)
 
 
-def set_mode(root, mode):
-    """რეჟიმის გადართვა მუშაობისას: ყველა ვიჯეტი, ttk სტილი და სურათი ახალ ფერებს იღებს — ქეისი არ იკარგება."""
+def set_mode(root, mode, defer=()):
+    """რეჟიმის გადართვა მუშაობისას — ქეისი არ იკარგება. ხილული ნაწილი (და ღია ფანჯრები) ახლავე, ერთიანად;
+    defer — დამალული ეკრანები: ფონურად ნაწილ-ნაწილ, ან ეკრანის გამოჩენისას (ensure)."""
     global MODE
     mode = "dark" if mode == "dark" else "light"
     if mode == MODE:
         return
-    snap = _snapshot(root)
+    if _job[0] is not None:
+        try:
+            root.after_cancel(_job[0])
+        except Exception:
+            pass
+        _job[0] = None
+    _flush_all()                              # წინა გადართვის დაუსრულებელი ნაწილი — ძველი წესით
+    _old["mode"], _old["rev"] = MODE, dict(_rev)
     MODE = mode
     _memo_bg.clear(); _memo_fg.clear(); _rev.clear()
     for kind, style, kw in list(_style_log):
@@ -710,14 +825,31 @@ def set_mode(root, mode):
         except Exception:
             pass
     _option_db()
-    _apply(snap)
-    _redraw_images()
-    _combobox_popdowns(root)
+    while _img_pending:                       # წინა გადართვის დაუსრულებელი სურათები
+        _redraw_one(_img_pending.pop())
+    later = tuple(str(d) for d in defer)
+    for w in _walk(root):
+        name = str(w)
+        if later and any(name == p or name.startswith(p + ".") for p in later):
+            _pending[name] = w
+        else:
+            _apply_one(w)
+    if later:
+        now = set()
+        for c in root.winfo_children():
+            if str(c) not in later:
+                now |= _used_images(c)
+        _redraw_images(now)
+    else:
+        _redraw_images()
     for fn in list(_listeners):
         try:
             fn()
         except Exception:
             pass
-    for w in _walk(root):
-        if isinstance(w, (tk.Tk, tk.Toplevel)):
-            title_bar(w)
+    title_bar(root)
+    for c in root.winfo_children():
+        if isinstance(c, tk.Toplevel):
+            title_bar(c)
+    if _pending or _img_pending:
+        _job[0] = root.after(300, _chunk)
