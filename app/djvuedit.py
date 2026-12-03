@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""DjVu-ს გვერდების წაშლა — მთლიანად ადგილობრივად, ინტერნეტისა და გარე პროგრამების გარეშე.
+"""DjVu-ს გვერდების წაშლა და მობრუნება — მთლიანად ადგილობრივად, ინტერნეტისა და გარე პროგრამების გარეშე.
 
 რატომ ცალკე მოდული: djvu_rs-ს (რომლითაც პროგრამა DjVu-ს კითხულობს) გვერდის წაშლა არ შეუძლია, DjVuLibre-ის
 პროგრამები (djvm) კი Windows-ზე დაყენებული არ არის. ამიტომ მრავალგვერდიან (bundled) DjVu ფაილს თავად ვაწყობთ:
@@ -523,37 +523,85 @@ def page_count(data):
     return sum(1 for f in info["files"] if f["flags"] & 0x3F == 1)
 
 
-def delete_pages(data, remove):
-    """data — DjVu ფაილის ბაიტები; remove — წასაშლელი გვერდების ნომრები (0-დან). ბრუნავს ახალ ბაიტებს."""
+# DjVu-ს INFO-ს „flags“ ბაიტის ქვედა 3 ბიტი — გვერდის მობრუნება (DjVuLibre, DjVuInfo.h): 1 — 0°, 5 — 90° საათის
+# ისრის მიმართულებით, 2 — 180°, 6 — 270° (= 90° საწინააღმდეგოდ). სურათი არ იცვლება — მხოლოდ ეს ნიშანი,
+# ამიტომ ხარისხი არ იკარგება და djvu_rs (რომლითაც პროგრამა კითხულობს) გვერდს უკვე მობრუნებულს ხატავს.
+_ROT_CODE = {0: 1, 90: 5, 180: 2, 270: 6}
+_CODE_ROT = {1: 0, 5: 90, 2: 180, 6: 270}
+
+
+def _rotate_form(comp, deg):
+    """FORM:DJVU კომპონენტი (სათაურით) → იგივე, INFO-ში deg გრადუსით (საათის ისრით) დამატებით მობრუნებული."""
+    deg %= 360
+    if not deg:
+        return comp
+    if comp[8:12] != b"DJVU":
+        raise DjvuError("DjVu-ს გვერდი დაზიანებულია")
+    size = struct.unpack(">I", comp[4:8])[0]
+    out = bytearray(b"DJVU")
+    found = False
+    for cid, p, n in _chunks(comp, 12, 8 + size):
+        body = bytes(comp[p + 8:p + 8 + n])
+        if cid == "INFO" and not found:
+            found = True
+            if len(body) < 5:
+                raise DjvuError("DjVu-ს გვერდის აღწერა (INFO) დაზიანებულია")
+            # მოკლე (ძველი) INFO — ნაგულისხმევით ვავსებთ: ვერსია 0.24 (ბაიტი 4 უკვე არის), 300 dpi, გამა 2.2
+            b = bytearray(body) + bytes(max(0, 10 - len(body)))
+            if len(body) < 6:
+                b[5] = 0
+            if len(body) < 8:
+                b[6:8] = (300).to_bytes(2, "little")
+            if len(body) < 9:
+                b[8] = 22
+            cur = _CODE_ROT.get(b[9] & 7, 0) if len(body) >= 10 else 0
+            b[9] = (b[9] & 0xF8 if len(body) >= 10 else 0) | _ROT_CODE[(cur + deg) % 360]
+            body = bytes(b)
+        out += cid.encode("latin-1") + struct.pack(">I", len(body)) + body + (b"\0" if len(body) & 1 else b"")
+    if not found:
+        raise DjvuError("DjVu-ს გვერდის აღწერა (INFO) ვერ მოიძებნა")
+    return b"FORM" + struct.pack(">I", len(out)) + bytes(out)
+
+
+def edit_pages(data, remove=(), rotate=None):
+    """data — DjVu ფაილის ბაიტები; remove — წასაშლელი გვერდები (0-დან); rotate — {გვერდი: გრადუსი საათის ისრით}
+    (90/180/270). ბრუნავს ახალ ბაიტებს. გვერდის ნომრები ძველი ფაილისაა (წაშლამდე)."""
     data = bytes(data)
     remove = set(int(x) for x in remove)
+    rotate = {int(k): int(v) % 360 for k, v in (rotate or {}).items() if int(v) % 360}
     info = _parse(data)
-    if info is None:
-        raise DjvuError("დოკუმენტს ერთი გვერდი აქვს — წასაშლელი არაფერია")
+    if info is None:                                      # ერთგვერდიანი — FORM:DJVU მთლიანად
+        if remove:
+            raise DjvuError("დოკუმენტს ერთი გვერდი აქვს — წასაშლელი არაფერია")
+        size = struct.unpack(">I", data[8:12])[0]
+        return b"AT&T" + _rotate_form(data[4:12 + size], rotate.get(0, 0))
     keep, page = [], 0
     for f in info["files"]:
         t = f["flags"] & 0x3F
         if t == 1:                                        # გვერდი
             if page not in remove:
-                keep.append(f)
+                keep.append((f, rotate.get(page, 0)))
             page += 1
         elif t == 2:                                      # მინიატიურები — გვერდებს აღარ შეესაბამება, ვშლით
             continue
         else:                                             # საერთო ლექსიკონი/ანოტაცია — რჩება
-            keep.append(f)
-    if not any(f["flags"] & 0x3F == 1 for f in keep):
+            keep.append((f, 0))
+    if not any(f["flags"] & 0x3F == 1 for f, _ in keep):
         raise DjvuError("ყველა გვერდის წაშლა შეუძლებელია — დოკუმენტში ერთი გვერდი მაინც უნდა დარჩეს")
     comps = []
-    for f in keep:
+    for f, deg in keep:
         p = f["ofs"]
         if data[p:p + 4] != b"FORM":
             raise DjvuError("DjVu-ს სარჩევი დაზიანებულია")
         size = struct.unpack(">I", data[p + 4:p + 8])[0]
-        comps.append(data[p:p + 8 + size])
-    # სარჩევის შეკუმშული ნაწილი (ზომები, ტიპები, სახელები) — ტიპები/სახელები უცვლელია
+        c = data[p:p + 8 + size]
+        comps.append(_rotate_form(c, deg) if deg else c)
+    keep = [f for f, _ in keep]
+    # სარჩევის შეკუმშული ნაწილი (ზომები, ტიპები, სახელები) — ტიპები/სახელები უცვლელია; ზომა — ახალი
+    # (მობრუნებისას მოკლე INFO შეიძლება გაიზარდოს)
     z = bytearray()
-    for f in keep:
-        z += f["size"].to_bytes(3, "big")
+    for c in comps:
+        z += len(c).to_bytes(3, "big")
     for f in keep:
         z.append(f["flags"])
     for f in keep:
@@ -576,6 +624,14 @@ def delete_pages(data, remove):
     for c in comps:
         body += c + (b"\0" if len(c) & 1 else b"")
     return b"AT&T" + b"FORM" + struct.pack(">I", len(body)) + bytes(body)
+
+
+def delete_pages(data, remove):
+    """data — DjVu ფაილის ბაიტები; remove — წასაშლელი გვერდების ნომრები (0-დან). ბრუნავს ახალ ბაიტებს."""
+    data = bytes(data)
+    if _parse(data) is None:
+        raise DjvuError("დოკუმენტს ერთი გვერდი აქვს — წასაშლელი არაფერია")
+    return edit_pages(data, remove)
 
 
 def delete_pages_file(path, remove):

@@ -50,7 +50,7 @@ import render  # noqa: E402
 import userdata as ud  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "56"
+VERSION = "57"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -1082,14 +1082,15 @@ class Banner(tk.Frame):
         return self._text if key == "text" else super().cget(key)
 
 
-def paint_sync(w):
+def paint_sync(w, full=False):
     """ახლავე, ბოლომდე დახატვა: geometry → Windows-ის WM_PAINT ახლავე → Tk-ის Expose → idle-ში ხატვა.
-    მოძრავი ელემენტების (გადახვევა, ამომავალი ზოლი) ყოველ კადრში — თორემ Windows დაუხატავ ზოლებს კოპირებს."""
+    მოძრავი ელემენტების (გადახვევა, ამომავალი ზოლი) ყოველ კადრში — თორემ Windows დაუხატავ ზოლებს კოპირებს.
+    full=True — ყველაფერი თავიდან (RDW_INVALIDATE)."""
     w.update_idletasks()
     if ud.IS_WIN:
         try:
             import ctypes
-            ctypes.windll.user32.RedrawWindow(w.winfo_id(), None, None, 0x0100 | 0x0080)
+            ctypes.windll.user32.RedrawWindow(w.winfo_id(), None, None, 0x0100 | 0x0080 | (0x0001 if full else 0))
         except Exception:
             pass
     try:
@@ -1097,7 +1098,7 @@ def paint_sync(w):
         one = getattr(w.tk, "dooneevent", None)
         if one is not None:
             flags = _tkinter.WINDOW_EVENTS | _tkinter.DONT_WAIT
-            for _ in range(400):
+            for _ in range(3000):
                 if not one(flags):
                     break
     except Exception:
@@ -1214,6 +1215,32 @@ class BottomBanner(tk.Frame):
         return self.b.cget("text") if key == "text" else super().cget(key)
 
 
+def rounded_crop(master, pil, r=8, outside=CARD, border=BORDER):
+    """დოკუმენტიდან ამოჭრილი სურათი — გლუვად მომრგვალებული კუთხეებით და 1px ჩარჩოთი, თავად სურათში დახატული.
+    v57: ადრე ჩარჩოს Tk ხატავდა, კუთხეებს კი ცალკე პატარა ფანჯრები ფარავდა — ღამის რეჟიმში და გადართვისას
+    მინდობილობის სურათის კუთხეებთან „სიმბოლოები“ (მუქი კვადრატები) ჩანდა. გარე ფერი რეჟიმს მიჰყვება (theme.photo)."""
+    src = pil.convert("RGB")
+
+    def render():
+        from PIL import Image, ImageDraw
+        w, h = src.size
+        W, H = w + 2, h + 2
+        S = 4
+        mask = Image.new("L", (W * S, H * S), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, W * S - 1, H * S - 1], radius=r * S, fill=255)
+        mask = mask.resize((W, H), Image.LANCZOS)
+        inner = Image.new("L", (W * S, H * S), 0)
+        ImageDraw.Draw(inner).rounded_rectangle([S, S, W * S - 1 - S, H * S - 1 - S], radius=max(1, r - 1) * S, fill=255)
+        inner = inner.resize((W, H), Image.LANCZOS)
+        out = Image.new("RGB", (W, H), theme.bg(outside))
+        out.paste(Image.new("RGB", (W, H), theme.bg(border)), (0, 0), mask)
+        pic = Image.new("RGB", (W, H), theme.bg(border))
+        pic.paste(src, (1, 1))
+        out.paste(pic, (0, 0), inner)
+        return out
+    return theme.photo(master, render)
+
+
 class SideCrop:
     """ხელშეკრულებაში კალმით ჩაწერილი თარიღის სურათი — **ველის გვერდით** (v35), არა ქვემოთ.
     ადრე სურათი ველის ქვეშ ჩნდებოდა და ბარათის ყველა შემდეგ ველს ქვემოთ წევდა. ახლა ის სტრიქონის
@@ -1223,8 +1250,8 @@ class SideCrop:
 
     def __init__(self, master, row):
         self.row, self.pic, self.pop = row, None, None
-        self.lbl = tk.Label(master, bg=CARD, bd=0, highlightthickness=1, highlightbackground=BORDER, cursor="hand2")
-        self.lbl._no_round = True
+        self.lbl = tk.Label(master, bg=CARD, bd=0, highlightthickness=0, cursor="hand2")
+        self.lbl._no_round = True                   # კუთხეები სურათშივეა დახატული (rounded_crop)
         self.lbl.bind("<Enter>", self._pop_show)
         self.lbl.bind("<Leave>", self._pop_hide)
 
@@ -1243,7 +1270,7 @@ class SideCrop:
                                 min(pil.height, box[3] + p)))
             small = pil.copy(); small.thumbnail((room, self.H))
             big = pil.copy(); big.thumbnail((480, 180))
-            self._small, self._big = ImageTk.PhotoImage(small), ImageTk.PhotoImage(big)
+            self._small, self._big = rounded_crop(self.lbl, small), ImageTk.PhotoImage(big)
             self.lbl.configure(image=self._small)
             self.lbl.place(in_=self.row, relx=1.0, x=-2, rely=1.0, y=0, anchor="se")
             self.lbl.lift()
@@ -1766,67 +1793,41 @@ tk.Misc.deletecommand = _safe_deletecommand
 
 
 class Rounder:
-    """Tk-ს მომრგვალებული ღილაკები/ველები არ აქვს. ამიტომ ყოველი ღილაკის, ველის, ჩამოსაშლელის და
-    ასარჩევი ღილაკის ოთხ კუთხეზე ვადებთ პატარა სურათს (PIL-ით, გლუვი/anti-aliased): გარეთ — მშობლის
-    ფონი, შიგნით — ველის ფონი, რკალი — ჩარჩოს ფერი. ფერები იცვლება (მაუსი, ფოკუსი, ველის სტატუსი) —
-    ამიტომ კუთხეები პერიოდულად მოწმდება და საჭიროებისას ხელახლა იხატება. ახალი ველები (ფაილის
-    სტრიქონი, ახალი სლოტი) ავტომატურად ემატება. მოსანიშნ კვადრატს (Checkbutton) — მომრგვალებული ხატულა.
-    გამონაკლისი: ვიჯეტი, რომელსაც `_no_round = True` აქვს."""
-    SS = 4                                   # სუპერსემპლინგი გლუვი რკალისთვის
+    """მომრგვალებული ბარათები, ფილები, ველები და ფერადი წარწერები.
+
+    v57 — ხატვის ახალი წესი. ადრე ყოველი მომრგვალებული ელემენტის ოთხ კუთხეზე ცალკე პატარა ფანჯარა (Label
+    სურათით) იდებოდა: პროგრამაში ~470 ასეთი ფანჯარა იყო (ყველა ელემენტის ~40%). Windows თითოეულ ფანჯარას
+    ცალკე ხატავს, ამიტომ გაშვებისას, აკეცვისას და ეკრანის გადართვისას ბარათები ნაწილ-ნაწილ, შავად ჩნდებოდა,
+    ფერის ყოველი ცვლილებისას კი კუთხეები თავიდან იხატებოდა და წამიერად ძველ ფერში რჩებოდა („სიმბოლოები“).
+    ახლა თავად ელემენტის ფანჯარას აქვს მომრგვალებული ფორმა (Windows-ის „ფანჯრის არე“, SetWindowRgn): კუთხეში
+    ის, რაც ქვეშაა (მშობელი, ჩრდილი), Windows-ის მიერ ავტომატურად ჩანს. დამატებითი ფანჯარა აღარ არსებობს,
+    ფერის შეცვლა კუთხეებს აღარ ეხება, ხატვა კი ერთ ნაბიჯად ხდება. გამონაკლისი: `_no_round = True`."""
     IMG_MAX = 3000
 
     def __init__(self, app):
         global _ROUNDER
         _ROUNDER = self
         self.app = app
-        self.items = {}                      # ვიჯეტი → [კუთხეები, ბოლო გასაღები]
-        self.imgs = collections.OrderedDict()  # ბოლოს გამოყენებული სურათები (ზღვრით — ანიმაციის შუალედური ფერები)
+        self.items = {}                      # ვიჯეტი → [რადიუსი, ბოლო ზომა (w, h)]
+        self.imgs = {}                       # (თავსებადობა — toggle_theme ასუფთავებს)
         self.cb_imgs = None
+        self._api = None
+        if ud.IS_WIN:
+            try:
+                import ctypes
+                from ctypes import wintypes
+                g, u = ctypes.windll.gdi32, ctypes.windll.user32
+                g.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
+                g.CreateRoundRectRgn.restype = wintypes.HRGN
+                g.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+                u.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+                u.SetWindowRgn.restype = ctypes.c_int
+                self._api = (g, u)
+            except Exception:
+                self._api = None
         app.after(300, self._discover)
-        app.after(350, self._refresh)
 
-    # -------------------------------------------------- სურათები
-    def _img(self, outside, inside, border, r, bw, which):
-        key = (outside, inside, border, r, bw, which)
-        im = self.imgs.get(key)
-        if im is not None:
-            self.imgs.move_to_end(key)
-        else:
-            def render():
-                from PIL import Image, ImageDraw
-                # ფერები — დახატვის მომენტის რეჟიმით (theme: ღამის რეჟიმში თავიდან იხატება)
-                out_, brd_ = theme.bg(outside), theme.bg(border)
-                # გამჭვირვალე ფერის ფანჯარაში (ამომხტარი შეტყობინება) კიდე მკვეთრი უნდა იყოს — შერეული
-                # პიქსელი გამჭვირვალე ფერთან ვარდისფერ „კანტად“ ჩანდა
-                S = 1 if outside == ui.KEY else self.SS
-                n = r * S
-                pic = Image.new("RGB", (n, n), out_)
-                d = ImageDraw.Draw(pic)
-                cx = n if which in ("nw", "sw") else 0
-                cy = n if which in ("nw", "ne") else 0
-                R = n
-                # inside შეიძლება ორფეროვანი იყოს: (ზედა ფერი, ზედა ნაწილის სიმაღლე px, ქვედა ფერი) — ფილის ზოლი
-                if isinstance(inside, tuple):
-                    top, split, bottom = inside
-                    fill = Image.new("RGB", (n, n), theme.bg(bottom))
-                    ImageDraw.Draw(fill).rectangle([0, 0, n, split * S - 1], fill=theme.bg(top))
-                else:
-                    fill = Image.new("RGB", (n, n), theme.bg(inside))
-                R2 = n - bw * S
-                if bw:
-                    d.ellipse([cx - R, cy - R, cx + R, cy + R], fill=brd_)
-                mask = Image.new("L", (n, n), 0)
-                ImageDraw.Draw(mask).ellipse([cx - R2, cy - R2, cx + R2, cy + R2], fill=255)
-                pic.paste(fill, (0, 0), mask)
-                if S > 1:
-                    pic = pic.resize((r, r), Image.LANCZOS)
-                return pic
-            im = theme.photo(self.app, render)
-            self.imgs[key] = im
-            while len(self.imgs) > self.IMG_MAX:      # ქეშიდან ამოგდებულს კუთხე თავად ინახავს (c._img) — არ ქრება
-                self.imgs.popitem(last=False)
-        return im
-
+    # -------------------------------------------------- მოსანიშნი კვადრატი (Checkbutton)
     def _checkbox_imgs(self):
         if self.cb_imgs:
             return self.cb_imgs
@@ -1847,7 +1848,7 @@ class Rounder:
         self.cb_imgs = out
         return out
 
-    # -------------------------------------------------- ფერები
+    # -------------------------------------------------- რომელი ელემენტი მრგვალდება
     def _hex(self, w, c):
         c = str(c)
         if c.startswith("#") and len(c) == 7:
@@ -1859,308 +1860,143 @@ class Rounder:
             return None
 
     def _wants(self, w):
-        if getattr(w, "_no_round", False) or getattr(w, "_corner", False):
+        if getattr(w, "_no_round", False):
             return None
-        if getattr(w, "_round_r", None):                 # ფილები/ჩრდილები — რადიუსი მითითებულია
+        if getattr(w, "_round_r", None):                 # ბარათები/ფილები/ჩრდილები — რადიუსი მითითებულია
             return w._round_r
         cls = w.winfo_class()
         try:
-            if cls in ("Button", "Menubutton"):
-                return 12
-            if cls == "Radiobutton":
-                return 10 if str(w.cget("indicatoron")) in ("0", "false") else None
             if cls in ("Entry", "TCombobox"):
-                return 7
+                return 5
             if cls == "Text":
                 hl = int(float(str(w.cget("highlightthickness"))))
-                return 7 if hl > 0 or self._hex(w, w.cget("bg")) != self._hex(w, w.master.cget("bg")) else None
+                return 5 if hl > 0 or self._hex(w, w.cget("bg")) != self._hex(w, w.master.cget("bg")) else None
             if cls == "Label":
-                # ყველა ფერადი წარწერა (სტატუსის ნიშანი, გაფრთხილება, გადახედვა, ლეგენდა, ჩასაგდები ველი,
-                # ამოჭრილი სურათი ჩარჩოთი) მომრგვალებულია — წვეტიანი კუთხე პროგრამაში არსად უნდა იყოს
+                # ფერადი წარწერა (სტატუსის ნიშანი, გაფრთხილება, ჩასაგდები ველი, ამოჭრილი სურათი ჩარჩოთი)
                 hl = int(float(str(w.cget("highlightthickness"))))
                 if hl > 0 or self._hex(w, w.cget("bg")) != self._hex(w, w.master.cget("bg")):
-                    return 10 if hl > 1 else 8
+                    return 8
         except Exception:
             return None
         return None
 
-    def _key(self, w, r):
+    # -------------------------------------------------- ფორმა
+    def _apply(self, w, force=False):
+        it = self.items.get(w)
+        if it is None:
+            return
         try:
-            outside = self._hex(w, w.master.cget("bg")) or BG
+            ww, hh = w.winfo_width(), w.winfo_height()
+        except tk.TclError:
+            return
+        if (ww, hh) == it[1] and not force:
+            return
+        it[1] = (ww, hh)
+        if self._api is None or ww < 3 or hh < 3:
+            return
+        r = max(2, min(it[0], ww // 2, hh // 2))
+        try:
+            g, u = self._api
+            rgn = g.CreateRoundRectRgn(0, 0, ww + 1, hh + 1, 2 * r, 2 * r)
+            if rgn and not u.SetWindowRgn(w.winfo_id(), rgn, True):
+                g.DeleteObject(rgn)                     # წარმატებისას რეგიონი Windows-ს ეკუთვნის
         except Exception:
-            outside = BG
-        cls = w.winfo_class()
-        if getattr(w, "_round_r", None):
-            iw = getattr(w, "_rc_inner", None)            # ფილა: ჩარჩო = ფრეიმის ფონი, შიგთავსი = შიდა ბარათი
-            if iw is not None:
-                return outside, self._hex(w, iw.cget("bg")) or CARD, self._hex(w, w.cget("bg")) or BORDER, 1
-            inside = self._hex(w, w.cget("bg")) or CARD
-            return outside, inside, inside, 0
-        if cls == "TCombobox":
-            st = ttk.Style()
-            inside = self._hex(w, st.lookup(str(w.cget("style")) or "TCombobox", "fieldbackground") or CARD) or CARD
-            focused = w.focus_get() is w
-            return outside, inside, BLUE if focused else BORDER, 1
-        hl = int(float(str(w.cget("highlightthickness") or 0)))
-        inside = self._hex(w, w.cget("bg")) or CARD
-        if cls == "Entry":
-            # გამორთულ/მხოლოდ-წასაკითხ ველს სხვა ფონი აქვს — ადრე კუთხეები თეთრად რჩებოდა
-            stt = str(w.cget("state"))
-            if stt == "disabled":
-                inside = self._hex(w, w.cget("disabledbackground")) or inside
-            elif stt == "readonly":
-                inside = self._hex(w, w.cget("readonlybackground")) or inside
-        if cls == "Radiobutton":
-            try:
-                if str(w.getvar(str(w.cget("variable")))) == str(w.cget("value")):
-                    inside = self._hex(w, w.cget("selectcolor")) or inside
-            except Exception:
-                pass
-        if hl:
-            try:
-                focused = w.focus_get() is w
-            except Exception:
-                focused = False
-            border = self._hex(w, w.cget("highlightcolor") if focused else w.cget("highlightbackground")) or BORDER
-        else:
-            border = inside
-        return outside, inside, border, hl
+            pass
 
-    # -------------------------------------------------- აღმოჩენა და განახლება
+    def _add(self, w, r):
+        self.items[w] = [r, None]
+        w.bind("<Configure>", lambda e, w=w: self._apply(w) if e.widget is w else None, add="+")
+        w.bind("<Destroy>", lambda e, w=w: self.items.pop(w, None) if e.widget is w else None, add="+")
+        self._apply(w)
+        iw = getattr(w, "_rc_inner", None)               # ფილა/ბარათი: ჩარჩო (გარე) + შიგთავსი (1px-ით შიგნით)
+        if iw is not None and iw not in self.items and not getattr(iw, "_no_round", False):
+            self._add(iw, max(2, r - 1))
+
+    # -------------------------------------------------- აღმოჩენა
     def _walk(self, w):
         yield w
         for ch in w.winfo_children():
             yield from self._walk(ch)
+
+    def _hidden_screens(self):
+        a = self.app
+        try:
+            cur = a.current
+            return {fr for fr in a._screens() if fr is not cur}
+        except Exception:
+            return set()
+
+    def _walk_live(self, root=None):
+        """ხილული ვიჯეტები: მიმდინარე ეკრანი + ღია ფანჯრები (დამალული ეკრანების გარეშე)."""
+        hid = self._hidden_screens()
+
+        def walk(w):
+            if w in hid:
+                return
+            yield w
+            for ch in w.winfo_children():
+                yield from walk(ch)
+        return walk(root or self.app)
+
+    def sync(self, frame):
+        """ეკრანი ახლა გამოჩნდება — მისი ახალი ელემენტები ახლავე (_show-იდან, გამოჩენამდე)."""
+        try:
+            self._discover_in(self._walk(frame))
+        except Exception:
+            pass
 
     def _discover(self):
         if scrolling(0.4):
             self.app.after(900, self._discover)
             return
         try:
-            for w in self._walk(self.app):
-                if w in self.items:
-                    continue
-                try:
-                    if w.winfo_class() == "Checkbutton" and str(w.cget("indicatoron")) not in ("0", "false"):
-                        off, on = self._checkbox_imgs()
-                        bg = w.cget("bg")
-                        w.configure(indicatoron=0, image=off, selectimage=on, compound="left", relief="flat",
-                                    offrelief="flat", overrelief="flat", bd=0, selectcolor=bg, activebackground=bg,
-                                    padx=4, cursor="hand2")
-                        w._no_hover = True
-                        self.items[w] = None
-                        continue
-                except tk.TclError:
-                    pass
-                r = self._wants(w)
-                if r:
-                    self._add(w, r)
+            self._discover_in(self._walk_live())
         except Exception:
             pass
         self.app.after(900, self._discover)
 
-    def _add(self, w, r):
-        if w.winfo_class() in ("Button", "Menubutton", "Radiobutton"):
-            # Windows-ზე ღილაკს ფოკუსის თხელი (სისტემური ფერის) ჩარჩო აქვს — მომრგვალებულ კუთხეს ამახინჯებს.
-            # Radiobutton: Windows ჩარჩოს (highlight) სწორ მხარეებზე არ ხატავს — ადრე მხოლოდ კუთხეებში
-            # ჩანდა ჩარჩოს რკალები („უცნაური რკალები“). ჩარჩოს ნაცვლად ფონის ფერი გამოიყოფა
-            try:
-                w.configure(highlightthickness=0)
-            except tk.TclError:
-                pass
-        corners = []
-        for which in ("nw", "ne", "sw", "se"):
-            c = tk.Label(w.master, bd=0, highlightthickness=0, padx=0, pady=0)
-            c._corner = True; c._no_hover = True; c._no_round = True
-            c.bind("<Button-1>", lambda e, w=w: self._forward(w, e), add="+")
-            corners.append((which, c))
-        self.items[w] = [corners, None, r, None]
-        w.bind("<Destroy>", lambda e, w=w: self._drop(w) if e.widget is w else None, add="+")
-        for ev in ("<FocusIn>", "<FocusOut>", "<Enter>", "<Leave>", "<ButtonRelease-1>", "<Configure>", "<Map>"):
-            w.bind(ev, lambda e, w=w, ev=ev: self._paint(w) if e.widget is w and not (
-                ev in ("<Enter>", "<Leave>") and scrolling()) else None, add="+")
-        # დამალვისას (pack_forget/grid_remove) კუთხეებიც მაშინვე იმალება — ადრე 0.25 წამი „ეკიდა“
-        w.bind("<Unmap>", lambda e, w=w: self._hide(w) if e.widget is w else None, add="+")
-        self._paint(w)
-
-    def _under(self, skip, px, py):
-        """ვიჯეტი, რომელიც ეკრანის წერტილში დგას skip-ის ქვეშ (მიმდინარე ეკრანიდან)."""
-        cur = getattr(self.app, "current", None) or self.app
-        best = cur
-        node = cur
-        while True:
-            nxt = None
-            for ch in node.winfo_children():
-                if ch is skip or getattr(ch, "_corner", False) or isinstance(ch, (tk.Toplevel, tk.Menu)):
-                    continue
-                try:
-                    if not ch.winfo_ismapped():
-                        continue
-                    x0, y0 = ch.winfo_rootx(), ch.winfo_rooty()
-                    if x0 <= px < x0 + ch.winfo_width() and y0 <= py < y0 + ch.winfo_height():
-                        nxt = ch                         # ბოლო ნაპოვნი — ზემოთ მდგომი
-                except tk.TclError:
-                    continue
-            if nxt is None:
-                return best
-            node = best = nxt
-
-    def _hide(self, w):
-        it = self.items.get(w)
-        if it and it[3] is not None:
-            it[3] = None
-            it[1] = None
-            for _, c in it[0]:
-                try:
-                    c.place_forget()
-                except tk.TclError:
-                    pass
-
-    def touch(self, w):
-        """ვიჯეტის ფერი/მდგომარეობა შეიცვალა (configure) — კუთხეები ახლავე. თუ ეს ჩარჩოა, მისი შიგთავსის
-        კუთხეებიც (მათი „გარე“ ფერი ჩარჩოს ფონია) და მასში მდგარი ღილაკებიც."""
-        try:
-            if not w.winfo_exists():
-                return
+    def _discover_in(self, widgets):
+        for w in widgets:
             if w in self.items:
-                if self.items[w] is not None:
-                    self._paint(w)
-            elif w.winfo_ismapped() and self._wants(w):
-                self._add(w, self._wants(w))
-            for ch in w.winfo_children():
-                if ch in self.items and self.items[ch] is not None:
-                    self._paint(ch)
-                elif isinstance(ch, RButton):
-                    ch.refresh()
-        except (tk.TclError, KeyError, RuntimeError):
-            pass
+                continue
+            try:
+                if w.winfo_class() == "Checkbutton" and str(w.cget("indicatoron")) not in ("0", "false"):
+                    off, on = self._checkbox_imgs()
+                    bg = w.cget("bg")
+                    w.configure(indicatoron=0, image=off, selectimage=on, compound="left", relief="flat",
+                                offrelief="flat", overrelief="flat", bd=0, selectcolor=bg, activebackground=bg,
+                                padx=4, cursor="hand2")
+                    w._no_hover = True
+                    self.items[w] = [0, (0, 0)]
+                    continue
+            except tk.TclError:
+                continue
+            r = self._wants(w)
+            if r:
+                self._add(w, r)
 
-    def _forward(self, w, e):
-        """კუთხეზე დაწკაპუნება = ღილაკზე/ველზე დაწკაპუნება."""
+    # -------------------------------------------------- ძველი ინტერფეისი (გამოძახებები სხვა ადგილებიდან)
+    def touch(self, w):
+        """ვიჯეტის ფერი/მდგომარეობა შეიცვალა. ფორმას ფერი არ ეხება — მხოლოდ ახალი ფერადი წარწერა ემატება."""
+        if w in self.items:
+            return
         try:
-            if w.winfo_class() in ("Button", "Radiobutton"):
-                w.invoke()
-            else:
-                w.focus_set()
-                w.event_generate("<Button-1>", x=2, y=2)
-        except tk.TclError:
+            if w.winfo_class() == "Label":
+                r = self._wants(w)
+                if r:
+                    self._add(w, r)
+        except (tk.TclError, RuntimeError):
             pass
-
-    def relift(self, w):
-        """ვიჯეტი (ან მის თავზე დადებული ფენა) წინ წამოიწია — მისი კუთხეები ყველაზე ზემოთ უნდა დარჩეს."""
-        it = self.items.get(w)
-        if it:
-            for _, c in it[0]:
-                try:
-                    c.lift()
-                except tk.TclError:
-                    pass
-
-    def _drop(self, w):
-        it = self.items.pop(w, None)
-        if it:
-            for _, c in it[0]:
-                try:
-                    c.destroy()
-                except tk.TclError:
-                    pass
 
     def _paint(self, w):
-        it = self.items.get(w)
-        if not it:
-            return
-        try:
-            if not w.winfo_exists():
-                return
-            outside, inside, border, bw = self._key(w, it[2])
-            h = w.winfo_height()
-            r = min(it[2], max(3, h // 3 if w.winfo_class() in ("Button", "Menubutton") else h // 4)) if h > 1 else it[2]
-            # კუთხეები — ვიჯეტის ზუსტ გარე საზღვარზე, მშობლის კოორდინატებით (place(in_=…) Windows-ის
-            # ღილაკზე შიდა არეს სხვანაირად ითვლის და კიდეზე თხელი ზოლი რჩებოდა)
-            if not w.winfo_ismapped():
-                return
-            geo = self._geo(w)
-            if geo != it[3]:
-                it[3] = geo
-                x, y, ww, hh = geo
-                # bordermode="outside": ადრე place() კოორდინატებს მშობლის შიდა საზღვრიდან (highlightthickness)
-                # ითვლიდა — ჩარჩოიან ზოლში (ქვედა ზოლი) კუთხეები 1px-ით იწეოდა მარჯვნივ/ქვემოთ: ღილაკის
-                # კიდეზე თხელი ხაზი რჩებოდა, მარჯვენა მხარეს კი „ჩანაჭერი“ ჩნდებოდა
-                for which, c in it[0]:
-                    c.place(x=x if which[1] == "w" else x + ww, y=y if which[0] == "n" else y + hh, anchor=which,
-                            bordermode="outside")
-            # კუთხის ცალკეული ფერები: ფილის ზედა კუთხეებში შიგთავსი = ფერადი ზოლი, ქვედა მარჯვენაში გარეთ = ჩრდილი
-            per = {}
-            sample = getattr(w, "_rc_sample", False)
-            for which, _c in it[0]:
-                o = getattr(w, "_rc_outside", {}).get(which)
-                if sample:                                # ზემოდან დადებული ზოლი (Ctrl+F): გარე ფერი = რაც ქვეშაა
-                    px = w.winfo_rootx() + (1 if which[1] == "w" else w.winfo_width() - 2)
-                    py = w.winfo_rooty() + (1 if which[0] == "n" else w.winfo_height() - 2)
-                    o = self._under(w, px, py)
-                i_ = getattr(w, "_rc_in", {}).get(which)
-                ii = inside
-                if i_ is not None:                        # ზედა ზოლი: ზემოთ ზოლის ფერი, ქვემოთ — ბარათის
-                    sh = i_.winfo_height() + (1 if bw else 0)
-                    ii = (self._hex(w, i_.cget("bg")), max(1, min(r, sh)), inside) if sh < r else self._hex(w, i_.cget("bg"))
-                per[which] = (self._hex(w, o.cget("bg")) if o is not None else outside, ii)
-            key = (border, bw, r, tuple(sorted(per.items())))
-            if key == it[1]:
-                return
-            it[1] = key
-            for which, c in it[0]:
-                o, i_ = per[which]
-                c._img = self._img(o, i_, border, r, bw, which)
-                c.configure(image=c._img)
-                c.lift(w)
-        except tk.TclError:
-            pass
-        except Exception:
-            pass
+        if w in self.items:
+            self._apply(w)
 
-    def _geo(self, w):
-        """ვიჯეტის მდებარეობა მშობელში (x, y, სიგანე, სიმაღლე).
-        v38: ადრე ყოველთვის winfo_x/winfo_y-ით ვკითხულობდით. place() ახალ მდებარეობას მაშინვე არ იყენებს —
-        Tk მას თავისუფალ დროს (idle) ითვლის, ამიტომ ფილის ამოწევისას (მაუსის მიტანა) winfo ჯერ ძველ
-        მდებარეობას აბრუნებდა: ფილა ზემოთ გადადიოდა, კუთხეები კი ძველ ადგილას რჩებოდა, სანამ <Configure>
-        არ მოვიდოდა — ფილის კუთხეებთან წამიერად ჩანდა „სიმბოლოები“ (ძველ ადგილას დარჩენილი რკალები).
-        დატვირთვისას (ფონური დამუშავება, docflow-ის შემოწმება) ეს შუალედი გრძელდებოდა და შესამჩნევი ხდებოდა.
-        ახლა place-ით განლაგებულ ვიჯეტზე მდებარეობას place-ის პარამეტრებიდან ვიღებთ — კუთხეები ფილასთან
-        ერთად, იმავე გადახატვაში გადაადგილდება."""
-        try:
-            if w.winfo_manager() == "place":
-                pi = w.place_info()
-                if (pi.get("anchor", "nw") == "nw" and all(not str(pi.get(k, "")).strip() or float(pi[k]) == 0
-                                                           for k in ("relx", "rely", "relwidth", "relheight"))
-                        and str(pi.get("width", "")).strip() and str(pi.get("height", "")).strip()):
-                    off = 0
-                    if pi.get("bordermode", "inside") == "inside":
-                        m = w.master
-                        off = int(float(str(m.cget("bd") or 0))) + int(float(str(m.cget("highlightthickness") or 0)))
-                    return (int(float(pi["x"] or 0)) + off, int(float(pi["y"] or 0)) + off,
-                            int(float(pi["width"])), int(float(pi["height"])))
-        except (tk.TclError, ValueError, KeyError, TypeError):
-            pass
-        return (w.winfo_x(), w.winfo_y(), w.winfo_width(), w.winfo_height())
+    def relift(self, w):
+        pass
 
-    def _refresh(self):
-        if scrolling(0.4):                      # გადახვევისას კადრებს არ ვართმევთ დროს
-            self.app.after(250, self._refresh)
-            return
-        try:
-            for w, it in list(self.items.items()):
-                if it is None:
-                    continue
-                try:
-                    if w.winfo_ismapped():
-                        self._paint(w)
-                    elif it[3] is not None:              # ვიჯეტი დაიმალა (pack_forget) — კუთხეებიც
-                        self._hide(w)
-                except tk.TclError:
-                    self._drop(w)
-        except Exception:
-            pass
-        self.app.after(250, self._refresh)
+    def _hide(self, w):
+        pass
 
 
 class App(BaseTk):
@@ -2230,72 +2066,104 @@ class App(BaseTk):
             path_key(path), (done, total, starting, time.perf_counter()))
         self.after(120, self._prog_tick)
         self.after(600, self._startup_checks)
+        self.after(1500, self._premap_screens)
         self._hover_setup()
         self.rounder = Rounder(self)
-        self._mincov = None
-        self.after(800, self._install_min_cover)
+        # v57: ჩაკეცვა-აკეცვა — ეკრანების ზომა „იყინება“ და აკეცვისას ყველაფერი ერთიანად იხატება (იხ. _on_unmap)
+        self._frozen = None
+        self.bind("<Unmap>", lambda e: self._on_unmap() if e.widget is self else None, add="+")
+        self.bind("<Configure>", lambda e: self._on_root_conf(e) if e.widget is self else None, add="+")
 
-    # ------------------------------------------------------------ აკეცვა შავი ფანჯრების გარეშე
-    def _install_min_cover(self):
-        """იხ. wincap.RestoreGuard. ადრე აკეცვისას ~0.5–1 წმ შავი მართკუთხედები ჩანდა (Tk ხატვას აგვიანებს);
-        შემდეგ მათ ჩაკეცვისას გადაღებული ფოტო ფარავდა — ფოტო არაბუნებრივად სწრაფად ჩნდებოდა. ახლა ფანჯარა
-        აკეცვისას უხილავია, სანამ ბოლომდე არ დაიხატება, შემდეგ კი რბილად ჩნდება — შავი არ იხატება საერთოდ."""
-        if not ud.IS_WIN:
+    def _on_unmap(self):
+        """ჩაკეცვა. Windows ჩაკეცილ ფანჯარას ზომას 0×0-მდე უმცირებს და აკეცვისას Tk ჯერ 0×0-ზე, მერე ისევ სრულ
+        ზომაზე ალაგებს ყველა ელემენტს — ასობით ელემენტის ხელახალი განლაგება და გადახატვა ~0.3–0.7 წმ გრძელდებოდა
+        (აკეცვისას ფილები შავად, ნაწილ-ნაწილ ჩნდებოდა, ზოგჯერ აკეცვა „არ ხდებოდა“). v57: ჩაკეცვისას ეკრანებს
+        ზომა ფიქსირდება (პიქსელებში) — 0×0 მათ აღარ ეხება და აკეცვისას არაფერი ლაგდება თავიდან."""
+        try:
+            if self.wm_state() != "iconic" or self._frozen:
+                return
+            w, h = self.winfo_width(), self.winfo_height()
+            if w < 50 or h < 50:
+                return
+            self._frozen = (w, h)
+            for fr in self._screens():
+                if fr.winfo_manager():
+                    # ფანჯრის გარეთ მდგარი (დამალული) ეკრანებიც ფიქსირდება — 0×0 არც მათ ეხება
+                    fr.place(relx=0, x=0 if fr is self.current else -2 * w, rely=0, y=0, relwidth=0, relheight=0,
+                             width=w, height=h)
+        except tk.TclError:
+            pass
+
+    def _on_root_conf(self, e):
+        """აკეცვა (ან ზომის შეცვლა) — ეკრანები ისევ ფანჯრის ზომას მიჰყვება; ზომა იგივეა → თავიდან არაფერი ლაგდება.
+        შემდეგ ყველაფერი ერთიანად იხატება (paint_sync) — Windows-ის რიგ-რიგობით, ელემენტ-ელემენტ ხატვის ნაცვლად."""
+        if not self._frozen or e.width < 50 or e.height < 50:
             return
         try:
-            import wincap
-            self._mincov = wincap.RestoreGuard(int(self.wm_frame(), 16))
-            # ჩაკეცვა (Unmap) → ველოდებით აკეცვას; Map — სათადარიგო (თუ Tk აკეცვისას მას აგზავნის)
-            self.bind("<Unmap>", lambda e: self._min_watch() if e.widget is self else None, add="+")
-            self.bind("<Map>", lambda e: self._min_watch() if e.widget is self else None, add="+")
-        except Exception:
-            log_error(traceback.format_exc())
-            self._mincov = None
-
-    def _min_watch(self):
-        """ჩაკეცილია → ველოდებით აკეცვას. აკეცვისას (ფანჯარა ჯერ უხილავია) Tk-ს ვახატვინებთ ყველაფერს
-        ბოლომდე, შემდეგ ფანჯარა რბილად ჩნდება."""
-        g = self._mincov
-        if not g or getattr(self, "_min_busy", False):
-            return
-        try:
-            if self.state() == "iconic":
-                self.after(25, self._min_watch)
+            if self.wm_state() == "iconic":
                 return
         except tk.TclError:
             return
-        if not g.hidden():
-            return
-        self._min_busy = True
+        self._frozen = None
         try:
-            # update(): ყველა WM_PAINT → Expose → idle-ხატვა ახლავე სრულდება (update_idletasks საკმარისი
-            # არ არის — Expose მოვლენები ჯერ რიგშია). ფანჯარა ამ დროს უხილავია.
-            self.update()
-            g.flush()
-        except Exception:
+            for fr in self._screens():
+                if fr is self.current:
+                    self._unpark(fr)
+                elif fr.winfo_manager():
+                    self._park(fr)
+        except tk.TclError:
             pass
-        finally:
-            self._min_busy = False
-        self._min_fade(time.perf_counter())
+        self._repaint_burst()
 
-    def _min_fade(self, t0):
-        """რბილი გამოჩენა (~170 მწმ, smoothstep) — Windows-ის აკეცვის ანიმაციის მსგავსი ხანგრძლივობით."""
-        g = self._mincov
-        if not g or not g.hidden():
+    def _premap_screens(self):
+        """გაშვების შემდეგ, როცა მომხმარებელი არაფერს აჭერს — დანარჩენი ეკრანები სათითაოდ, ფანჯრის გარეთ (უხილავად)
+        იდება: Windows მათ ელემენტებს წინასწარ ქმნის და ფილაზე პირველი დაჭერისას ეკრანი მყისიერად ჩნდება (ადრე
+        პირველ გახსნას ~0.4–0.5 წმ სჭირდებოდა). გაშვებისას კი მხოლოდ მთავარი ეკრანი იქმნება — ფანჯარა სწრაფად ჩნდება."""
+        if not getattr(self, "_input_hook", False):
+            self._input_hook = True
+            for ev in ("<ButtonPress>", "<KeyPress>"):
+                self.bind_all(ev, lambda e: setattr(self, "_last_input", time.perf_counter()), add="+")
+        pend = [fr for fr in self._screens() if fr is not self.current and not fr.winfo_manager()]
+        if not pend:
             return
+        busy = (time.perf_counter() - getattr(self, "_last_input", 0) < 0.8 or getattr(self, "_sec_drag", None)
+                or self._frozen or getattr(self, "_trans", None) is not None)
         try:
-            if self.state() == "iconic":          # ამასობაში ისევ ჩაიკეცა — აკეცვისას თავიდან დაიწყება
-                g.alpha(255)
-                return
-            t = min(1.0, (time.perf_counter() - t0) * 1000 / 170)
-            g.alpha(255 * t * t * (3 - 2 * t))
-            if t < 1:
-                self.after(12, lambda: self._min_fade(t0))
-        except Exception:
+            if self.wm_state() == "iconic":
+                busy = True
+        except tk.TclError:
+            return
+        if busy:
+            self.after(400, self._premap_screens)
+            return
+        fr = pend[0]
+        try:
+            theme.ensure(fr)
+            self._park(fr)
+            rd = getattr(self, "rounder", None)
+            if rd is not None:
+                rd.sync(fr)
+            self.update_idletasks()
+        except tk.TclError:
+            pass
+        self.after(250, self._premap_screens)
+
+    def _repaint_burst(self, ms=700):
+        """აკეცვის შემდეგ ~0.7 წმ-ის განმავლობაში ყოველ ~15 მწმ-ში: Windows-მა რაც „გაასუფთავა“, Tk მას ახლავე,
+        ერთიანად ხატავს (paint_sync) — და არა ელემენტ-ელემენტ, რიგ-რიგობით. Windows აკეცვის ანიმაციის ბოლოს
+        ფანჯრის გამოსახულებას თავიდან ქმნის; ეს შემოწმება მაშინვე ამჩნევს და ავსებს (ცარიელზე ~1 მწმ)."""
+        end = time.perf_counter() + ms / 1000
+
+        def tick():
             try:
-                g.alpha(255)
-            except Exception:
-                pass
+                if self.wm_state() == "iconic":
+                    return
+                paint_sync(self)
+            except tk.TclError:
+                return
+            if time.perf_counter() < end:
+                self.after(15, tick)
+        self.after(1, tick)
 
     # ------------------------------------------------------------ შრიფტები / სტილი
     def _fonts(self):
@@ -2312,8 +2180,14 @@ class App(BaseTk):
                          bordercolor=BORDER, lightcolor=bg, darkcolor=bg)   # 1px ჩარჩო — მომრგვალებულ კუთხეებს რომ ემთხვეოდეს
             st.map(f"{k}.TCombobox", fieldbackground=[("readonly", bg), ("!disabled", bg)], bordercolor=[("focus", BLUE)],
                    lightcolor=[("focus", bg)], darkcolor=[("focus", bg)])
-        st.configure("TCombobox", bordercolor=BORDER, lightcolor=CARD, darkcolor=CARD, arrowcolor=TEXT)
-        st.map("TCombobox", bordercolor=[("focus", BLUE)], lightcolor=[("focus", CARD)], darkcolor=[("focus", CARD)])
+        st.configure("TCombobox", bordercolor=BORDER, lightcolor=CARD, darkcolor=CARD, arrowcolor=TEXT, fieldbackground=CARD,
+                     background=CARD, foreground=TEXT)
+        # v57: მხოლოდ-ასარჩევ (readonly) ჩამოსაშლელს clam-ის ნაცრისფერი ფონი ჰქონდა — ღამის რეჟიმში ღია ზოლად
+        # ჩანდა (მინდობილი პირის არჩევანი) და კუთხეები მას არ ემთხვეოდა
+        st.map("TCombobox", bordercolor=[("focus", BLUE)], lightcolor=[("focus", CARD)], darkcolor=[("focus", CARD)],
+               fieldbackground=[("readonly", CARD), ("!disabled", CARD)],
+               selectbackground=[("readonly", CARD)], selectforeground=[("readonly", TEXT)],
+               foreground=[("readonly", TEXT)])
 
     # ------------------------------------------------------------ UI
     def _btn(self, parent, text, cmd, bg=BLUE, active=BLUE_D, fg="white", font=None, **kw):
@@ -2804,7 +2678,8 @@ class App(BaseTk):
         self.rep_cands = ttk.Combobox(self.rep_frame, width=32, state="readonly")
         self.rep_cands.bind("<<ComboboxSelected>>", self._rep_pick)
         self.rep_info = tk.Label(b, text="", bg=CARD, fg=MUTED, font=self.f["small"], justify="left", anchor="w")
-        self.rep_crop = tk.Label(b, bg=CARD, bd=0, highlightthickness=1, highlightbackground=BORDER)
+        self.rep_crop = tk.Label(b, bg=CARD, bd=0, highlightthickness=0)
+        self.rep_crop._no_round = True              # კუთხეები სურათშივეა დახატული (rounded_crop)
         self._rep_img = None
         self.preview = tk.Label(b, text="", bg="#F2F6FD", fg=NAVY, wraplength=900, justify="left", anchor="w",
                                 font=self.f["base"], padx=10, pady=6)
@@ -2930,6 +2805,7 @@ class App(BaseTk):
                 self._freeze(False)
         paint_sync(self)
         self._remap_later()
+        self.after(1500, self._premap_screens)      # დამალული ეკრანები — ფონურად, უხილავად, თავიდან
         if trans is not None:
             trans["prev"] = None                  # ძველი ფერების კადრი არ ინახება
             self._trans_end(trans)
@@ -2947,8 +2823,10 @@ class App(BaseTk):
         """რეჟიმის გადართვის შემდეგ დამალული ეკრანები სათითაოდ, ფონურად ბრუნდება (ფერები — ჯერ ეკრანის
         დადებამდე, როცა გადახატვა არ ღირს). ერთი ეკრანის დადებას ~0.3 წმ სჭირდება, ამიტომ მხოლოდ მაშინ, როცა
         მომხმარებელი წამზე მეტია არაფერს აჭერს; თუ მანამდე გახსნის — _show თავად დადებს."""
+        done = set()
+
         def step():
-            pend = [fr for fr in self._screens() if not fr.winfo_manager()]
+            pend = [fr for fr in self._screens() if not fr.winfo_manager() and fr not in done]
             if not pend:
                 return
             if time.perf_counter() - getattr(self, "_last_input", 0) < 1.0 or getattr(self, "_sec_drag", None):
@@ -2956,9 +2834,8 @@ class App(BaseTk):
                 return
             fr = pend[0]
             try:
-                theme.ensure(fr)
-                fr.place(x=0, y=0, relwidth=1, relheight=1)
-                fr.lower(self.current)
+                theme.ensure(fr)                 # ეკრანი ფანჯარაში თავისი პირველი გახსნისას დაიდება (_show)
+                done.add(fr)
             except tk.TclError:
                 pass
             self.after(400, step)
@@ -3676,7 +3553,7 @@ class App(BaseTk):
         # დამალული ეკრანი ეკრანიდან იხსნება (place_forget) — მისი შიგთავსი და განლაგება ხელუხლებელია.
         prev = self.current
         if prev is frame:
-            frame.place(x=0, y=0, relwidth=1, relheight=1)
+            self._unpark(frame)
             return
         self.current = frame
         try:                                         # ფოკუსი დამალულ ეკრანის ველში არ უნდა დარჩეს (აკრეფა იქ წავიდოდა)
@@ -3690,17 +3567,29 @@ class App(BaseTk):
         # შემდეგ ერთ კადრში ჩნდება — ძველიდან ახალზე პირდაპირ, შუალედური მდგომარეობის გარეშე.
         t0 = time.perf_counter()
         trans = self._trans_begin(prev, frame) if prev is not None else None
+        t1 = time.perf_counter()
         frz = trans is None
         if frz:
             self._freeze(True)
         try:
             theme.ensure(frame)                      # ღამის/დღის რეჟიმი ჯერ არ გადაერთო ამ ეკრანზე
+            rd = getattr(self, "rounder", None)
+            if rd is not None:
+                rd.sync(frame)                       # კუთხეები — გამოჩენამდე (დამალულზე არ ახლდებოდა)
+            t2 = time.perf_counter()
             # v55: ყველა ეკრანი ერთხელ დაიდება და დადებული რჩება — გადართვა = მხოლოდ წინ ამოწევა. ადრე დამალული
             # ეკრანი ეკრანიდან იხსნებოდა (place_forget) და ყოველ გამოჩენაზე Windows მის ათასობით ელემენტს თავიდან
-            # ქმნიდა/ალაგებდა (~0.5 წმ). ჩაკეცვა-აკეცვის შავ კადრებს ახლა wincap.RestoreGuard ფარავს.
+            # ქმნიდა/ალაგებდა (~0.5 წმ). 
+            # v57: დამალული ეკრანები ფანჯრის გარეთ (მარცხნივ) დგას — დადებული, მაგრამ ხილული არეს გარეთ. ადრე ოთხივე
+            # ხილულ ეკრანის ქვეშ იდო და ჩაკეცვა-აკეცვისას/გაშვებისას Windows-ი ოთხივეს ხატავდა (~1–2 წმ შავი
+            # მართკუთხედები). ფანჯრის გარეთ მდგარ ელემენტს Windows არ ხატავს, გადართვა კი მხოლოდ გადაადგილებაა.
+            # v57: ეკრანი ფანჯარაში პირველად მისი პირველი გახსნისას დაიდება (გაშვებისას — მხოლოდ მთავარი ეკრანი: Windows-ს
+            # ხუთის ნაცვლად ერთი ეკრანის ელემენტები ექმნება და ეხატება)
             for fr in self._screens():
-                if not fr.winfo_manager():
-                    fr.place(x=0, y=0, relwidth=1, relheight=1)
+                if fr is frame:
+                    self._unpark(fr)
+                elif fr is prev:
+                    self._park(fr)
             frame.lift()
             if frz:
                 self.update_idletasks()
@@ -3709,14 +3598,26 @@ class App(BaseTk):
         finally:
             if frz:
                 self._freeze(False)
+        t3 = time.perf_counter()
         paint_sync(self)
         if self._perf:
             import perf
-            perf.mark(f"show {frame.winfo_name()}: {1000 * (time.perf_counter() - t0):.0f}ms theme={theme.MODE}",
-                      self._perf)
+            t4 = time.perf_counter()
+            perf.mark(f"show {frame.winfo_name()}: {1000 * (t4 - t0):.0f}ms (cover {1000 * (t1 - t0):.0f}, "
+                      f"sync {1000 * (t2 - t1):.0f}, place {1000 * (t3 - t2):.0f}, paint {1000 * (t4 - t3):.0f}) "
+                      f"theme={theme.MODE}", self._perf)
         self._trans_end(trans)
 
-    XFADE_MS = 180                           # ძველი ეკრანიდან ახალზე გადადნობა (რბილი გახსნა)
+    @staticmethod
+    def _park(fr):
+        """დამალული ეკრანი — ფანჯრის მარცხნივ, ხილული არეს გარეთ (ზომა უცვლელია — ხელახალი განლაგება არ სჭირდება)."""
+        fr.place(relx=-2.0, x=0, rely=0, y=0, relwidth=1, relheight=1, width="", height="")
+
+    @staticmethod
+    def _unpark(fr):
+        fr.place(relx=0, x=0, rely=0, y=0, relwidth=1, relheight=1, width="", height="")
+
+    XFADE_MS = 130                           # ძველი ეკრანიდან ახალზე გადადნობა (რბილი გახსნა)
 
     def _trans_begin(self, prev, frame):
         """გადასვლის დასაწყისი (დაჭერისთანავე): ძველი ეკრანის კადრი ზემოდან. თუ ახალი ეკრანი უკვე გვინახავს
@@ -3730,12 +3631,10 @@ class App(BaseTk):
             old = wincap.Snapshot(self)
         except Exception:
             return None
-        snaps = self.__dict__.setdefault("_snaps", {})
-        new = snaps.get(frame)
-        if new is not None and (new.w, new.h) != (old.w, old.h):
-            new.free()
-            snaps.pop(frame, None)
-            new = None
+        # v57: ახალი ეკრანის ძველი (წინა ნახვისას გადაღებული) კადრი აღარ გამოიყენება — ის ხშირად ნამდვილს აღარ
+        # ემთხვეოდა (შევსებული ველები, მონიშვნები, კუთხეები) და გადადნობის ბოლოს გამოსახულება „ხტებოდა“. ახლა ახალი
+        # ეკრანი ძველი ეკრანის კადრის ქვეშ ბოლომდე იხატება და მხოლოდ შემდეგ იწყება მოკლე გადადნობა.
+        new = None
         st = {"old": old, "prev": prev, "frame": frame, "under": None, "top": None}
         try:
             if new is not None:
@@ -3754,11 +3653,7 @@ class App(BaseTk):
     def _trans_end(self, st):
         if st is None:
             return
-        snaps = self.__dict__.setdefault("_snaps", {})
-        was = snaps.get(st["prev"])
-        if was is not None and was is not st["old"]:
-            was.free()
-        snaps[st["prev"]] = st["old"]               # წასული ეკრანის კადრი — შემდეგ დაბრუნებაზე მყისიერი გადასვლისთვის
+        st["free"] = st["old"]                      # კადრი ფენის დახურვისას თავისუფლდება
         if "done" not in st:
             import wincap
             st["done"] = []
@@ -3780,6 +3675,12 @@ class App(BaseTk):
             if ov is not None:
                 ov.close()
                 st[k] = None
+        sn = st.pop("free", None)
+        if sn is not None:
+            try:
+                sn.free()
+            except Exception:
+                pass
 
     def _trans_abort(self):
         st = getattr(self, "_trans", None)
@@ -4268,7 +4169,7 @@ class App(BaseTk):
             badge.configure(menu=m)
             badge.pack(side="left")
             rec["badge"] = badge
-            self._pages_btn(row, p, lambda: self.schedule_process(300))
+            self._pages_btn(row, p, lambda: self.schedule_process(300), rec, self)
             name = os.path.basename(p)
             lbl = tk.Label(row, text=" " + (name if len(name) <= 24 else name[:22] + "…"), bg=CARD, fg=TEXT,
                            font=self.f["small"], anchor="w")
@@ -4283,13 +4184,42 @@ class App(BaseTk):
         self._log(f"დაემატა {len(items)} ფაილი.")
         self.update_idletasks()
 
-    def _pages_btn(self, row, path, reprocess):
+    def _pages_btn(self, row, path, reprocess, rec=None, owner=None):
         """ფაილის სტრიქონში — ტიპის ნიშნის მარჯვნივ: გვერდების რედაქტორი (PDF/DjVu)."""
-        b = light_btn(self, row, "", lambda: self._open_pages(path, reprocess), fg=MUTED, icon="pages",
+        done = lambda: self._after_pages(path, reprocess, rec, owner)
+        b = light_btn(self, row, "", lambda: self._open_pages(path, done), fg=MUTED, icon="pages",
                       bg=CARD, active="#EEF3FB", padx=5, pady=3, font=self.f["tiny"])
         b.pack(side="left", padx=(6, 0))
-        Tooltip(b).text = "გვერდების რედაქტირება (წაშლა)"
+        Tooltip(b).text = "გვერდების რედაქტირება (წაშლა, მობრუნება)"
         return b
+
+    def _after_pages(self, path, reprocess, rec, owner):
+        """გვერდები წაიშალა/მობრუნდა — დოკუმენტი თავიდან იკითხება და მუშავდება. თუ ფაილის ტიპი ვერ დადგინდა
+        („სხვა“ — ხშირად გვერდულად დასკანერებული გვერდის გამო), მობრუნების შემდეგ ტიპიც თავიდან დგინდება."""
+        if rec is None or owner is None or rec.get("kind") != "other":
+            reprocess()
+            return
+        res = {}
+
+        def job():
+            try:
+                res["k"] = engine.classify_path(path)
+            except Exception:
+                res["k"] = "other"
+        self.worker.submit(job, priority=-1)
+
+        def wait():
+            if "k" not in res:
+                self.after(80, wait)
+                return
+            k = res["k"]
+            try:
+                if k != "other" and rec.get("kind") == "other" and rec["row"].winfo_exists():
+                    owner._set_kind(rec, k)
+            except Exception:
+                log_error(traceback.format_exc())
+            reprocess()
+        self.after(80, wait)
 
     def _open_pages(self, path, reprocess):
         if not path.lower().endswith((".pdf", ".djvu", ".djv")):
@@ -4491,9 +4421,8 @@ class App(BaseTk):
         crop = extra.get("poa_crop")
         if crop is not None:
             try:
-                from PIL import ImageTk
                 c = crop.copy(); c.thumbnail((900, 120))
-                self._rep_img = ImageTk.PhotoImage(c)
+                self._rep_img = rounded_crop(self.rep_crop, c)
                 self.rep_crop.configure(image=self._rep_img)
             except Exception:
                 self._rep_img = None
@@ -4876,7 +4805,7 @@ class Slot:
                 m.add_command(label=nm, command=lambda r=rec, kk=kk: self._set_kind(r, kk, reprocess=True),
                               icon="dot", color=KIND_COLOR.get(kk, MUTED))
             badge.configure(menu=m); badge.pack(side="left"); rec["badge"] = badge
-            A._pages_btn(row, p, lambda: self.schedule(300))
+            A._pages_btn(row, p, lambda: self.schedule(300), rec, self)
             name = os.path.basename(p)
             lbl = tk.Label(row, text=" " + (name if len(name) <= 22 else name[:20] + "…"), bg=CARD, fg=TEXT, font=A.f["small"], anchor="w")
             lbl.pack(side="left", fill="x", expand=True); Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
@@ -6882,41 +6811,67 @@ class ControlPanel(ModernWindow):
 
 
 class PageEditor(ModernWindow):
-    """დოკუმენტის გვერდების რედაქტორი (PDF და DjVu) — iLovePDF-ის მსგავსად: ყველა გვერდი პატარა სურათად,
-    დაწკაპუნებით მოინიშნება (წითელი ჩარჩო, მკრთალი სურათი, ✕ ნიშანი), „წაშლა“ — მონიშნული გვერდები იშლება,
-    ახალი ფაილი ძველის ადგილას, იმავე სახელით ინახება და პროგრამა მას თავიდან კითხულობს. ყველაფერი ადგილობრივად,
-    ინტერნეტის გარეშე (PDF — PyMuPDF, DjVu — djvuedit.py). ძველი ფაილის ასლი ინახება %APPDATA% → Brdzaneba → backup_pages-ში."""
+    """დოკუმენტის გვერდების რედაქტორი (PDF და DjVu) — iLovePDF-ის მსგავსად: ყველა გვერდი პატარა სურათად.
+    დაწკაპუნებით გვერდი მოინიშნება (ლურჯი ჩარჩო, ✓ ნიშანი); ზედა ზოლის მოქმედებები **მხოლოდ მონიშნულ გვერდებს**
+    ეხება: „მარცხნივ“/„მარჯვნივ“ — მობრუნება 90°-ით (გვერდულად/თავდაყირა დასკანერებული გვერდის გასასწორებლად),
+    „წაშლა“ — გვერდი წასაშლელად აღინიშნება (წითელი, მკრთალი, ✕; ხელახლა დაწკაპუნებით ბრუნდება). „შენახვა“ —
+    ყველა ცვლილება ერთად: ახალი ფაილი ძველის ადგილას, იმავე სახელით, და პროგრამა მას თავიდან კითხულობს.
+    ყველაფერი ადგილობრივად, ინტერნეტის გარეშე (PDF — PyMuPDF, DjVu — djvuedit.py; მობრუნებისას სურათი არ
+    იცვლება — მხოლოდ გვერდის მობრუნების ნიშანი, ამიტომ ხარისხი არ იკარგება). ძველი ფაილის ასლი ინახება
+    %APPDATA% → Brdzaneba → backup_pages-ში."""
     CW, CH = 150, 206              # უჯრა (სურათი + ნომერი)
     TW, TH = 128, 170              # სურათის მაქსიმალური ზომა
     GAP = 14
-    SEL = "#E5484D"                # მონიშნული (წასაშლელი) — წითელი
+    SEL = "#E5484D"                # წასაშლელი — წითელი
     BACKUP_KEEP = 30
 
     def __init__(self, app, path, on_done):
         self._keep_open = True                   # გარეთ დაწკაპუნებით არ იხურება (მონიშვნა არ დაიკარგოს)
         sw, sh = app.winfo_screenwidth(), app.winfo_screenheight()
-        cols = max(3, min(6, (min(sw - 160, 1040) - 60) // (self.CW + self.GAP)))
+        cols = max(4, min(6, (min(sw - 160, 1040) - 60) // (self.CW + self.GAP)))
         width = cols * (self.CW + self.GAP) + 60
         super().__init__(app, "გვერდების რედაქტირება", "pages", BLUE, width=width, anchor=None, modal=True,
                          subtitle=os.path.basename(path))
         self.path, self.on_done, self.cols = path, on_done, cols
-        self.sel, self.cells, self.thumbs = set(), [], {}
+        self.pick = set()                        # მონიშნული გვერდები (მოქმედებისთვის)
+        self.sel = set()                         # წასაშლელი გვერდები
+        self.cells, self.thumbs = [], {}
+        self.rot = {}                            # გვერდი → მობრუნება (გრადუსი, საათის ისრით; 90/180/270)
+        self.src = {}                            # გვერდი → PIL სურათი (მობრუნებული მინიატიურისთვის)
         self.n = 0
         self._busy = False
         self._q = queue.Queue()
         self._stop = False
         f = app.f
+        # ზედა ზოლი: მონიშვნა + მოქმედებები მონიშნულ გვერდებზე
+        bar = tk.Frame(self.body, bg=CARD)
+        bar.pack(fill="x", pady=(2, 8))
+        self.all_btn = light_btn(app, bar, "ყველას მონიშვნა", self._pick_all, fg=NAVY, padx=12, pady=6)
+        self.all_btn.pack(side="left")
+        self.act = []
+        for txt, ic, cmd, tip in (("მარცხნივ", "rot_ccw", lambda: self._rotate_picked(270),
+                                   "მონიშნული გვერდების მობრუნება მარცხნივ (90°)"),
+                                  ("მარჯვნივ", "rot_cw", lambda: self._rotate_picked(90),
+                                   "მონიშნული გვერდების მობრუნება მარჯვნივ (90°)")):
+            b = light_btn(app, bar, txt, cmd, fg=NAVY, icon=ic, padx=12, pady=6)
+            b.pack(side="left", padx=(8, 0))
+            Tooltip(b).text = tip
+            self.act.append(b)
+        b = light_btn(app, bar, "წაშლა", self._delete_picked, fg="#B42318", icon="trash", padx=12, pady=6)
+        b.pack(side="left", padx=(8, 0))
+        Tooltip(b).text = "მონიშნული გვერდების წაშლა (შენახვამდე — ხელახლა დაწკაპუნებით ბრუნდება)"
+        self.act.append(b)
+        self.info = tk.Label(bar, text="იკითხება…", bg=CARD, fg=MUTED, font=f["small"], anchor="e")
+        self.info.pack(side="right")
         foot = self.footer()
-        self.info = tk.Label(foot, text="იკითხება…", bg=CARD, fg=MUTED, font=f["small"], anchor="w")
-        self.info.pack(side="left")
-        self.del_btn = app._btn(foot, "წაშლა", self._delete, bg="#D92D20", active="#B42318", icon="trash",
-                                padx=14, pady=7, font=f["base"])
-        self.del_btn.pack(side="right")
-        self.del_btn.configure(state="disabled")
+        self.save_btn = app._btn(foot, "შენახვა", self._save, bg=BLUE, active=BLUE_D, icon="check",
+                                 padx=14, pady=7, font=f["base"])
+        self.save_btn.pack(side="right")
         light_btn(app, foot, "გაუქმება", self.close, fg=NAVY, padx=14, pady=7).pack(side="right", padx=(0, 8))
-        self.clear_btn = light_btn(app, foot, "მონიშვნის მოხსნა", self._clear, fg=NAVY, padx=12, pady=7)
+        self.clear_btn = light_btn(app, foot, "ცვლილებების მოხსნა", self._clear, fg=NAVY, padx=12, pady=7)
         self.clear_btn.pack(side="right", padx=(0, 8))
-        self.clear_btn.configure(state="disabled")
+        self.changes = tk.Label(foot, text="", bg=CARD, fg=TEXT, font=f["small"], anchor="w")
+        self.changes.pack(side="left")
         self.sa = ScrollArea(self.body, CARD)
         self.sa.pack(fill="both", expand=True)
         app.scrollables.append(self.sa)
@@ -6929,10 +6884,11 @@ class PageEditor(ModernWindow):
             self.info.configure(text="ფაილი ვერ გაიხსნა: " + str(e)[:80], fg="#B42318")
         # სიმაღლე — გვერდების რაოდენობის მიხედვით (ცოტა გვერდზე ცარიელი არე აღარ რჩება), მაქსიმუმ ეკრანის სიმაღლემდე
         rows = max(1, -(-self.n // cols))
-        self.H = min(sh - 120, 780, rows * (self.CH + self.GAP) + 190)
+        self.H = min(sh - 120, 800, rows * (self.CH + self.GAP) + 236)
         for i in range(self.n):
             self._cell(i)
         self._set_info()
+        self.bind("<Control-a>", lambda e: (self._pick_all(), "break")[1])
         self.show()
         if self.n:
             threading.Thread(target=self._render_all, daemon=True).start()
@@ -6957,8 +6913,10 @@ class PageEditor(ModernWindow):
         return n
 
     def _render_all(self):
-        """ფონური ნაკადი: გვერდების პატარა სურათები (PIL) → რიგი; Tk-ის სურათს მთავარი ნაკადი ქმნის."""
+        """ფონური ნაკადი: გვერდების პატარა სურათები (PIL) → რიგი; Tk-ის სურათს მთავარი ნაკადი ქმნის.
+        სურათი TH×TH კვადრატში ეტევა (და არა TW×TH-ში) — მობრუნებისას გვერდულ გვერდსაც სრული ზომა რჩება."""
         from PIL import Image
+        box = max(self.TW, self.TH)
         try:
             if self._is_djvu():
                 import djvu_rs
@@ -6966,7 +6924,7 @@ class PageEditor(ModernWindow):
 
                 def get(i):
                     pg = doc.page(i)
-                    dpi = max(4, int(pg.dpi * min(self.TW / max(1, pg.width), self.TH / max(1, pg.height)) * 1.5))
+                    dpi = max(4, int(pg.dpi * box / max(1, pg.width, pg.height) * 1.5))
                     return pg.render(dpi=dpi).to_pil()
             else:
                 import pymupdf as fitz
@@ -6975,7 +6933,7 @@ class PageEditor(ModernWindow):
                 def get(i):
                     pg = doc[i]
                     r = pg.rect
-                    z = min(self.TW / max(1, r.width), self.TH / max(1, r.height)) * 1.5
+                    z = box / max(1, r.width, r.height) * 1.5
                     pix = pg.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
                     return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             for i in range(self.n):
@@ -6983,11 +6941,10 @@ class PageEditor(ModernWindow):
                     return
                 try:
                     im = get(i).convert("RGB")
-                    im.thumbnail((self.TW, self.TH), Image.LANCZOS)
-                    faded = Image.blend(im, Image.new("RGB", im.size, (255, 255, 255)), 0.55)
-                    self._q.put((i, im, faded))
+                    im.thumbnail((box, box), Image.LANCZOS)
+                    self._q.put((i, im))
                 except Exception:
-                    self._q.put((i, None, None))
+                    self._q.put((i, None))
         except Exception:
             log_error(traceback.format_exc())
 
@@ -6996,15 +6953,27 @@ class PageEditor(ModernWindow):
             return
         try:
             for _ in range(12):
-                i, im, faded = self._q.get_nowait()
+                i, im = self._q.get_nowait()
                 if im is not None:
-                    self.thumbs[i] = (self._photo(im), self._photo(faded), im.size)
+                    self.src[i] = im
                 self._paint(i)
         except queue.Empty:
             pass
         except tk.TclError:
             return
         self.after(40, self._poll)
+
+    def _thumb(self, i):
+        """(სურათი, მკრთალი სურათი) — გვერდის ამჟამინდელი მობრუნებით; ქეში (გვერდი, კუთხე)."""
+        deg = self.rot.get(i, 0)
+        th = self.thumbs.get((i, deg))
+        if th is None and i in self.src:
+            from PIL import Image
+            im = self.src[i].rotate(-deg, expand=True) if deg else self.src[i].copy()
+            im.thumbnail((self.TW, self.TH), Image.LANCZOS)
+            faded = Image.blend(im, Image.new("RGB", im.size, (255, 255, 255)), 0.55)
+            th = self.thumbs[(i, deg)] = (self._photo(im), self._photo(faded))
+        return th
 
     def _photo(self, pic):
         buf = io.BytesIO(); pic.save(buf, "PNG")
@@ -7035,80 +7004,148 @@ class PageEditor(ModernWindow):
 
     def _paint(self, i):
         cv = self.cells[i]
-        sel = i in self.sel
-        border = self.SEL if sel else (BLUE if cv._hover else BORDER)
-        fill = "#FDECEC" if sel else ("#F2F6FD" if cv._hover else "#F7F9FC")
-        bw = 3 if sel else (2 if cv._hover else 1)
-        ui.show_img(cv, cv._bg, ui.rrect(cv, self.CW, self.CH - 26, 12, fill, CARD, border, bw))
-        th = self.thumbs.get(i)
-        if th:
-            ui.show_img(cv, cv._pg, th[1] if sel else th[0])
-            cv.itemconfigure(cv._ph, text="")
-        if sel:
-            ui.show_img(cv, cv._bd, self._badge())
+        dead = i in self.sel
+        pk = i in self.pick and not dead
+        hv = cv._hover
+        deg = 0 if dead else self.rot.get(i, 0)
+        if dead:
+            border, fill, bw = self.SEL, "#FDECEC", 3
+        elif pk:
+            border, fill, bw = BLUE, "#E8F0FD", 3
         else:
-            ui.show_img(cv, cv._bd, None)
-        cv.itemconfigure(cv._num, fill=self.SEL if sel else MUTED)
+            border, fill, bw = (BLUE if hv else BORDER), ("#F2F6FD" if hv else "#F7F9FC"), (2 if hv else 1)
+        ui.show_img(cv, cv._bg, ui.rrect(cv, self.CW, self.CH - 26, 12, fill, CARD, border, bw))
+        th = self._thumb(i)
+        if th:
+            ui.show_img(cv, cv._pg, th[1] if dead else th[0])
+            cv.itemconfigure(cv._ph, text="")
+        ui.show_img(cv, cv._bd, self._badge("x", self.SEL) if dead else (self._badge("check", BLUE) if pk else None))
+        txt = str(i + 1)
+        if dead:
+            txt += " · წაიშლება"
+        elif deg:
+            txt += " · " + {90: "90° მარჯვნივ", 180: "180°", 270: "90° მარცხნივ"}[deg]
+        cv.itemconfigure(cv._num, text=txt, fill=self.SEL if dead else (BLUE if deg or pk else MUTED))
 
-    def _badge(self):
-        im = getattr(PageEditor, "_badge_im", None)
+    def _badge(self, name, color):
+        """მრგვალი ნიშანი ზედა მარჯვენა კუთხეში: ✓ — მონიშნული (ლურჯი), ✕ — წასაშლელი (წითელი)."""
+        key = "_badge_" + name
+        im = getattr(PageEditor, key, None)
         if im is None:
             def render():
                 from PIL import Image, ImageDraw
                 S, n = 4, 24
                 pic = Image.new("RGBA", (n * S, n * S), (0, 0, 0, 0))
                 d = ImageDraw.Draw(pic)
-                d.ellipse([0, 0, n * S - 1, n * S - 1], fill=theme.bg(self.SEL))
+                d.ellipse([0, 0, n * S - 1, n * S - 1], fill=theme.bg(color))
                 pic = pic.resize((n, n), Image.LANCZOS)
-                ic = icons._render("x", 14, "#FFFFFF", 2.6)
+                ic = icons._render(name, 14, "#FFFFFF", 2.6)
                 pic.alpha_composite(ic, (5, 5))
                 return pic
-            im = PageEditor._badge_im = theme.photo(self.app, render)
+            im = theme.photo(self.app, render)
+            setattr(PageEditor, key, im)
         return im
 
+    # ------------------------------------------------ მონიშვნა და მოქმედებები
     def _toggle(self, i):
         if self._busy:
             return
-        if i in self.sel:
+        if i in self.sel:                        # წასაშლელი — დაწკაპუნებით ბრუნდება
             self.sel.discard(i)
+        elif i in self.pick:
+            self.pick.discard(i)
         else:
-            self.sel.add(i)
+            self.pick.add(i)
         self._paint(i)
         self._set_info()
 
+    def _pick_all(self):
+        if self._busy or not self.n:
+            return
+        live = [i for i in range(self.n) if i not in self.sel]
+        old = set(self.pick)
+        self.pick = set() if live and all(i in self.pick for i in live) else set(live)
+        for i in old ^ self.pick:
+            self._paint(i)
+        self._set_info()
+
+    def _rotate_picked(self, deg):
+        """მობრუნება — მხოლოდ მონიშნულ გვერდებზე (მონიშვნა რჩება: შეიძლება კიდევ მობრუნდეს)."""
+        if self._busy:
+            return
+        for i in sorted(self.pick):
+            if i in self.sel:
+                continue
+            d = (self.rot.get(i, 0) + deg) % 360
+            if d:
+                self.rot[i] = d
+            else:
+                self.rot.pop(i, None)
+            self._paint(i)
+        self._set_info()
+
+    def _delete_picked(self):
+        if self._busy or not self.pick:
+            return
+        if len(self.sel | self.pick) >= self.n:
+            self.info.configure(text="ყველა გვერდს ვერ წაშლით — ერთი მაინც უნდა დარჩეს", fg="#B42318")
+            return
+        moved, self.pick = self.pick, set()
+        self.sel |= moved
+        for i in moved:
+            self._paint(i)
+        self._set_info()
+
     def _clear(self):
-        old, self.sel = self.sel, set()
+        old = self.sel | set(self.rot) | self.pick
+        self.sel, self.rot, self.pick = set(), {}, set()
         for i in old:
             self._paint(i)
         self._set_info()
 
+    def _rotations(self):
+        """შესანახი მობრუნებები — წასაშლელი გვერდების გარეშე."""
+        return {i: d for i, d in self.rot.items() if i not in self.sel}
+
     def _set_info(self):
-        k = len(self.sel)
         if not self.n:
             return
-        if k == 0:
-            self.info.configure(text=f"{self.n} გვერდი · დააწკაპუნეთ წასაშლელ გვერდებზე", fg=MUTED)
-        elif k >= self.n:
-            self.info.configure(text="ყველა გვერდს ვერ წაშლით — ერთი მაინც უნდა დარჩეს", fg="#B42318")
+        k, r, m = len(self.sel), len(self._rotations()), len(self.pick)
+        if m:
+            self.info.configure(text=f"მონიშნულია {m} გვერდი {self.n}-დან", fg=BLUE)
         else:
-            self.info.configure(text=f"მონიშნულია {k} გვერდი {self.n}-დან", fg=TEXT)
-        ok = 0 < k < self.n and not self._busy
-        self.del_btn.configure(state="normal" if ok else "disabled", text=f"წაშლა · {k}" if k else "წაშლა")
-        self.clear_btn.configure(state="normal" if k and not self._busy else "disabled")
+            self.info.configure(text=f"{self.n} გვერდი · მონიშნეთ გვერდები დაწკაპუნებით", fg=MUTED)
+        parts = []
+        if k:
+            parts.append(f"წაიშლება {k}")
+        if r:
+            parts.append(f"მობრუნდება {r}")
+        self.changes.configure(text=("ცვლილებები: " + " · ".join(parts)) if parts else "", fg=TEXT)
+        busy = self._busy
+        for b in self.act:
+            b.configure(state="normal" if m and not busy else "disabled")
+        live = [i for i in range(self.n) if i not in self.sel]
+        self.all_btn.configure(text="მონიშვნის მოხსნა" if live and all(i in self.pick for i in live)
+                               else "ყველას მონიშვნა", state="disabled" if busy else "normal")
+        self.save_btn.configure(state="normal" if (k or r) and k < self.n and not busy else "disabled")
+        self.clear_btn.configure(state="normal" if (k or r or m) and not busy else "disabled")
 
-    # ------------------------------------------------ წაშლა და შენახვა
-    def _delete(self):
-        if self._busy or not (0 < len(self.sel) < self.n):
+    # ------------------------------------------------ შენახვა (წაშლა + მობრუნება)
+    def _save(self):
+        rot = self._rotations()
+        if self._busy or not (self.sel or rot) or len(self.sel) >= self.n:
             return
         self._busy = True
-        self.del_btn.configure(state="disabled", text="ინახება…")
+        self.save_btn.configure(state="disabled", text="ინახება…")
         self.clear_btn.configure(state="disabled")
+        for b in self.act + [self.all_btn]:
+            b.configure(state="disabled")
         pages = sorted(self.sel)
         res = {}
 
         def job():
             try:
-                res["n"] = PageEditor.delete_pages(self.path, pages)
+                res["n"] = PageEditor.edit_file(self.path, pages, rot)
             except Exception as e:
                 res["err"] = e
                 log_error(traceback.format_exc())
@@ -7128,14 +7165,19 @@ class PageEditor(ModernWindow):
                 msg = ("ფაილი ვერ შეინახა — ის სხვა პროგრამაშია გახსნილი (მაგ. PDF-ის ან DjVu-ს წამკითხველში).\n"
                        "დახურეთ და თავიდან სცადეთ.")
             else:
-                msg = "გვერდები ვერ წაიშალა:\n" + str(e)
+                msg = "ცვლილება ვერ შეინახა:\n" + str(e)
             messagebox.showerror("გვერდების რედაქტირება", msg, parent=self)
             return
-        n = res["n"]
+        k, r = res["n"]
         self._busy = False
         self.close()
-        Toast(self.app, "✔  გვერდები წაიშალა",
-              f"{os.path.basename(self.path)} — წაიშალა {n} გვერდი. დოკუმენტი თავიდან იკითხება.", GREEN,
+        parts = []
+        if k:
+            parts.append(f"წაიშალა {k} გვერდი")
+        if r:
+            parts.append(f"მობრუნდა {r} გვერდი")
+        Toast(self.app, "✔  გვერდები შეიცვალა" if r else "✔  გვერდები წაიშალა",
+              f"{os.path.basename(self.path)} — {', '.join(parts)}. დოკუმენტი თავიდან იკითხება.", GREEN,
               auto_close=6)
         try:
             self.on_done()
@@ -7149,11 +7191,14 @@ class PageEditor(ModernWindow):
         super().close(result, refocus)
 
     @staticmethod
-    def delete_pages(path, pages):
-        """გვერდების წაშლა ფაილში (ძველის ადგილას, იმავე სახელით). ბრუნავს წაშლილი გვერდების რაოდენობას."""
+    def edit_file(path, pages, rotate=None):
+        """გვერდების წაშლა და მობრუნება ფაილში (ძველის ადგილას, იმავე სახელით). rotate — {გვერდი: გრადუსი
+        საათის ისრით}, ნომრები ძველი ფაილისაა. ბრუნავს (წაშლილი, მობრუნებული) გვერდების რაოდენობას."""
+        pages = sorted(set(pages))
+        rotate = {i: d % 360 for i, d in (rotate or {}).items() if d % 360 and i not in pages}
         with open(path, "rb") as fh:
             data = fh.read()
-        # ასლი — შემთხვევით წაშლილი გვერდი რომ დაბრუნდეს
+        # ასლი — შემთხვევით წაშლილი/მობრუნებული გვერდი რომ დაბრუნდეს
         try:
             bdir = os.path.join(ud.DATA_DIR, "backup_pages")
             os.makedirs(bdir, exist_ok=True)
@@ -7169,11 +7214,15 @@ class PageEditor(ModernWindow):
             pass
         if path.lower().endswith((".djvu", ".djv")):
             import djvuedit
-            out = djvuedit.delete_pages(data, pages)
+            out = djvuedit.edit_pages(data, pages, rotate)
         else:
             import pymupdf as fitz
             d = fitz.open(stream=data, filetype="pdf")
-            d.delete_pages(list(pages))
+            for i, deg in rotate.items():        # ჯერ მობრუნება — ნომრები წაშლამდე ძველია
+                pg = d[i]
+                pg.set_rotation((pg.rotation + deg) % 360)
+            if pages:
+                d.delete_pages(list(pages))
             out = d.tobytes(garbage=3, deflate=True)
             d.close()
         engine.forget(path)                       # ძველი ასლი ქეშიდან (Windows-ზე ფაილს აღარ „ეჭიდება“)
@@ -7188,7 +7237,8 @@ class PageEditor(ModernWindow):
             except OSError:
                 pass
             raise
-        return len(pages)
+        engine.forget(path)                       # შუალედში (წაკითხვისას) ქეშში მოხვედრილი ძველი ასლიც
+        return len(pages), len(rotate)
 
 
 class TemplatesWindow(ModernWindow):
@@ -8878,7 +8928,7 @@ class SendView(tk.Frame):
             m.add_command(label=nm, command=lambda r=rec, kk=kk: self._set_kind(r, kk, reprocess=True),
                               icon="dot", color=KIND_COLOR.get(kk, MUTED))
         badge.configure(menu=m); badge.pack(side="left"); rec["badge"] = badge
-        A._pages_btn(row, p, lambda: self.schedule(300))
+        A._pages_btn(row, p, lambda: self.schedule(300), rec, self)
         name = os.path.basename(p)
         lbl = tk.Label(row, text=" " + (name if len(name) <= 24 else name[:22] + "…"), bg=CARD, fg=TEXT, font=A.f["small"], anchor="w")
         lbl.pack(side="left", fill="x", expand=True); Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
@@ -9599,7 +9649,7 @@ class SwapView(tk.Frame):
             m.add_command(label=nm, command=lambda r=rec, kk=kk: self._set_kind(r, kk, reprocess=True),
                           icon="dot", color=KIND_COLOR.get(kk, MUTED))
         badge.configure(menu=m); badge.pack(side="left"); rec["badge"] = badge
-        A._pages_btn(row, p, lambda: self.schedule(300))
+        A._pages_btn(row, p, lambda: self.schedule(300), rec, self)
         name = os.path.basename(p)
         lbl = tk.Label(row, text=" " + (name if len(name) <= 24 else name[:22] + "…"), bg=CARD, fg=TEXT, font=A.f["small"], anchor="w")
         lbl.pack(side="left", fill="x", expand=True); Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
@@ -9861,6 +9911,72 @@ class SwapView(tk.Frame):
 CAD_RE_FULL = re.compile(engine.CAD)
 
 
+def _cloak(hwnd, on):
+    """DWM-ის „დაფარვა“ (DWMWA_CLOAK, Windows 8+): ფანჯარა ჩვეულებრივად იხატება, მაგრამ ეკრანზე არ ჩანს."""
+    try:
+        import ctypes
+        v = ctypes.c_int(1 if on else 0)
+        return ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 13, ctypes.byref(v), 4) == 0
+    except Exception:
+        return False
+
+
+def _dwm_flush_now():
+    try:
+        import ctypes
+        ctypes.windll.dwmapi.DwmFlush()
+    except Exception:
+        pass
+
+
+def _normal_placement(a, mw, mh, x0, y0, w=1360, h=780):
+    """გადიდებული ფანჯრის „ჩვეულებრივი“ (არაგადიდებული) ზომა და ადგილი — სამუშაო არეს ცენტრში. გადიდების ღილაკზე
+    ან სათაურზე ორმაგი დაწკაპუნებით ფანჯარა აქ დაბრუნდება (ადრე ეკრანის გარეთ რჩებოდა — გაშვების კადრის ადგილი)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class WP(ctypes.Structure):
+            _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("showCmd", wintypes.UINT),
+                        ("ptMinPosition", wintypes.POINT), ("ptMaxPosition", wintypes.POINT),
+                        ("rcNormalPosition", wintypes.RECT)]
+        hwnd = int(a.wm_frame(), 16)
+        wp = WP(); wp.length = ctypes.sizeof(WP)
+        u = ctypes.windll.user32
+        if not u.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+            return
+        w, h = min(w, mw), min(h, mh)
+        left, top = x0 + (mw - w) // 2, y0 + max(0, (mh - h) // 2)
+        wp.rcNormalPosition = wintypes.RECT(left, top, left + w + 16, top + h + 39)
+        u.SetWindowPlacement(hwnd, ctypes.byref(wp))
+    except Exception:
+        pass
+
+
+def _virtual_left():
+    """ყველა მონიტორის საერთო არეს მარცხენა კიდე (SM_XVIRTUALSCREEN)."""
+    try:
+        import ctypes
+        return ctypes.windll.user32.GetSystemMetrics(76)
+    except Exception:
+        return 0
+
+
+def _maximized_client():
+    """გადიდებული ფანჯრის შიდა არეს ზომა და მდებარეობა (სამუშაო არე სათაურის ზოლის გარეშე) — ან None."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        r = wintypes.RECT()
+        if not ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(r), 0):    # SPI_GETWORKAREA
+            return None
+        cap = ctypes.windll.user32.GetSystemMetrics(4)                                       # SM_CYCAPTION
+        w, h = r.right - r.left, r.bottom - r.top - cap
+        return (w, h, r.left, r.top) if w > 400 and h > 300 else None
+    except Exception:
+        return None
+
+
 def main():
     try:
         import faulthandler
@@ -9877,15 +9993,17 @@ def main():
         log_error(text)
         messagebox.showerror("შეცდომა", "მოხდა შეცდომა (დეტალები ჩაიწერა errors.log-ში):\n\n" + text[-700:])
     a.report_callback_exception = report
-    # რბილი გამოჩენა გაშვებისას: ფანჯარა უხილავად (alpha 0) იშლება მთელ ეკრანზე, Tk ყველაფერს ბოლომდე ხატავს
-    # და მხოლოდ შემდეგ ჩნდება (fade-in). 0.999 და არა 1.0: Tk სრული გაუმჭვირვალობისას ფანჯრის „გამჭვირვალე“
-    # რეჟიმს თიშავს და ფანჯარა თავიდან იხატება (შავი კადრი)
-    if ud.IS_WIN:
+    # გამოჩენა გაშვებისას — როგორც Windows-ის ჩვეულებრივი ფანჯარა (Explorer, Word): Windows-ის საკუთარი
+    # გახსნის ანიმაციით. v57: ადრე ფანჯარა უხილავად (alpha 0) იშლებოდა და რბილად ჩნდებოდა (fade-in), შემდეგ
+    # კი სამუდამოდ „გამჭვირვალე“ (layered, alpha 0.999) რჩებოდა — ასეთ ფანჯარას Windows სხვანაირად ხატავს:
+    # ჩაკეცვა-აკეცვა ნელი იყო, ანიმაცია არ ჩანდა, ხატვა ნელდებოდა. ახლა ფანჯარა ჩვეულებრივია.
+    mode = a.settings.get("win_mode", "native")
+    if ud.IS_WIN and mode == "layered":           # ძველი ქცევა (შედარებისთვის; settings.json → "win_mode")
         try:
             a.attributes("-alpha", 0.0)
             a.deiconify()
             a.state("zoomed")
-            theme.title_bar(a)                   # ღამის რეჟიმი: Windows-ის სათაურის ზოლიც მუქი (ფანჯრის გამოჩენამდე)
+            theme.title_bar(a)
             a.update()
             try:
                 import ctypes
@@ -9894,6 +10012,62 @@ def main():
                 pass
             a.after(40, lambda: fade_window(a, 0.0, 0.999, 260, top_alpha=0.999))
             a.after(600, lambda: theme.title_bar(a) if theme.is_dark() else None)
+        except tk.TclError:
+            a.deiconify()
+    elif ud.IS_WIN:
+        try:
+            # გამოჩენამდე (ფანჯარა ჯერ დამალულია): ელემენტები უკვე საბოლოო (გადიდებული ფანჯრის) ზომაზე ლაგდება და
+            # მომრგვალებული კუთხეებიც იდება — ადრე ეს ფანჯრის გამოჩენის შემდეგ ხდებოდა და ფილები ცალ-ცალკე, შავად
+            # და კუთხეებში „სიმბოლოებით“ ჩნდებოდა. გამოჩენისას Tk-ს მხოლოდ დახატვა რჩება (Windows-ის ანიმაციის დროს).
+            # v57: ფანჯარა ჯერ ეკრანის გარეთ (მარცხნივ) ჩნდება საბოლოო ზომით — Windows მასში ყველა ელემენტს ქმნის და
+            # Tk ყველაფერს ხატავს (ეკრანზე ეს არ ჩანს); შემდეგ ფანჯარა თავის ადგილას გადაინაცვლებს უკვე დახატული.
+            # ადრე ფანჯარა ცარიელი ჩნდებოდა და ელემენტები ~0.5–1 წმ-ის განმავლობაში, ნაწილ-ნაწილ, ზემოდან ქვემოთ ივსებოდა.
+            g = _maximized_client()
+            if g:
+                w, h, x0, y0 = g
+                off = _virtual_left() - w - 200
+                a.geometry("%dx%d+%d+%d" % (w, h, off, y0))
+                if getattr(a, "rounder", None) is not None:
+                    a.update_idletasks()
+                    a.rounder.sync(a.current)
+                theme.title_bar(a)
+                a.deiconify()
+                for _ in range(6):                   # ელემენტების შექმნა/განლაგება ეტაპობრივად ხდება — რამდენჯერმე
+                    a.update()
+                paint_sync(a, full=True)
+                a.update()
+                # გადიდებისას Windows ფანჯრის გამოსახულებას თავიდან ქმნის — ამ დროს ფანჯარა „დაფარულია“ (DWM cloak:
+                # ჩვეულებრივად იხატება, მაგრამ ეკრანზე არ ჩანს) და ჩნდება მხოლოდ ბოლომდე დახატული (ადრე ~0.1 წმ
+                # თეთრი/ნახევრად დახატული კადრი ჩანდა)
+                hwnd = int(a.wm_frame(), 16)
+                cloaked = _cloak(hwnd, True)
+                try:
+                    a.geometry("+%d+%d" % (x0, y0))
+                    a.update_idletasks()             # გადაადგილება ახლავე (გადიდებამდე) — თორემ ჩვეულებრივ
+                    a.wm_state("zoomed")             # (არაგადიდებულ) მდგომარეობაში ფანჯარა ეკრანის გარეთ რჩებოდა
+                    _normal_placement(a, w, h, x0, y0)
+                    theme.title_bar(a)
+                    for _ in range(3):
+                        a.update()
+                    paint_sync(a, full=True)
+                    a.update()
+                    if cloaked:
+                        _dwm_flush_now()
+                finally:
+                    if cloaked:
+                        _cloak(hwnd, False)
+                try:                                 # წინა პლანზე (ეკრანის გარეთ გამოჩენისას შეიძლება სხვა ფანჯრის უკან დარჩეს)
+                    a.lift()
+                    a.focus_force()
+                    import ctypes
+                    ctypes.windll.user32.SetForegroundWindow(hwnd)
+                except Exception:
+                    pass
+            else:
+                a.wm_state("zoomed")
+                theme.title_bar(a)
+                paint_sync(a)
+            a.update()
         except tk.TclError:
             a.deiconify()
     else:
@@ -9920,7 +10094,7 @@ def main():
         # წამიერად თეთრი კვადრატები (კუთხეები) ჩანდა. დამალული ფანჯრის დაშლა ეკრანზე აღარაფერს ცვლის.
         try:
             a._cover_kill()
-            if ud.IS_WIN and a.state() != "iconic":          # რბილი გაქრობა (~0.16 წმ)
+            if ud.IS_WIN and a.state() != "iconic" and mode == "layered":   # რბილი გაქრობა (~0.16 წმ)
                 t0 = time.perf_counter()
                 while True:
                     t = min(1.0, (time.perf_counter() - t0) / 0.16)
