@@ -41,6 +41,7 @@ if __name__ == "__main__":
         pass
 
 import engine  # noqa: E402
+import theme  # noqa: E402  — დღის/ღამის რეჟიმი: Tk-ის ფენას ყველა სხვა „პაჩამდე“ ცვლის
 import icons  # noqa: E402
 import ui  # noqa: E402
 from ui import RButton, RScrollbar, RProgress  # noqa: E402
@@ -49,7 +50,7 @@ import render  # noqa: E402
 import userdata as ud  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "54"
+VERSION = "55"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -88,7 +89,12 @@ def _glyph_image(w, kw):
         size = max(11, int(_line_px[key] * 0.78))
         col = kw.get("fg") or kw.get("foreground") or _lbl_cget(w, "fg")
         col = "#%02X%02X%02X" % tuple(v // 257 for v in w.winfo_rgb(col))
-        return icons.icon(w, w._gname, size, col, stroke=2.4)
+        bgc = kw.get("bg") or kw.get("background") or _lbl_cget(w, "bg")
+        try:
+            bgc = "#%02X%02X%02X" % tuple(v // 257 for v in w.winfo_rgb(bgc))
+        except Exception:
+            bgc = None
+        return icons.icon(w, w._gname, size, col, stroke=2.4, ctx=bgc)
     except Exception:
         return ""
 
@@ -1786,33 +1792,36 @@ class Rounder:
         if im is not None:
             self.imgs.move_to_end(key)
         else:
-            from PIL import Image, ImageDraw
-            # გამჭვირვალე ფერის ფანჯარაში (ამომხტარი შეტყობინება) კიდე მკვეთრი უნდა იყოს — შერეული
-            # პიქსელი გამჭვირვალე ფერთან ვარდისფერ „კანტად“ ჩანდა
-            S = 1 if outside == ui.KEY else self.SS
-            n = r * S
-            pic = Image.new("RGB", (n, n), outside)
-            d = ImageDraw.Draw(pic)
-            cx = n if which in ("nw", "sw") else 0
-            cy = n if which in ("nw", "ne") else 0
-            R = n
-            # inside შეიძლება ორფეროვანი იყოს: (ზედა ფერი, ზედა ნაწილის სიმაღლე px, ქვედა ფერი) — ფილის ზოლი
-            if isinstance(inside, tuple):
-                top, split, bottom = inside
-                fill = Image.new("RGB", (n, n), bottom)
-                ImageDraw.Draw(fill).rectangle([0, 0, n, split * S - 1], fill=top)
-            else:
-                fill = Image.new("RGB", (n, n), inside)
-            R2 = n - bw * S
-            if bw:
-                d.ellipse([cx - R, cy - R, cx + R, cy + R], fill=border)
-            mask = Image.new("L", (n, n), 0)
-            ImageDraw.Draw(mask).ellipse([cx - R2, cy - R2, cx + R2, cy + R2], fill=255)
-            pic.paste(fill, (0, 0), mask)
-            if S > 1:
-                pic = pic.resize((r, r), Image.LANCZOS)
-            buf = io.BytesIO(); pic.save(buf, "PNG")
-            im = tk.PhotoImage(master=self.app, data=base64.b64encode(buf.getvalue()).decode())
+            def render():
+                from PIL import Image, ImageDraw
+                # ფერები — დახატვის მომენტის რეჟიმით (theme: ღამის რეჟიმში თავიდან იხატება)
+                out_, brd_ = theme.bg(outside), theme.bg(border)
+                # გამჭვირვალე ფერის ფანჯარაში (ამომხტარი შეტყობინება) კიდე მკვეთრი უნდა იყოს — შერეული
+                # პიქსელი გამჭვირვალე ფერთან ვარდისფერ „კანტად“ ჩანდა
+                S = 1 if outside == ui.KEY else self.SS
+                n = r * S
+                pic = Image.new("RGB", (n, n), out_)
+                d = ImageDraw.Draw(pic)
+                cx = n if which in ("nw", "sw") else 0
+                cy = n if which in ("nw", "ne") else 0
+                R = n
+                # inside შეიძლება ორფეროვანი იყოს: (ზედა ფერი, ზედა ნაწილის სიმაღლე px, ქვედა ფერი) — ფილის ზოლი
+                if isinstance(inside, tuple):
+                    top, split, bottom = inside
+                    fill = Image.new("RGB", (n, n), theme.bg(bottom))
+                    ImageDraw.Draw(fill).rectangle([0, 0, n, split * S - 1], fill=theme.bg(top))
+                else:
+                    fill = Image.new("RGB", (n, n), theme.bg(inside))
+                R2 = n - bw * S
+                if bw:
+                    d.ellipse([cx - R, cy - R, cx + R, cy + R], fill=brd_)
+                mask = Image.new("L", (n, n), 0)
+                ImageDraw.Draw(mask).ellipse([cx - R2, cy - R2, cx + R2, cy + R2], fill=255)
+                pic.paste(fill, (0, 0), mask)
+                if S > 1:
+                    pic = pic.resize((r, r), Image.LANCZOS)
+                return pic
+            im = theme.photo(self.app, render)
             self.imgs[key] = im
             while len(self.imgs) > self.IMG_MAX:      # ქეშიდან ამოგდებულს კუთხე თავად ინახავს (c._img) — არ ქრება
                 self.imgs.popitem(last=False)
@@ -1821,19 +1830,20 @@ class Rounder:
     def _checkbox_imgs(self):
         if self.cb_imgs:
             return self.cb_imgs
-        from PIL import Image, ImageDraw
         out = []
         for on in (False, True):
-            S, n = 4, 18
-            pic = Image.new("RGBA", (n * S, n * S), (0, 0, 0, 0))
-            d = ImageDraw.Draw(pic)
-            d.rounded_rectangle([S, S, (n - 1) * S, (n - 1) * S], radius=5 * S,
-                                fill=BLUE if on else "#FFFFFF", outline=BLUE if on else "#9AA9BC", width=int(1.6 * S))
-            if on:
-                d.line([(5 * S, 9.5 * S), (8 * S, 12.5 * S), (13.5 * S, 6 * S)], fill="#FFFFFF", width=int(2.2 * S), joint="curve")
-            pic = pic.resize((n, n), Image.LANCZOS)
-            buf = io.BytesIO(); pic.save(buf, "PNG")
-            out.append(tk.PhotoImage(master=self.app, data=base64.b64encode(buf.getvalue()).decode()))
+            def draw_cb(on=on):
+                from PIL import Image, ImageDraw
+                S, n = 4, 18
+                pic = Image.new("RGBA", (n * S, n * S), (0, 0, 0, 0))
+                d = ImageDraw.Draw(pic)
+                d.rounded_rectangle([S, S, (n - 1) * S, (n - 1) * S], radius=5 * S,
+                                    fill=theme.bg(BLUE if on else "#FFFFFF"), outline=theme.bg(BLUE if on else "#9AA9BC"),
+                                    width=int(1.6 * S))
+                if on:
+                    d.line([(5 * S, 9.5 * S), (8 * S, 12.5 * S), (13.5 * S, 6 * S)], fill="#FFFFFF", width=int(2.2 * S), joint="curve")
+                return pic.resize((n, n), Image.LANCZOS)
+            out.append(theme.photo(self.app, draw_cb))
         self.cb_imgs = out
         return out
 
@@ -2168,6 +2178,8 @@ class App(BaseTk):
             pass
         ud.ensure()
         self.settings = ud.load_settings()
+        # დღის/ღამის რეჟიმი (theme.py) — ვიჯეტების აწყობამდე, რომ პირველივე კადრი სწორ ფერებში დაიხატოს
+        theme.install(self, self.settings.get("theme", "light"))
         self.title("გენერაცია")
         self.configure(bg=BG)
         self.geometry("1360x780")
@@ -2819,6 +2831,12 @@ class App(BaseTk):
         self.panel_btn = self._btn(head, "მართვის პანელი", self.open_panel, bg="#2C4D78", active="#36598A",
                                    padx=14, pady=9, icon="sliders")
         self.panel_btn.pack(side="right", padx=(0, 18), pady=11)
+        # დღის/ღამის რეჟიმი — მართვის პანელის მარცხნივ, იმავე სიმაღლის კვადრატული ღილაკი (მთვარე/მზე)
+        self.theme_btn = self._btn(head, "", self.toggle_theme, bg="#2C4D78", active="#36598A", padx=11, pady=9,
+                                   icon="sun" if theme.is_dark() else "moon")
+        self.theme_btn.pack(side="right", padx=(0, 10), pady=11)
+        self.theme_tip = Tooltip(self.theme_btn)
+        self.theme_tip.text = "დღის რეჟიმი" if theme.is_dark() else "ღამის რეჟიმი"
 
         tk.Label(h, text="ყველაფერი თქვენს კომპიუტერზე მუშავდება — ფაილები ინტერნეტში არ იგზავნება.",
                  bg=BG, fg=MUTED, font=f["small"]).pack(side="bottom", pady=12)
@@ -2827,16 +2845,19 @@ class App(BaseTk):
         self.home_scroll = sa = ScrollArea(h, BG); sa.pack(fill="both", expand=True, padx=(28, 6))
         self.scrollables.append(sa)
         body = tk.Frame(sa.inner, bg=BG); body.pack(fill="x", pady=(26, 18))
-        wrap = tk.Frame(body, bg=BG); wrap.pack(anchor="n")
+        # v55: განყოფილებები place()-ით დგას (არა grid) — ხელით გადასაადგილებლად (გადათრევა, რბილი ანიმაცია);
+        # ზომას _home_layout ითვლის
+        wrap = tk.Frame(body, bg=BG, width=1, height=1); wrap.pack(anchor="n")
         self.home_wrap = wrap
         self.ov_card = self._build_overview(wrap)
-        # „დღეს“ — მხოლოდ „კონფიგურაციის მოხსნის“ გვერდით (ურბანულის ვადები მხოლოდ მას ეხება)
-        self.ov_card.grid(row=0, column=0, sticky="ns", padx=(0, 18))
+        # „დღეს“ — მხოლოდ „კონფიგურაციის მოხსნის“ გვერდით (ურბანულის ვადები მხოლოდ მას ეხება) — მასთან ერთად მოძრაობს
+        self._secs, self._sec_y, self._sec_tw, self._sec_geo = {}, {}, {}, {}
+        self._sec_tick_on, self._sec_drag = False, None
         # v52: განყოფილებები (HOME_SECTIONS) — თითოეულში 3 ადგილი; ცარიელი ადგილი — წყვეტილი ჩარჩო ფილის ზომით
         # (ფილები სვეტებად ერთმანეთის ქვეშ დგას — სიმეტრია). ადრე მეორე სექცია „სხვა დოკუმენტები“ ცარიელი იყო.
         for i, (title, icon, color, keys) in enumerate(self.HOME_SECTIONS):
             sec, sb = self._home_section(wrap, title, icon, color)
-            sec.grid(row=i, column=1, sticky="nsew", pady=(18, 0) if i else 0)
+            self._secs[title] = sec
             if i == 0:
                 self.home_sec = sec
             row = tk.Frame(sb, bg=CARD); row.pack(pady=(4, 2))
@@ -2848,10 +2869,48 @@ class App(BaseTk):
                 g._no_round = True
                 g.pack(side="left", padx=6, pady=(0, 4))
                 self._paint_ghost(g)
+        # შენახული რიგი (settings.json → "home_order"); ახალი განყოფილება — ბოლოში
+        saved = [t for t in (self.settings.get("home_order") or []) if t in self._secs]
+        self._sec_order = saved + [t for t, *_ in self.HOME_SECTIONS if t not in saved]
         h.bind("<Configure>", lambda e: self._home_fit() if e.widget is h else None, add="+")
         self._ov_shown = True
+        self.after_idle(lambda: self._home_layout(animate=False))
         self.after(200, self.reminders_changed)
         self.after(60000, self._rem_minute)
+
+    def toggle_theme(self):
+        """დღის ↔ ღამის რეჟიმი. ძველი სურათი (ეკრანის ფოტო) ზემოდან რბილად ქრება — გადასვლა „ციმციმის“ გარეშეა;
+        ქეისი, ველები და ღია ეკრანი უცვლელი რჩება."""
+        mode = "light" if theme.is_dark() else "dark"
+        self.settings["theme"] = mode
+        ud.save_settings(self.settings)
+        cover = self._cover_show()
+        try:
+            # ქეშში დარჩენილი (ეკრანზე აღარ ნაჩვენები) სურათები თავიდან აღარ დაიხატოს — მხოლოდ ხილულები.
+            # ხატულების ქეში (icons._cache) არ იშლება: Label-ები მათ საკუთარ მითითებას არ ინახავს — ქეშის გასუფთავება
+            # სურათს წაშლიდა და ხატულის ადგილას თეთრი კვადრატი ჩნდებოდა
+            ui._imgs.clear()
+            t0 = time.perf_counter()
+            if getattr(self, "rounder", None) is not None:
+                self.rounder.imgs.clear()
+                self.rounder.cb_imgs = None
+            theme.set_mode(self, mode)
+            for w in theme._walk(self):
+                if isinstance(w, RButton):
+                    w.refresh()
+            try:                                  # გადართვის ხანგრძლივობა (დიაგნოსტიკა)
+                with open(os.path.join(ud.DATA_DIR, "theme.log"), "a", encoding="utf-8") as fh:
+                    fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {mode} {time.perf_counter() - t0:.2f}s "
+                             f"images={len(theme._live)}\n")
+            except OSError:
+                pass
+            self.theme_btn.configure(icon="sun" if mode == "dark" else "moon")
+            self.theme_tip.text = "დღის რეჟიმი" if mode == "dark" else "ღამის რეჟიმი"
+        except Exception:
+            log_error(traceback.format_exc())
+        self.update_idletasks()
+        if cover is not None:
+            self.after(30, lambda: self._cover_fade(cover, time.perf_counter()))
 
     # მთავარი ეკრანის განყოფილებები: (სათაური, ხატულა, ზოლის ფერი, ფილები — STAGES-ის გასაღებები). ახალი დოკუმენტი →
     # STAGES + აქ შესაბამის განყოფილებაში (ან ახალი განყოფილება). ეკრანის ეტაპების ზოლი იმავე განყოფილების ფილებს აჩვენებს.
@@ -2872,9 +2931,154 @@ class App(BaseTk):
         stripe = tk.Frame(inner, bg=color, height=5); stripe.pack(fill="x")
         outer._round_r, outer._rc_inner, outer._rc_in = 10, inner, {"nw": stripe, "ne": stripe}
         hdr = tk.Frame(inner, bg=CARD); hdr.pack(fill="x", padx=16, pady=(12, 8))
-        tk.Label(hdr, text=title, bg=CARD, fg=NAVY, font=self.f["h2"]).pack(side="left")
+        tl = tk.Label(hdr, text=title, bg=CARD, fg=NAVY, font=self.f["h2"])
+        tl.pack(side="left")
+        # v55: განყოფილების გადაადგილება — სათაურის ზოლს „ხელი მოკიდე“ და გადაათრიე (სახელური მარჯვნივ)
+        grip = tk.Label(hdr, image=icons.icon(self, "grip", 18, "#A3ADBA"), bg=CARD, cursor="fleur")
+        grip.pack(side="right")
+        Tooltip(grip).text = "გადაათრიეთ განყოფილების ადგილის შესაცვლელად"
+        for w in (hdr, tl, grip, stripe, inner):
+            if w is not inner:
+                w.configure(cursor="fleur")
+            w.bind("<ButtonPress-1>", lambda e, t=title: self._sec_press(e, t), add="+")
+            w.bind("<B1-Motion>", self._sec_motion, add="+")
+            w.bind("<ButtonRelease-1>", self._sec_release, add="+")
         body = tk.Frame(inner, bg=CARD); body.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         return outer, body
+
+    # ------------------------------------------------------------ განყოფილებების განლაგება და გადათრევა
+    SEC_GAP = 18
+    SEC_MS = 260             # სხვა განყოფილებების „გადაწევის“ ხანგრძლივობა
+
+    def _sec_slots(self, order):
+        """რიგი → {სათაური: (y, სიმაღლე)}."""
+        out, y = {}, 0
+        for t in order:
+            h = self._secs[t].winfo_reqheight()
+            out[t] = (y, h)
+            y += h + self.SEC_GAP
+        return out, max(0, y - self.SEC_GAP)
+
+    def _home_layout(self, animate=True):
+        try:
+            self.update_idletasks()
+            W = max(s.winfo_reqwidth() for s in self._secs.values())
+            x0 = (self.OV_W + 18) if self._ov_shown else 0
+            slots, total = self._sec_slots(self._sec_order)
+            self._sec_x, self._sec_W = x0, W
+            self.home_wrap.configure(width=x0 + W, height=total)
+            drag = self._sec_drag["sid"] if self._sec_drag and self._sec_drag.get("on") else None
+            for t, (y, h) in slots.items():
+                if t == drag:
+                    continue
+                if animate and t in self._sec_y:
+                    self._sec_anim(t, y)
+                else:
+                    self._sec_put(t, y)
+        except tk.TclError:
+            pass
+
+    def _sec_put(self, t, y):
+        w = self._secs[t]
+        h = w.winfo_reqheight()
+        y = int(round(y))
+        self._sec_y[t] = y
+        w.place(x=self._sec_x, y=y, width=self._sec_W, height=h)
+        rd = getattr(self, "rounder", None)
+        if rd is not None:
+            rd._paint(w)
+        if t == self.HOME_SECTIONS[0][0] and self._ov_shown:      # „დღეს“ — თავის განყოფილებასთან ერთად
+            self.ov_card.place(x=0, y=y, width=self.OV_W, height=h)
+            if rd is not None:
+                rd._paint(self.ov_card)
+
+    def _sec_anim(self, t, y1, ms=None):
+        y0 = self._sec_y.get(t, y1)
+        if abs(y0 - y1) < 0.5 and t not in self._sec_tw:
+            self._sec_put(t, y1)
+            return
+        self._sec_tw[t] = (y0, y1, time.perf_counter(), ms or self.SEC_MS)
+        if not self._sec_tick_on:
+            self._sec_tick_on = True
+            self.after(0, self._sec_tick)
+
+    def _sec_tick(self):
+        """ერთი კადრი: ჯერ ეკრანის განახლების ლოდინი (DwmFlush), შემდეგ ყველა მოძრავის გადაადგილება და სრული
+        დახატვა — როგორც ScrollArea-ში (განყოფილება „არ იწელება“, კუთხეები ფილასთან ერთად მოძრაობს)."""
+        try:
+            if ud.IS_WIN:
+                _dwm_flush()
+            now = time.perf_counter()
+            ui.SCROLL_T[0] = now                  # მოძრაობისას ფილების „hover“ არ ირთვება
+            for t, (y0, y1, t0, ms) in list(self._sec_tw.items()):
+                k = min(1.0, (now - t0) * 1000 / ms)
+                e = 1 - (1 - k) ** 3                  # ease-out: სწრაფი დასაწყისი, რბილი გაჩერება
+                self._sec_put(t, y0 + (y1 - y0) * e)
+                if k >= 1:
+                    self._sec_tw.pop(t, None)
+            paint_sync(self.home_wrap)
+        except tk.TclError:
+            self._sec_tw.clear()
+        if self._sec_tw:
+            self.after(1, self._sec_tick)
+        else:
+            self._sec_tick_on = False
+
+    def _sec_press(self, e, t):
+        self._sec_drag = {"sid": t, "y0": e.y_root, "on": False}
+
+    def _sec_motion(self, e):
+        d = self._sec_drag
+        if not d:
+            return
+        t = d["sid"]
+        w = self._secs[t]
+        if not d["on"]:
+            if abs(e.y_root - d["y0"]) < 5:
+                return
+            d["on"] = True
+            self._sec_tw.pop(t, None)
+            d["grab"] = d["y0"] - self.home_wrap.winfo_rooty() - self._sec_y.get(t, 0)
+            w.lift()
+            if t == self.HOME_SECTIONS[0][0]:
+                self.ov_card.lift()
+            rd = getattr(self, "rounder", None)
+            if rd is not None:
+                rd.relift(w)
+                if t == self.HOME_SECTIONS[0][0]:
+                    rd.relift(self.ov_card)
+        ui.SCROLL_T[0] = time.perf_counter()
+        _, total = self._sec_slots(self._sec_order)
+        h = w.winfo_reqheight()
+        y = e.y_root - self.home_wrap.winfo_rooty() - d["grab"]
+        y = max(-10, min(total - h + 10, y))
+        if ud.IS_WIN:
+            _dwm_flush()
+        self._sec_put(t, y)
+        # ახალი ადგილი: რიგი, რომელშიც გადათრეული განყოფილების ადგილი ყველაზე ახლოსაა მის ამჟამინდელ მდებარეობასთან
+        others = [x for x in self._sec_order if x != t]
+        best, best_d = self._sec_order, None
+        for k in range(len(others) + 1):
+            cand = others[:k] + [t] + others[k:]
+            sl, _ = self._sec_slots(cand)
+            dist = abs(sl[t][0] - y)
+            if best_d is None or dist < best_d:
+                best, best_d = cand, dist
+        if best != self._sec_order:
+            self._sec_order = best
+            self._home_layout(animate=True)
+        paint_sync(self.home_wrap)
+
+    def _sec_release(self, e):
+        d, self._sec_drag = self._sec_drag, None
+        if not d or not d.get("on"):
+            return
+        t = d["sid"]
+        slots, _ = self._sec_slots(self._sec_order)
+        self._sec_anim(t, slots[t][0], ms=220)          # „ჩაჯდება“ თავის ადგილზე
+        if self.settings.get("home_order") != self._sec_order:
+            self.settings["home_order"] = list(self._sec_order)
+            ud.save_settings(self.settings)
 
     def _home_tile(self, parent, key, cmd):
         """მთავარი ეკრანის ფილა (STAGES-იდან): ფერადი ზოლი, ხატულა, სათაური, თემა/ადრესატი. მთელი ფილა
@@ -2904,29 +3108,32 @@ class App(BaseTk):
 
     def _paint_ghost(self, cv):
         """ცარიელი ფილის ადგილი: წყვეტილი მომრგვალებული ჩარჩო, შუაში რბილ წრეში „+“ და წარწერა."""
-        from PIL import Image, ImageDraw
         w, h = int(cv.cget("width")), int(cv.cget("height"))
         S, r, x0, y0, x1, y1 = 3, 12, 2, 6, w - 7, h - 2
-        pic = Image.new("RGB", (w * S, h * S), CARD)
-        d = ImageDraw.Draw(pic)
-        d.rounded_rectangle([x0 * S, y0 * S, x1 * S, y1 * S], radius=r * S, fill="#F7F9FC", outline="#C3CEDD",
-                            width=int(1.4 * S))
-        dash, gap = 8, 6
-        for x in range(x0 + r + 3, x1 - r - 3, dash + gap):               # წყვეტები — მხოლოდ სწორ კიდეებზე
-            d.rectangle([(x + dash) * S, (y0 - 1) * S, (x + dash + gap) * S, (y0 + 2) * S], fill="#F7F9FC")
-            d.rectangle([(x + dash) * S, (y1 - 2) * S, (x + dash + gap) * S, (y1 + 1) * S], fill="#F7F9FC")
-            d.rectangle([(x + dash) * S, (y0 - 2) * S, (x + dash + gap) * S, (y0 - 0.5) * S], fill=CARD)
-            d.rectangle([(x + dash) * S, (y1 + 0.5) * S, (x + dash + gap) * S, (y1 + 2) * S], fill=CARD)
-        for y in range(y0 + r + 3, y1 - r - 3, dash + gap):
-            d.rectangle([(x0 - 1) * S, (y + dash) * S, (x0 + 2) * S, (y + dash + gap) * S], fill="#F7F9FC")
-            d.rectangle([(x1 - 2) * S, (y + dash) * S, (x1 + 1) * S, (y + dash + gap) * S], fill="#F7F9FC")
-            d.rectangle([(x0 - 2) * S, (y + dash) * S, (x0 - 0.5) * S, (y + dash + gap) * S], fill=CARD)
-            d.rectangle([(x1 + 0.5) * S, (y + dash) * S, (x1 + 2) * S, (y + dash + gap) * S], fill=CARD)
         cx, cy, cr = (x0 + x1) / 2, (y0 + 34 if h < 150 else (y0 + y1) / 2 - 14), 17
-        d.ellipse([(cx - cr) * S, (cy - cr) * S, (cx + cr) * S, (cy + cr) * S], fill="#E6EEFB")
-        pic = pic.resize((w, h), Image.LANCZOS)
-        buf = io.BytesIO(); pic.save(buf, "PNG")
-        cv._bgimg = tk.PhotoImage(master=cv, data=base64.b64encode(buf.getvalue()).decode())
+
+        def render():
+            from PIL import Image, ImageDraw
+            B = theme.bg                                # theme: ღამის რეჟიმის ფერები
+            card, fill = B(CARD), B("#F7F9FC")
+            pic = Image.new("RGB", (w * S, h * S), card)
+            d = ImageDraw.Draw(pic)
+            d.rounded_rectangle([x0 * S, y0 * S, x1 * S, y1 * S], radius=r * S, fill=fill, outline=B("#C3CEDD"),
+                                width=int(1.4 * S))
+            dash, gap = 8, 6
+            for x in range(x0 + r + 3, x1 - r - 3, dash + gap):               # წყვეტები — მხოლოდ სწორ კიდეებზე
+                d.rectangle([(x + dash) * S, (y0 - 1) * S, (x + dash + gap) * S, (y0 + 2) * S], fill=fill)
+                d.rectangle([(x + dash) * S, (y1 - 2) * S, (x + dash + gap) * S, (y1 + 1) * S], fill=fill)
+                d.rectangle([(x + dash) * S, (y0 - 2) * S, (x + dash + gap) * S, (y0 - 0.5) * S], fill=card)
+                d.rectangle([(x + dash) * S, (y1 + 0.5) * S, (x + dash + gap) * S, (y1 + 2) * S], fill=card)
+            for y in range(y0 + r + 3, y1 - r - 3, dash + gap):
+                d.rectangle([(x0 - 1) * S, (y + dash) * S, (x0 + 2) * S, (y + dash + gap) * S], fill=fill)
+                d.rectangle([(x1 - 2) * S, (y + dash) * S, (x1 + 1) * S, (y + dash + gap) * S], fill=fill)
+                d.rectangle([(x0 - 2) * S, (y + dash) * S, (x0 - 0.5) * S, (y + dash + gap) * S], fill=card)
+                d.rectangle([(x1 + 0.5) * S, (y + dash) * S, (x1 + 2) * S, (y + dash + gap) * S], fill=card)
+            d.ellipse([(cx - cr) * S, (cy - cr) * S, (cx + cr) * S, (cy + cr) * S], fill=B("#E6EEFB"))
+            return pic.resize((w, h), Image.LANCZOS)
+        cv._bgimg = theme.photo(cv, render)
         cv.create_image(0, 0, anchor="nw", image=cv._bgimg)
         cv._ic = icons.icon(self, "plus", 18, BLUE)
         cv.create_image(cx, cy, anchor="center", image=cv._ic)
@@ -2942,10 +3149,9 @@ class App(BaseTk):
             return
         if show != self._ov_shown:
             self._ov_shown = show
-            if show:
-                self.ov_card.grid()
-            else:
-                self.ov_card.grid_remove()
+            if not show:
+                self.ov_card.place_forget()
+            self._home_layout(animate=False)
 
     # ------------------------------------------------------------ „დღეს“ — თარიღი, მთვლელები, უახლოესი ვადები
     WEEKDAYS = ("ორშაბათი", "სამშაბათი", "ოთხშაბათი", "ხუთშაბათი", "პარასკევი", "შაბათი", "კვირა")
@@ -3011,17 +3217,19 @@ class App(BaseTk):
 
     def _paint_cal(self, d):
         cv = self.ov_cal
-        from PIL import Image, ImageDraw
         S, w, h = 4, 58, 62
-        pic = Image.new("RGB", (w * S, h * S), CARD)
-        dr = ImageDraw.Draw(pic)
-        dr.rounded_rectangle([0, 0, w * S - 1, h * S - 1], radius=12 * S, fill=BORDER)
-        dr.rounded_rectangle([S, S, (w - 1) * S - 1, (h - 1) * S - 1], radius=11 * S, fill=CARD)
-        dr.rounded_rectangle([S, S, (w - 1) * S - 1, 20 * S], radius=11 * S, fill=BLUE)   # თვის ზოლი
-        dr.rectangle([S, 10 * S, (w - 1) * S - 1, 20 * S], fill=BLUE)                       # ქვედა კუთხეები სწორი
-        pic = pic.resize((w, h), Image.LANCZOS)
-        buf = io.BytesIO(); pic.save(buf, "PNG")
-        cv._im = tk.PhotoImage(master=cv, data=base64.b64encode(buf.getvalue()).decode())
+
+        def render():
+            from PIL import Image, ImageDraw
+            B = theme.bg
+            pic = Image.new("RGB", (w * S, h * S), B(CARD))
+            dr = ImageDraw.Draw(pic)
+            dr.rounded_rectangle([0, 0, w * S - 1, h * S - 1], radius=12 * S, fill=B(BORDER))
+            dr.rounded_rectangle([S, S, (w - 1) * S - 1, (h - 1) * S - 1], radius=11 * S, fill=B(CARD))
+            dr.rounded_rectangle([S, S, (w - 1) * S - 1, 20 * S], radius=11 * S, fill=B(BLUE))   # თვის ზოლი
+            dr.rectangle([S, 10 * S, (w - 1) * S - 1, 20 * S], fill=B(BLUE))                       # ქვედა კუთხეები სწორი
+            return pic.resize((w, h), Image.LANCZOS)
+        cv._im = theme.photo(cv, render)
         cv.delete("all")
         cv.create_image(0, 0, anchor="nw", image=cv._im)
         cv.create_text(w / 2, 10, text=self.MONTHS[d.month - 1][:3], fill="white", font=self.f["smallb"])
@@ -3858,6 +4066,7 @@ class App(BaseTk):
             badge.configure(menu=m)
             badge.pack(side="left")
             rec["badge"] = badge
+            self._pages_btn(row, p, lambda: self.schedule_process(300))
             name = os.path.basename(p)
             lbl = tk.Label(row, text=" " + (name if len(name) <= 24 else name[:22] + "…"), bg=CARD, fg=TEXT,
                            font=self.f["small"], anchor="w")
@@ -3871,6 +4080,23 @@ class App(BaseTk):
             self._set_kind(rec, k)
         self._log(f"დაემატა {len(items)} ფაილი.")
         self.update_idletasks()
+
+    def _pages_btn(self, row, path, reprocess):
+        """ფაილის სტრიქონში — ტიპის ნიშნის მარჯვნივ: გვერდების რედაქტორი (PDF/DjVu)."""
+        b = light_btn(self, row, "", lambda: self._open_pages(path, reprocess), fg=MUTED, icon="pages",
+                      bg=CARD, active="#EEF3FB", padx=5, pady=3, font=self.f["tiny"])
+        b.pack(side="left", padx=(6, 0))
+        Tooltip(b).text = "გვერდების რედაქტირება (წაშლა)"
+        return b
+
+    def _open_pages(self, path, reprocess):
+        if not path.lower().endswith((".pdf", ".djvu", ".djv")):
+            messagebox.showinfo("გვერდების რედაქტირება", "გვერდების რედაქტირება შესაძლებელია მხოლოდ PDF და DjVu ფაილებში.")
+            return
+        if not os.path.exists(path):
+            messagebox.showerror("გვერდების რედაქტირება", "ფაილი ვეღარ მოიძებნა:\n" + path)
+            return
+        PageEditor(self, path, reprocess)
 
     def _set_kind(self, rec, k):
         rec["kind"] = k
@@ -4448,6 +4674,7 @@ class Slot:
                 m.add_command(label=nm, command=lambda r=rec, kk=kk: self._set_kind(r, kk, reprocess=True),
                               icon="dot", color=KIND_COLOR.get(kk, MUTED))
             badge.configure(menu=m); badge.pack(side="left"); rec["badge"] = badge
+            A._pages_btn(row, p, lambda: self.schedule(300))
             name = os.path.basename(p)
             lbl = tk.Label(row, text=" " + (name if len(name) <= 22 else name[:20] + "…"), bg=CARD, fg=TEXT, font=A.f["small"], anchor="w")
             lbl.pack(side="left", fill="x", expand=True); Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
@@ -6360,26 +6587,25 @@ class ControlPanel(ModernWindow):
         light_btn(app, foot, "შაბლონების საქაღალდე", lambda: self._do(lambda: ud.open_path(ud.DATA_DIR)),
                   icon="folder").pack(side="right")
         B = self.body
+        # v55: შაბლონები პანელში პირდაპირ აღარ ჩანს (დროთა განმავლობაში ბევრი იქნება) — ერთი ჩამოსაშლელი სტრიქონი,
+        # რომელიც ცალკე ფანჯარას („დოკუმენტების შაბლონები“) ხსნის
         section_label(app, B, "შაბლონები").pack(fill="x", pady=(0, 4))
-        for k in self.TPL_ORDER:
-            if k not in ud.TEMPLATES:
-                continue
-            color = self.TPL_COLOR.get(k, BLUE)
-            r = tk.Frame(B, bg=CARD)
-            r.pack(fill="x", pady=3)
-            ic = tk.Label(r, image=icons.icon(app, "template", 16, color), bg=_mix(color, CARD, 0.88), padx=6, pady=6)
-            ic._round_r = 8
-            ic.pack(side="left")
-            tk.Label(r, text=ud.TEMPLATES[k][1], bg=CARD, fg=TEXT, font=f["base"], anchor="w").pack(
-                side="left", fill="x", expand=True, padx=(10, 8))
-            rb = light_btn(app, r, "", lambda k=k: self._do(lambda: app.restore_template(k)), fg=MUTED, icon="undo",
-                           padx=7, pady=6)
-            rb.pack(side="right")
-            Tooltip(rb).text = "საწყისი შაბლონის აღდგენა (თქვენი ასლი შეინახება)"
-            eb = light_btn(app, r, "რედაქტირება", lambda k=k: self._do(lambda: app.edit_template(k)), fg=NAVY,
-                           icon="edit", padx=10, pady=6)
-            eb.pack(side="right", padx=(0, 6))
-            grp_w = eb.winfo_reqwidth() + 6 + rb.winfo_reqwidth()     # „რედაქტირება“ + „↶“ — მარჯვენა სვეტის სიგანე
+        n_tpl = len(TemplatesWindow.keys())
+        r = tk.Frame(B, bg=CARD)
+        r.pack(fill="x", pady=(0, 2))
+        ic = tk.Label(r, image=icons.icon(app, "template", 16, BLUE), bg=_mix(BLUE, CARD, 0.88), padx=6, pady=6)
+        ic._round_r = 8
+        ic.pack(side="left")
+        tk.Label(r, text="დოკუმენტების შაბლონები", bg=CARD, fg=TEXT, font=f["base"]).pack(side="left", padx=(10, 8))
+        tk.Label(r, text=f"{n_tpl}", bg=FEE_BG, fg=NAVY, font=f["smallb"], padx=8).pack(side="left")
+        tpl_hold = tk.Frame(r, bg=CARD)
+        tpl_hold.pack(side="right", fill="y")
+        tb = light_btn(app, tpl_hold, "ჩამოშლა", self._templates, fg=NAVY, icon="chevron", padx=10, pady=6)
+        Tooltip(tb).text = "შაბლონების სია — რედაქტირება და აღდგენა"
+        grp_w = max(tb.winfo_reqwidth(), 150)
+        tpl_hold.configure(width=grp_w, height=tb.winfo_reqheight())
+        tpl_hold.pack_propagate(False)
+        tb.pack(fill="both", expand=True)
         tk.Frame(B, bg=BORDER, height=1).pack(fill="x", pady=(12, 10))
         section_label(app, B, "ცნობარები").pack(fill="x", pady=(0, 6))
         g = tk.Frame(B, bg=CARD)
@@ -6418,6 +6644,11 @@ class ControlPanel(ModernWindow):
         self.close(refocus=False)
         self.app.after(180, fn)
 
+    def _templates(self):
+        anchor = self.anchor
+        self.close(refocus=False)
+        self.app.after(180, lambda: TemplatesWindow(self.app, anchor))
+
     def _r2(self):
         anchor = self.anchor
         self.close(refocus=False)
@@ -6426,6 +6657,406 @@ class ControlPanel(ModernWindow):
         def go():
             S._r2_pop = R2Popup(self.app, anchor, below=True)
         self.app.after(180, go)
+
+
+class PageEditor(ModernWindow):
+    """დოკუმენტის გვერდების რედაქტორი (PDF და DjVu) — iLovePDF-ის მსგავსად: ყველა გვერდი პატარა სურათად,
+    დაწკაპუნებით მოინიშნება (წითელი ჩარჩო, მკრთალი სურათი, ✕ ნიშანი), „წაშლა“ — მონიშნული გვერდები იშლება,
+    ახალი ფაილი ძველის ადგილას, იმავე სახელით ინახება და პროგრამა მას თავიდან კითხულობს. ყველაფერი ადგილობრივად,
+    ინტერნეტის გარეშე (PDF — PyMuPDF, DjVu — djvuedit.py). ძველი ფაილის ასლი ინახება %APPDATA% → Brdzaneba → backup_pages-ში."""
+    CW, CH = 150, 206              # უჯრა (სურათი + ნომერი)
+    TW, TH = 128, 170              # სურათის მაქსიმალური ზომა
+    GAP = 14
+    SEL = "#E5484D"                # მონიშნული (წასაშლელი) — წითელი
+    BACKUP_KEEP = 30
+
+    def __init__(self, app, path, on_done):
+        self._keep_open = True                   # გარეთ დაწკაპუნებით არ იხურება (მონიშვნა არ დაიკარგოს)
+        sw, sh = app.winfo_screenwidth(), app.winfo_screenheight()
+        cols = max(3, min(6, (min(sw - 160, 1040) - 60) // (self.CW + self.GAP)))
+        width = cols * (self.CW + self.GAP) + 60
+        super().__init__(app, "გვერდების რედაქტირება", "pages", BLUE, width=width, anchor=None, modal=True,
+                         subtitle=os.path.basename(path))
+        self.path, self.on_done, self.cols = path, on_done, cols
+        self.sel, self.cells, self.thumbs = set(), [], {}
+        self.n = 0
+        self._busy = False
+        self._q = queue.Queue()
+        self._stop = False
+        f = app.f
+        foot = self.footer()
+        self.info = tk.Label(foot, text="იკითხება…", bg=CARD, fg=MUTED, font=f["small"], anchor="w")
+        self.info.pack(side="left")
+        self.del_btn = app._btn(foot, "წაშლა", self._delete, bg="#D92D20", active="#B42318", icon="trash",
+                                padx=14, pady=7, font=f["base"])
+        self.del_btn.pack(side="right")
+        self.del_btn.configure(state="disabled")
+        light_btn(app, foot, "გაუქმება", self.close, fg=NAVY, padx=14, pady=7).pack(side="right", padx=(0, 8))
+        self.clear_btn = light_btn(app, foot, "მონიშვნის მოხსნა", self._clear, fg=NAVY, padx=12, pady=7)
+        self.clear_btn.pack(side="right", padx=(0, 8))
+        self.clear_btn.configure(state="disabled")
+        self.sa = ScrollArea(self.body, CARD)
+        self.sa.pack(fill="both", expand=True)
+        app.scrollables.append(self.sa)
+        self.grid_fr = tk.Frame(self.sa.inner, bg=CARD)
+        self.grid_fr.pack(anchor="n", pady=(4, 8))
+        try:
+            self.n = self._count()
+        except Exception as e:
+            self.n = 0
+            self.info.configure(text="ფაილი ვერ გაიხსნა: " + str(e)[:80], fg="#B42318")
+        # სიმაღლე — გვერდების რაოდენობის მიხედვით (ცოტა გვერდზე ცარიელი არე აღარ რჩება), მაქსიმუმ ეკრანის სიმაღლემდე
+        rows = max(1, -(-self.n // cols))
+        self.H = min(sh - 120, 780, rows * (self.CH + self.GAP) + 190)
+        for i in range(self.n):
+            self._cell(i)
+        self._set_info()
+        self.show()
+        if self.n:
+            threading.Thread(target=self._render_all, daemon=True).start()
+            self.after(40, self._poll)
+
+    # ------------------------------------------------ ფაილი
+    def _is_djvu(self):
+        return self.path.lower().endswith((".djvu", ".djv"))
+
+    def _count(self):
+        with open(self.path, "rb") as fh:
+            self._data = fh.read()                # ფაილი მეხსიერებაში — დისკზე „გახსნილი“ არ რჩება
+        if self._is_djvu():
+            import djvu_rs
+            return djvu_rs.Document.from_bytes(self._data).page_count()
+        import pymupdf as fitz
+        d = fitz.open(stream=self._data, filetype="pdf")
+        if d.needs_pass:
+            raise ValueError("PDF პაროლით არის დაცული")
+        n = d.page_count
+        d.close()
+        return n
+
+    def _render_all(self):
+        """ფონური ნაკადი: გვერდების პატარა სურათები (PIL) → რიგი; Tk-ის სურათს მთავარი ნაკადი ქმნის."""
+        from PIL import Image
+        try:
+            if self._is_djvu():
+                import djvu_rs
+                doc = djvu_rs.Document.from_bytes(self._data)
+
+                def get(i):
+                    pg = doc.page(i)
+                    dpi = max(4, int(pg.dpi * min(self.TW / max(1, pg.width), self.TH / max(1, pg.height)) * 1.5))
+                    return pg.render(dpi=dpi).to_pil()
+            else:
+                import pymupdf as fitz
+                doc = fitz.open(stream=self._data, filetype="pdf")
+
+                def get(i):
+                    pg = doc[i]
+                    r = pg.rect
+                    z = min(self.TW / max(1, r.width), self.TH / max(1, r.height)) * 1.5
+                    pix = pg.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
+                    return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            for i in range(self.n):
+                if self._stop:
+                    return
+                try:
+                    im = get(i).convert("RGB")
+                    im.thumbnail((self.TW, self.TH), Image.LANCZOS)
+                    faded = Image.blend(im, Image.new("RGB", im.size, (255, 255, 255)), 0.55)
+                    self._q.put((i, im, faded))
+                except Exception:
+                    self._q.put((i, None, None))
+        except Exception:
+            log_error(traceback.format_exc())
+
+    def _poll(self):
+        if self._closing:
+            return
+        try:
+            for _ in range(12):
+                i, im, faded = self._q.get_nowait()
+                if im is not None:
+                    self.thumbs[i] = (self._photo(im), self._photo(faded), im.size)
+                self._paint(i)
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+        self.after(40, self._poll)
+
+    def _photo(self, pic):
+        buf = io.BytesIO(); pic.save(buf, "PNG")
+        return tk.PhotoImage(master=self, data=base64.b64encode(buf.getvalue()).decode())
+
+    # ------------------------------------------------ უჯრები
+    def _cell(self, i):
+        cv = tk.Canvas(self.grid_fr, width=self.CW, height=self.CH, bg=CARD, highlightthickness=0, bd=0, cursor="hand2")
+        cv._no_round = True
+        cv.grid(row=i // self.cols, column=i % self.cols, padx=self.GAP // 2, pady=self.GAP // 2)
+        cv._bg = cv.create_image(0, 0, anchor="nw")
+        cv._pg = cv.create_image(self.CW // 2, 8 + self.TH // 2 + 4, anchor="center")
+        cv._ph = cv.create_text(self.CW // 2, 8 + self.TH // 2 + 4, text="…", fill="#A3ADBA", font=self.app.f["small"])
+        cv._bd = cv.create_image(self.CW - 16, 16, anchor="center")
+        cv._num = cv.create_text(self.CW // 2, self.CH - 12, text=str(i + 1), fill=MUTED, font=self.app.f["smallb"])
+        cv._hover = False
+        cv.bind("<ButtonRelease-1>", lambda e, i=i: self._toggle(i))
+        cv.bind("<Enter>", lambda e, i=i: self._hov(i, True))
+        cv.bind("<Leave>", lambda e, i=i: self._hov(i, False))
+        self.cells.append(cv)
+        self._paint(i)
+
+    def _hov(self, i, on):
+        if ui.scrolling():
+            on = False
+        self.cells[i]._hover = on
+        self._paint(i)
+
+    def _paint(self, i):
+        cv = self.cells[i]
+        sel = i in self.sel
+        border = self.SEL if sel else (BLUE if cv._hover else BORDER)
+        fill = "#FDECEC" if sel else ("#F2F6FD" if cv._hover else "#F7F9FC")
+        bw = 3 if sel else (2 if cv._hover else 1)
+        ui.show_img(cv, cv._bg, ui.rrect(cv, self.CW, self.CH - 26, 12, fill, CARD, border, bw))
+        th = self.thumbs.get(i)
+        if th:
+            ui.show_img(cv, cv._pg, th[1] if sel else th[0])
+            cv.itemconfigure(cv._ph, text="")
+        if sel:
+            ui.show_img(cv, cv._bd, self._badge())
+        else:
+            ui.show_img(cv, cv._bd, None)
+        cv.itemconfigure(cv._num, fill=self.SEL if sel else MUTED)
+
+    def _badge(self):
+        im = getattr(PageEditor, "_badge_im", None)
+        if im is None:
+            def render():
+                from PIL import Image, ImageDraw
+                S, n = 4, 24
+                pic = Image.new("RGBA", (n * S, n * S), (0, 0, 0, 0))
+                d = ImageDraw.Draw(pic)
+                d.ellipse([0, 0, n * S - 1, n * S - 1], fill=theme.bg(self.SEL))
+                pic = pic.resize((n, n), Image.LANCZOS)
+                ic = icons._render("x", 14, "#FFFFFF", 2.6)
+                pic.alpha_composite(ic, (5, 5))
+                return pic
+            im = PageEditor._badge_im = theme.photo(self.app, render)
+        return im
+
+    def _toggle(self, i):
+        if self._busy:
+            return
+        if i in self.sel:
+            self.sel.discard(i)
+        else:
+            self.sel.add(i)
+        self._paint(i)
+        self._set_info()
+
+    def _clear(self):
+        old, self.sel = self.sel, set()
+        for i in old:
+            self._paint(i)
+        self._set_info()
+
+    def _set_info(self):
+        k = len(self.sel)
+        if not self.n:
+            return
+        if k == 0:
+            self.info.configure(text=f"{self.n} გვერდი · დააწკაპუნეთ წასაშლელ გვერდებზე", fg=MUTED)
+        elif k >= self.n:
+            self.info.configure(text="ყველა გვერდს ვერ წაშლით — ერთი მაინც უნდა დარჩეს", fg="#B42318")
+        else:
+            self.info.configure(text=f"მონიშნულია {k} გვერდი {self.n}-დან", fg=TEXT)
+        ok = 0 < k < self.n and not self._busy
+        self.del_btn.configure(state="normal" if ok else "disabled", text=f"წაშლა · {k}" if k else "წაშლა")
+        self.clear_btn.configure(state="normal" if k and not self._busy else "disabled")
+
+    # ------------------------------------------------ წაშლა და შენახვა
+    def _delete(self):
+        if self._busy or not (0 < len(self.sel) < self.n):
+            return
+        self._busy = True
+        self.del_btn.configure(state="disabled", text="ინახება…")
+        self.clear_btn.configure(state="disabled")
+        pages = sorted(self.sel)
+        res = {}
+
+        def job():
+            try:
+                res["n"] = PageEditor.delete_pages(self.path, pages)
+            except Exception as e:
+                res["err"] = e
+                log_error(traceback.format_exc())
+        # დამუშავების ფონური ნაკადის რიგში (პირველად): ამ დროს დოკუმენტს სხვა არავინ კითხულობს
+        self.app.worker.submit(job, priority=-1)
+        self._wait(res)
+
+    def _wait(self, res):
+        if not res:
+            self.after(60, lambda: self._wait(res))
+            return
+        if "err" in res:
+            self._busy = False
+            self._set_info()
+            e = res["err"]
+            if isinstance(e, PermissionError):
+                msg = ("ფაილი ვერ შეინახა — ის სხვა პროგრამაშია გახსნილი (მაგ. PDF-ის ან DjVu-ს წამკითხველში).\n"
+                       "დახურეთ და თავიდან სცადეთ.")
+            else:
+                msg = "გვერდები ვერ წაიშალა:\n" + str(e)
+            messagebox.showerror("გვერდების რედაქტირება", msg, parent=self)
+            return
+        n = res["n"]
+        self._busy = False
+        self.close()
+        Toast(self.app, "✔  გვერდები წაიშალა",
+              f"{os.path.basename(self.path)} — წაიშალა {n} გვერდი. დოკუმენტი თავიდან იკითხება.", GREEN,
+              auto_close=6)
+        try:
+            self.on_done()
+        except Exception:
+            log_error(traceback.format_exc())
+
+    def close(self, result=None, refocus=True):
+        if self._busy:
+            return
+        self._stop = True
+        super().close(result, refocus)
+
+    @staticmethod
+    def delete_pages(path, pages):
+        """გვერდების წაშლა ფაილში (ძველის ადგილას, იმავე სახელით). ბრუნავს წაშლილი გვერდების რაოდენობას."""
+        with open(path, "rb") as fh:
+            data = fh.read()
+        # ასლი — შემთხვევით წაშლილი გვერდი რომ დაბრუნდეს
+        try:
+            bdir = os.path.join(ud.DATA_DIR, "backup_pages")
+            os.makedirs(bdir, exist_ok=True)
+            with open(os.path.join(bdir, time.strftime("%Y%m%d-%H%M%S_") + os.path.basename(path)), "wb") as fh:
+                fh.write(data)
+            olds = sorted(os.listdir(bdir))
+            for nm in olds[:-PageEditor.BACKUP_KEEP]:
+                try:
+                    os.remove(os.path.join(bdir, nm))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        if path.lower().endswith((".djvu", ".djv")):
+            import djvuedit
+            out = djvuedit.delete_pages(data, pages)
+        else:
+            import pymupdf as fitz
+            d = fitz.open(stream=data, filetype="pdf")
+            d.delete_pages(list(pages))
+            out = d.tobytes(garbage=3, deflate=True)
+            d.close()
+        engine.forget(path)                       # ძველი ასლი ქეშიდან (Windows-ზე ფაილს აღარ „ეჭიდება“)
+        tmp = path + ".tmp_generacia"
+        with open(tmp, "wb") as fh:
+            fh.write(out)
+        try:
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        return len(pages)
+
+
+class TemplatesWindow(ModernWindow):
+    """დოკუმენტების შაბლონები — ცალკე ფანჯარა (მართვის პანელიდან): თითო სტრიქონში შაბლონი, „რედაქტირება“ და
+    „აღდგენა“. შაბლონი ბევრია → ძებნის ველი და გადახვევა (ScrollArea)."""
+    MAX_ROWS = 7
+
+    @staticmethod
+    def keys():
+        order = list(ControlPanel.TPL_ORDER) + [k for k in ud.TEMPLATES if k not in ControlPanel.TPL_ORDER]
+        return [k for k in order if k in ud.TEMPLATES]
+
+    def __init__(self, app, anchor):
+        super().__init__(app, "დოკუმენტების შაბლონები", "template", BLUE, width=560, anchor=anchor, align="right",
+                         subtitle="რედაქტირება და აღდგენა")
+        f = app.f
+        foot = self.footer()
+        light_btn(app, foot, "შაბლონების საქაღალდე", lambda: self._do(lambda: ud.open_path(ud.DATA_DIR)),
+                  icon="folder").pack(side="right")
+        light_btn(app, foot, "მართვის პანელი", self._back, fg=NAVY, icon="sliders").pack(side="left")
+        B = self.body
+        keys = self.keys()
+        self.rows = []
+        if len(keys) > self.MAX_ROWS:            # ბევრი შაბლონი — ძებნა
+            self.q = tk.StringVar()
+            sf = tk.Frame(B, bg=CARD)
+            sf.pack(fill="x", pady=(0, 8))
+            tk.Label(sf, image=icons.icon(app, "search", 16, MUTED), bg=CARD).pack(side="left", padx=(2, 8))
+            e = tk.Entry(sf, textvariable=self.q, bg=FEE_BG, fg=TEXT, relief="flat", font=f["entry"],
+                         highlightthickness=1, highlightbackground=BORDER, highlightcolor=BLUE)
+            e.pack(side="left", fill="x", expand=True, ipady=4)
+            self.q.trace_add("write", lambda *a: self._filter())
+            self.after(250, e.focus_set)
+            sa = ScrollArea(B, CARD)
+            sa.pack(fill="both", expand=True)
+            app.scrollables.append(sa)
+            self._sa = sa
+            host = sa.inner
+        else:
+            self._sa = None
+            host = B
+        for k in keys:
+            color = ControlPanel.TPL_COLOR.get(k, BLUE)
+            r = tk.Frame(host, bg=CARD)
+            r.pack(fill="x", pady=3)
+            ic = tk.Label(r, image=icons.icon(app, "template", 16, color), bg=_mix(color, CARD, 0.88), padx=6, pady=6)
+            ic._round_r = 8
+            ic.pack(side="left")
+            tk.Label(r, text=ud.TEMPLATES[k][1], bg=CARD, fg=TEXT, font=f["base"], anchor="w").pack(
+                side="left", fill="x", expand=True, padx=(10, 8))
+            rb = light_btn(app, r, "", lambda k=k: self._do(lambda: app.restore_template(k)), fg=MUTED, icon="undo",
+                           padx=7, pady=6)
+            rb.pack(side="right")
+            Tooltip(rb).text = "საწყისი შაბლონის აღდგენა (თქვენი ასლი შეინახება)"
+            eb = light_btn(app, r, "რედაქტირება", lambda k=k: self._do(lambda: app.edit_template(k)), fg=NAVY,
+                           icon="edit", padx=10, pady=6)
+            eb.pack(side="right", padx=(0, 6))
+            self.rows.append((ud.TEMPLATES[k][1].lower(), r))
+        if self._sa is not None:
+            self.H = None
+            self.after(10, self._fit)
+        self.show()
+
+    def _fit(self):
+        """გადახვევის არე — MAX_ROWS სტრიქონის სიმაღლით."""
+        try:
+            self.update_idletasks()
+            rh = self.rows[0][1].winfo_reqheight() + 6 if self.rows else 40
+            self._sa.configure(height=rh * self.MAX_ROWS)
+            self._sa.pack_propagate(False)
+            self.relayout()
+        except tk.TclError:
+            pass
+
+    def _filter(self):
+        q = self.q.get().strip().lower()
+        for name, r in self.rows:
+            r.pack_forget()
+        for name, r in self.rows:
+            if not q or q in name:
+                r.pack(fill="x", pady=3)
+
+    def _do(self, fn):
+        self.close(refocus=False)
+        self.app.after(180, fn)
+
+    def _back(self):
+        anchor = self.anchor
+        self.close(refocus=False)
+        self.app.after(180, lambda: ControlPanel(self.app, anchor))
 
 
 # ---------------------------------------------------------------- შეხსენებები
@@ -6458,22 +7089,23 @@ class BellButton(RButton):
         im = self._cache.get(key)
         if im is not None:
             return im
-        from PIL import Image, ImageDraw
         S, M = 4, self.M
-        pic = Image.new("RGB", (w * S, h * S), outside)
-        d = ImageDraw.Draw(pic)
-        d.rounded_rectangle([0, M * S, (w - M) * S - 1, h * S - 1], radius=r * S, fill=fill)
-        if count:
-            bw = 18 if count < 10 else 24
-            cx, cy = w - M - 3, M + 2
-            x0, x1 = cx - bw / 2, cx + bw / 2
-            y0, y1 = cy - 9, cy + 9
-            d.rounded_rectangle([(x0 - 2) * S, (y0 - 2) * S, (x1 + 2) * S, (y1 + 2) * S], radius=11 * S, fill=outside)
-            d.rounded_rectangle([x0 * S, y0 * S, x1 * S, y1 * S], radius=9 * S, fill="#E5484D")
-        pic = pic.resize((w, h), Image.LANCZOS)
-        buf = io.BytesIO()
-        pic.save(buf, "PNG")
-        im = tk.PhotoImage(master=self, data=base64.b64encode(buf.getvalue()).decode())
+
+        def render():
+            from PIL import Image, ImageDraw
+            out_ = theme.bg(outside)
+            pic = Image.new("RGB", (w * S, h * S), out_)
+            d = ImageDraw.Draw(pic)
+            d.rounded_rectangle([0, M * S, (w - M) * S - 1, h * S - 1], radius=r * S, fill=theme.bg(fill))
+            if count:
+                bw = 18 if count < 10 else 24
+                cx, cy = w - M - 3, M + 2
+                x0, x1 = cx - bw / 2, cx + bw / 2
+                y0, y1 = cy - 9, cy + 9
+                d.rounded_rectangle([(x0 - 2) * S, (y0 - 2) * S, (x1 + 2) * S, (y1 + 2) * S], radius=11 * S, fill=out_)
+                d.rounded_rectangle([x0 * S, y0 * S, x1 * S, y1 * S], radius=9 * S, fill="#E5484D")
+            return pic.resize((w, h), Image.LANCZOS)
+        im = theme.photo(self, render)
         self._cache[key] = im
         while len(self._cache) > 60:
             self._cache.popitem(last=False)
@@ -6504,10 +7136,14 @@ class BellButton(RButton):
             x0 = (bw - (isz + self._gap() + tw)) / 2
             cy = M + bh / 2
             tk.Canvas.coords(self, self._ic_item, int(round(x0)), int(cy))
-            ui.show_img(self, self._ic_item, icons.icon(self, o["icon"] or "bell", isz, fg))
+            ui.show_img(self, self._ic_item, icons.icon(self, o["icon"] or "bell", isz, fg, ctx=fill))
             tk.Canvas.coords(self, self._tx_item, x0 + isz + self._gap() + tw / 2, cy)
+            self.__dict__["_th_ctx"] = fill          # theme: წარწერა ღილაკის ფერზე
             tk.Canvas.itemconfigure(self, self._tx_item, text=o["text"], fill=fg, font=o["font"])
             if hasattr(self, "_bd_item"):
+                self.__dict__["_th_ctx"] = "#E5484D"     # რიცხვი — წითელ წრეზე (თეთრი რჩება)
+                tk.Canvas.itemconfigure(self, self._bd_item, fill="white")
+                self.__dict__["_th_ctx"] = fill
                 c = self._count
                 tk.Canvas.coords(self, self._bd_item, w - M - 3, M + 2)
                 tk.Canvas.itemconfigure(self, self._bd_item, text=(str(c) if c < 100 else "99+") if c else "",
@@ -6552,25 +7188,27 @@ class RCheck(tk.Canvas):
         key = (self.value, self._hover, self.color)
         im = self._imgs.get(key)
         if im is None:
-            from PIL import Image, ImageDraw
-            S, n = 4, self.SIZE
-            pic = Image.new("RGBA", (n * S, n * S), (0, 0, 0, 0))
-            d = ImageDraw.Draw(pic)
-            if self.value:
-                d.rounded_rectangle([S, S, (n - 1) * S, (n - 1) * S], radius=6 * S,
-                                    fill=_mix(self.color, "#000000", 0.1) if self._hover else self.color)
-                d.line([(6.2 * S, 11.4 * S), (9.6 * S, 14.8 * S), (15.8 * S, 7.6 * S)], fill="#FFFFFF",
-                       width=int(2.3 * S), joint="curve")
-                for px, py in ((6.2, 11.4), (9.6, 14.8), (15.8, 7.6)):
-                    rr = 1.15 * S
-                    d.ellipse([px * S - rr, py * S - rr, px * S + rr, py * S + rr], fill="#FFFFFF")
-            else:
-                d.rounded_rectangle([S, S, (n - 1) * S, (n - 1) * S], radius=6 * S, fill="#FFFFFF",
-                                    outline=self.color if self._hover else "#9AA9BC", width=int(1.7 * S))
-            pic = pic.resize((n, n), Image.LANCZOS)
-            buf = io.BytesIO()
-            pic.save(buf, "PNG")
-            im = tk.PhotoImage(master=self, data=base64.b64encode(buf.getvalue()).decode())
+            value, hover, color = self.value, self._hover, self.color
+
+            def render():
+                from PIL import Image, ImageDraw
+                B = theme.bg
+                S, n = 4, self.SIZE
+                pic = Image.new("RGBA", (n * S, n * S), (0, 0, 0, 0))
+                d = ImageDraw.Draw(pic)
+                if value:
+                    d.rounded_rectangle([S, S, (n - 1) * S, (n - 1) * S], radius=6 * S,
+                                        fill=B(_mix(color, "#000000", 0.1) if hover else color))
+                    d.line([(6.2 * S, 11.4 * S), (9.6 * S, 14.8 * S), (15.8 * S, 7.6 * S)], fill="#FFFFFF",
+                           width=int(2.3 * S), joint="curve")
+                    for px, py in ((6.2, 11.4), (9.6, 14.8), (15.8, 7.6)):
+                        rr = 1.15 * S
+                        d.ellipse([px * S - rr, py * S - rr, px * S + rr, py * S + rr], fill="#FFFFFF")
+                else:
+                    d.rounded_rectangle([S, S, (n - 1) * S, (n - 1) * S], radius=6 * S, fill=B("#FFFFFF"),
+                                        outline=B(color if hover else "#9AA9BC"), width=int(1.7 * S))
+                return pic.resize((n, n), Image.LANCZOS)
+            im = theme.photo(self, render)
             self._imgs[key] = im
         self._im = im
         self.itemconfigure(self._item, image=im)
@@ -6610,27 +7248,27 @@ class UndoRing(tk.Canvas):
         aq = int(round(self._a * 40))            # 40 საფეხური — fade რბილია, ქეში მცირე
         im = self._ims.get((step, aq))
         if im is None:
-            from PIL import Image, ImageDraw
-            S, n = 4, self.SIZE
-            pic = Image.new("RGBA", (n * S, n * S), (0, 0, 0, 0))
-            d = ImageDraw.Draw(pic)
-            box = [2 * S, 2 * S, (n - 2) * S, (n - 2) * S]
-            fill, track, arc, icol = self._pal
-            if fill:
-                d.ellipse(box, fill=fill)
-            d.arc(box, 0, 360, fill=track, width=int(2.2 * S))
-            if step > 0:
-                d.arc(box, -90, -90 + 360 * step / 100.0, fill=arc, width=int(2.2 * S))
-            pic = pic.resize((n, n), Image.LANCZOS)
-            isz = max(14, n // 2)
-            ic = icons._render("undo", isz, icol, icons.STROKE)
-            pic.alpha_composite(ic, ((n - isz) // 2, (n - isz) // 2))
-            if aq < 40:
-                a = pic.getchannel("A").point(lambda v: v * aq // 40)
-                pic.putalpha(a)
-            buf = io.BytesIO()
-            pic.save(buf, "PNG")
-            im = tk.PhotoImage(master=self, data=base64.b64encode(buf.getvalue()).decode())
+            def render():
+                from PIL import Image, ImageDraw
+                S, n = 4, self.SIZE
+                pic = Image.new("RGBA", (n * S, n * S), (0, 0, 0, 0))
+                d = ImageDraw.Draw(pic)
+                box = [2 * S, 2 * S, (n - 2) * S, (n - 2) * S]
+                fill, track, arc, icol = self._pal
+                if fill:
+                    d.ellipse(box, fill=theme.bg(fill))
+                d.arc(box, 0, 360, fill=theme.bg(track), width=int(2.2 * S))
+                if step > 0:
+                    d.arc(box, -90, -90 + 360 * step / 100.0, fill=theme.fg(arc), width=int(2.2 * S))
+                pic = pic.resize((n, n), Image.LANCZOS)
+                isz = max(14, n // 2)
+                ic = icons._render("undo", isz, theme.icon_color(icol), icons.STROKE)
+                pic.alpha_composite(ic, ((n - isz) // 2, (n - isz) // 2))
+                if aq < 40:
+                    a = pic.getchannel("A").point(lambda v: v * aq // 40)
+                    pic.putalpha(a)
+                return pic
+            im = theme.photo(self, render)
             self._ims[(step, aq)] = im
         return im
 
@@ -8019,6 +8657,7 @@ class SendView(tk.Frame):
             m.add_command(label=nm, command=lambda r=rec, kk=kk: self._set_kind(r, kk, reprocess=True),
                               icon="dot", color=KIND_COLOR.get(kk, MUTED))
         badge.configure(menu=m); badge.pack(side="left"); rec["badge"] = badge
+        A._pages_btn(row, p, lambda: self.schedule(300))
         name = os.path.basename(p)
         lbl = tk.Label(row, text=" " + (name if len(name) <= 24 else name[:22] + "…"), bg=CARD, fg=TEXT, font=A.f["small"], anchor="w")
         lbl.pack(side="left", fill="x", expand=True); Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
@@ -8739,6 +9378,7 @@ class SwapView(tk.Frame):
             m.add_command(label=nm, command=lambda r=rec, kk=kk: self._set_kind(r, kk, reprocess=True),
                           icon="dot", color=KIND_COLOR.get(kk, MUTED))
         badge.configure(menu=m); badge.pack(side="left"); rec["badge"] = badge
+        A._pages_btn(row, p, lambda: self.schedule(300))
         name = os.path.basename(p)
         lbl = tk.Label(row, text=" " + (name if len(name) <= 24 else name[:22] + "…"), bg=CARD, fg=TEXT, font=A.f["small"], anchor="w")
         lbl.pack(side="left", fill="x", expand=True); Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
@@ -9024,6 +9664,7 @@ def main():
             a.attributes("-alpha", 0.0)
             a.deiconify()
             a.state("zoomed")
+            theme.title_bar(a)                   # ღამის რეჟიმი: Windows-ის სათაურის ზოლიც მუქი (ფანჯრის გამოჩენამდე)
             a.update()
             try:
                 import ctypes
@@ -9031,6 +9672,7 @@ def main():
             except Exception:
                 pass
             a.after(40, lambda: fade_window(a, 0.0, 0.999, 260, top_alpha=0.999))
+            a.after(600, lambda: theme.title_bar(a) if theme.is_dark() else None)
         except tk.TclError:
             a.deiconify()
     else:

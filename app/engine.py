@@ -212,6 +212,18 @@ def get_doc(path):
         return d
 
 
+def forget(path):
+    """ფაილი შეიცვალა (გვერდების წაშლა) — მისი გახსნილი ასლები ქეშიდან ამოდის და იხურება. Windows-ზე გახსნილ
+    PDF-ს PyMuPDF ფაილს „ეჭიდება“ და ახალი ვერსია მის ადგილას ვერ ჩაიწერებოდა."""
+    with _CACHE_LOCK:
+        for key in [k for k in _DOC_CACHE if k[0] == path]:
+            d = _DOC_CACHE.pop(key)
+            try:
+                d.pdf.close()
+            except Exception:
+                pass
+
+
 def cached_doc(path):
     """უკვე გახსნილი დოკუმენტი ქეშიდან (ახლის გახსნის გარეშე) ან None — ძებნისთვის (Ctrl+F):
     მთავარი ნაკადიდან PDF-ის ახლიდან გახსნა ფონურ დამუშავებას არ უნდა შეეჯახოს."""

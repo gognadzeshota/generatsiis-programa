@@ -216,6 +216,18 @@ SHAPES = {
     ],
     "undo": [("path", [(9, 5), (4.5, 9.5), (9, 14)], 1.4, False),
              ("path", [(4.5, 9.5), (14.5, 9.5), (19.5, 12.5), (19.5, 15.5), (14.5, 19)], [0, 4, 4, 4, 0], False)],
+    # დღის/ღამის რეჟიმის ღილაკი: მთვარე (ნამგალი) და მზე (წრე + 8 სხივი)
+    "moon": [("path", _arc(12, 12, 8.5, 50, 310, n=44) + _arc(22, 12, 7.94, 235.1, 124.9, n=26), 0, True)],
+    "sun": [("circle", (12, 12), 3.9)] + [
+        ("path", [(12 + 7.0 * math.cos(math.radians(a)), 12 - 7.0 * math.sin(math.radians(a))),
+                  (12 + 9.4 * math.cos(math.radians(a)), 12 - 9.4 * math.sin(math.radians(a)))], 0, False)
+        for a in range(0, 360, 45)],
+    # დოკუმენტის გვერდები (გვერდების რედაქტორი): წინა ფურცელი + უკანა ფურცლის კუთხე
+    "pages": [("path", [(9, 3.5), (19.5, 3.5), (19.5, 16)], [0, 2.4, 0], False),
+              ("path", [(4.5, 7.5), (15.5, 7.5), (15.5, 20.5), (4.5, 20.5)], R, True),
+              ("path", [(7.8, 12), (12.2, 12)], 0, False), ("path", [(7.8, 16), (12.2, 16)], 0, False)],
+    # გადასათრევი სახელური (6 წერტილი)
+    "grip": [("fill", (x, y), 1.55) for x in (9, 15) for y in (6, 12, 18)],
 }
 
 # ტექსტური სიმბოლო → ხატულა (app.py ამით ცვლის ✔ ✕ ✖ … წარწერების დასაწყისში)
@@ -257,14 +269,19 @@ def _render(name, size, color, stroke):
 _cache = {}
 
 
-def icon(master, name, size, color, stroke=STROKE):
-    """Tk-ს სურათი (გამჭვირვალე ფონით). name — SHAPES-ის გასაღები ან ძველი ემოჯი."""
+def icon(master, name, size, color, stroke=STROKE, ctx=None):
+    """Tk-ს სურათი (გამჭვირვალე ფონით). name — SHAPES-ის გასაღები ან ძველი ემოჯი.
+    ctx — ფონის ფერი, რომელზეც ხატულა დგას (ღამის რეჟიმში ფერი მის მიხედვით ითარგმნება)."""
     name = EMOJI.get(name, name)
-    key = (name, size, color.upper(), stroke)
+    key = (name, size, color.upper(), stroke, (ctx or "").upper())
     im = _cache.get(key)
     if im is None:
-        buf = io.BytesIO()
-        _render(name, size, color, stroke).save(buf, "PNG")
-        im = tk.PhotoImage(master=master, data=base64.b64encode(buf.getvalue()).decode())
+        import theme
+        if ctx:
+            # ფონი ცნობილია: ფონის ფერის ხატულა (დამალული) დამალულივე რჩება, მუქი ღია ფონზე — ნათდება
+            im = theme.photo(master, lambda: _render(name, size, theme.fg(color, ctx), stroke))
+        else:
+            # theme: ღამის რეჟიმში მუქი ხატულა ნათდება (ღია/თეთრი — ფერად ღილაკზეა და რჩება)
+            im = theme.photo(master, lambda: _render(name, size, theme.icon_color(color), stroke))
         _cache[key] = im
     return im

@@ -92,20 +92,24 @@ def rrect(master, w, h, r, fill, outside, border=None, bw=0, aa=True):
     if im is not None:
         _imgs.move_to_end(key)
         return im
-    from PIL import Image, ImageDraw
-    s = SS if aa else 1
-    pic = Image.new("RGB", (w * s, h * s), outside)
-    d = ImageDraw.Draw(pic)
-    if bw and border:
-        d.rounded_rectangle([0, 0, w * s - 1, h * s - 1], radius=r * s, fill=border)
-        d.rounded_rectangle([bw * s, bw * s, (w - bw) * s - 1, (h - bw) * s - 1], radius=max(0, (r - bw) * s), fill=fill)
-    else:
-        d.rounded_rectangle([0, 0, w * s - 1, h * s - 1], radius=r * s, fill=fill)
-    if s > 1:
-        pic = pic.resize((w, h), Image.LANCZOS)
-    buf = io.BytesIO()
-    pic.save(buf, "PNG")
-    im = tk.PhotoImage(master=master, data=base64.b64encode(buf.getvalue()).decode())
+    import theme
+
+    def render():
+        # ფერები — დახატვის მომენტის რეჟიმით (theme: ღამის რეჟიმში სურათი თავის ადგილზე თავიდან იხატება)
+        from PIL import Image, ImageDraw
+        f_, o_, b_ = theme.bg(fill), theme.bg(outside), theme.bg(border) if border else None
+        s = SS if aa else 1
+        pic = Image.new("RGB", (w * s, h * s), o_)
+        d = ImageDraw.Draw(pic)
+        if bw and b_:
+            d.rounded_rectangle([0, 0, w * s - 1, h * s - 1], radius=r * s, fill=b_)
+            d.rounded_rectangle([bw * s, bw * s, (w - bw) * s - 1, (h - bw) * s - 1], radius=max(0, (r - bw) * s), fill=f_)
+        else:
+            d.rounded_rectangle([0, 0, w * s - 1, h * s - 1], radius=r * s, fill=f_)
+        if s > 1:
+            pic = pic.resize((w, h), Image.LANCZOS)
+        return pic
+    im = theme.photo(master, render)
     _imgs[key] = im
     while len(_imgs) > _IMG_MAX:
         _imgs.popitem(last=False)
@@ -365,11 +369,12 @@ class RButton(tk.Canvas):
                 tw = max((font_obj(self, o["font"]).measure(s) for s in str(o["text"]).split("\n")), default=0)
                 x0 = (w - (isz + self._gap() + tw)) / 2
                 tk.Canvas.coords(self, self._ic_item, int(round(x0)), h // 2)
-                show_img(self, self._ic_item, icons.icon(self, o["icon"], isz, fg))
+                show_img(self, self._ic_item, icons.icon(self, o["icon"], isz, fg, ctx=fill))
                 tk.Canvas.coords(self, self._tx_item, x0 + isz + self._gap() + tw / 2, h / 2)
             else:
                 tk.Canvas.itemconfigure(self, self._ic_item, image="")
                 tk.Canvas.coords(self, self._tx_item, w / 2, h / 2)
+            self.__dict__["_th_ctx"] = fill          # theme: წარწერის ფერი ღილაკის ფერის მიხედვით (არა Canvas-ის)
             tk.Canvas.itemconfigure(self, self._tx_item, text=o["text"], fill=fg, font=o["font"],
                                     justify=o["justify"])
         except tk.TclError:
