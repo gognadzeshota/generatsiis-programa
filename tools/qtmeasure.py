@@ -55,6 +55,10 @@ try:
     g.StretchBlt.argtypes = [wintypes.HDC] + [ctypes.c_int] * 4 + [wintypes.HDC] + [ctypes.c_int] * 4 + [wintypes.DWORD]
     g.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
                             ctypes.c_void_p, wintypes.UINT]
+    # ყველა ფუნქციას argtypes — თორემ ctypes 64-ბიტიან ჰენდლს int-ად აქცევს და დიდ მნიშვნელობაზე ვარდება
+    # (ასე ჩავარდა SetStretchBltMode: „int too long to convert“ — ჩამწერი საერთოდ არ ჩაირთო)
+    g.SetStretchBltMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    u.SetForegroundWindow.argtypes = [wintypes.HWND]
     u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     u.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
     u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -204,8 +208,11 @@ try:
         sel = [f for f in frames if te - 0.05 <= f[0] <= te + span]
         gaps = [b[0] - a[0] for a, b in zip(sel, sel[1:])]
         gap = max(gaps) if gaps else 9.9
+        unreliable = gap > 0.15 or len(sel) < 3
+        if unreliable:
+            bad.append(f"{name}: არ გაიზომა")      # გაუზომავი ეტაპი „OK“-ად აღარ ითვლება
         log(f"== {name} (t={te * 1000:.0f}ms): კადრი {len(sel)}, max gap {gap * 1000:.0f}ms"
-            + ("  <-- არასანდო (ნაკადი შეჩერდა)" if gap > 0.15 or len(sel) < 3 else ""))
+            + ("  <-- არასანდო (ნაკადი შეჩერდა)" if unreliable else ""))
         for t, raw, rc in sel:
             if raw is None:
                 continue
