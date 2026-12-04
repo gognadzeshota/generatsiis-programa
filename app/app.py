@@ -51,7 +51,7 @@ import userdata as ud  # noqa: E402
 import georgian  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "58"
+VERSION = "59"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -1051,6 +1051,7 @@ class Banner(tk.Frame):
 
     def __init__(self, parent, font, on_close=None):
         super().__init__(parent, bg=self.BG)
+        self._round_r = 10                        # მომრგვალებული ზოლი (Rounder — ფანჯრის ფორმა), როგორც ბარათები
         self._font, self._text, self._rows = font, "", []
         self._x = None
         if on_close:
@@ -1234,13 +1235,20 @@ class BottomBanner(tk.Frame):
         self._go(h, lambda: self._set_pad(h))
 
     def hide(self):
+        """ზოლი ისევე ნელა ჩადის ქვემოთ, როგორც ამოდის (იგივე დრო და smootherstep).
+        v58: ადრე ფორმის ქვედა დაშორება მაშინვე ნულდებოდა — ფორმა ზოლის ქვეშ ხელახლა ლაგდებოდა და
+        Windows-ზე ზოლი ჩასვლის ნაცვლად „ქრებოდა“. ახლა დაშორება მოიხსნება ჩასვლის შემდეგ (როგორც ამოსვლისას)."""
         if not self._shown:
             return
         self._shown = False
-        self._set_pad(0)                                     # ფორმა ზოლის უკან უხილავად ფართოვდება
+        try:
+            self.lift()
+        except tk.TclError:
+            return
 
         def gone():
             if not self._shown:
+                self._set_pad(0)                             # ფორმა ფართოვდება, როცა ზოლი უკვე ქვემოთაა
                 self.place_forget()
                 self.b.configure(text="")
         self._go(0.0, gone)
