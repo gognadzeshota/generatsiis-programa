@@ -48,9 +48,10 @@ from ui import RButton, RScrollbar, RProgress  # noqa: E402
 import workdays  # noqa: E402
 import render  # noqa: E402
 import userdata as ud  # noqa: E402
+import georgian  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "57"
+VERSION = "58"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -1043,12 +1044,20 @@ def fade_window(top, a0, a1, ms=160, done=None, top_alpha=1.0):
 
 
 class Banner(tk.Frame):
-    """გაფრთხილებების ზოლი: configure(text="⚠  a\n⚠  b") — თითო სტრიქონი თავისი ხატულით."""
+    """გაფრთხილებების ზოლი: configure(text="⚠  a\n⚠  b") — თითო სტრიქონი თავისი ხატულით.
+    v58: ზედა მარჯვენა კუთხეში ✕ (on_close) — ზოლი იმალება; ახალი დამუშავებისას (ფაილის დამატება, წაშლა,
+    ტიპის შეცვლა) გაფრთხილებები ისევ ჩნდება. ✕ place()-ითაა — ტექსტს ადგილს არ უცვლის."""
     BG, FG = "#FFF4D6", "#7A4B00"
 
-    def __init__(self, parent, font):
+    def __init__(self, parent, font, on_close=None):
         super().__init__(parent, bg=self.BG)
         self._font, self._text, self._rows = font, "", []
+        self._x = None
+        if on_close:
+            self._x = tk.Label(self, text="✕", bg=self.BG, fg="#B08A3A", cursor="hand2", font=font, padx=4)
+            self._x.place(relx=1.0, x=-8, y=4, anchor="ne")
+            on_click(self._x, lambda e: on_close())
+            Tooltip(self._x).text = "დახურვა"
         self.bind("<Configure>", self._wrap, add="+")
 
     def _wrap(self, e=None):
@@ -1062,17 +1071,20 @@ class Banner(tk.Frame):
         if "text" in kw:
             self._text = str(kw.pop("text") or "")
             for c in self.winfo_children():
-                c.destroy()
+                if c is not self._x:
+                    c.destroy()
             self._rows = []
             for i, line in enumerate(x for x in self._text.split("\n") if x.strip()):
                 row = tk.Frame(self, bg=self.BG)
-                row.pack(fill="x", padx=12, pady=(8 if i == 0 else 2, 0))
+                row.pack(fill="x", padx=(12, 40 if self._x else 12), pady=(8 if i == 0 else 2, 0))
                 lb = tk.Label(row, text=line.strip(), bg=self.BG, fg=self.FG, font=self._font, anchor="w",
                               justify="left", wraplength=max(200, self.winfo_width() - 60))
                 lb.pack(side="left", fill="x")
                 self._rows.append(lb)
             if self._rows:
                 tk.Frame(self, bg=self.BG, height=8).pack(fill="x")
+            if self._x is not None:
+                self._x.lift()                    # სტრიქონები მის შემდეგ შეიქმნა — ✕ ზემოთ რჩება
         if kw:
             return super().configure(**kw)
 
@@ -1080,6 +1092,39 @@ class Banner(tk.Frame):
 
     def cget(self, key):
         return self._text if key == "text" else super().cget(key)
+
+
+def on_click(widgets, fn, group=None):
+    """დაწკაპუნება = დაჭერა **და** აშვება ერთსა და იმავე ელემენტზე (როგორც Windows-ის ღილაკებზე).
+    v58: ადრე ✕ ფანჯარას დაჭერისთანავე ხურავდა, აშვება კი ფანჯრის ქვეშ მდგარ ფილას/ღილაკს ხვდებოდა და
+    ისიც ამუშავდებოდა; ფილა კი ნებისმიერ აშვებაზე რეაგირებდა, მასზე დაჭერა თუ არ ყოფილა. widgets — ერთი
+    ან რამდენიმე ვიჯეტი (ერთი ელემენტის ნაწილები), group — ელემენტის საერთო ჩარჩო (ნაგულისხმევად პირველი)."""
+    if not isinstance(widgets, (list, tuple)):
+        widgets = [widgets]
+    g = group or widgets[0]
+    st = {"down": False}
+
+    def inside():
+        try:
+            w = g.winfo_containing(*g.winfo_pointerxy())
+        except (tk.TclError, KeyError):
+            return False
+        while w is not None:
+            if w is g:
+                return True
+            w = getattr(w, "master", None)
+        return False
+
+    def press(_e):
+        st["down"] = True
+
+    def release(e):
+        was, st["down"] = st["down"], False
+        if was and inside():
+            return fn(e)
+    for w in widgets:
+        w.bind("<ButtonPress-1>", press, add="+")
+        w.bind("<ButtonRelease-1>", release, add="+")
 
 
 def paint_sync(w, full=False):
@@ -1136,7 +1181,7 @@ class BottomBanner(tk.Frame):
     def __init__(self, parent, font, bg, before):
         super().__init__(parent, bg=bg)
         self._sa, self._shown, self._vis, self._anim, self._pad = before, False, 0.0, None, 0
-        self.b = Banner(self, font)
+        self.b = Banner(self, font, on_close=self.hide)
         self.b.pack(fill="x", pady=(self.GAP, 0))
 
     def _target(self):
@@ -3084,7 +3129,7 @@ class App(BaseTk):
                 Tooltip(il).text = tip
                 tk.Label(r, text=val, bg=CARD, fg=MUTED, font=f["small"], anchor="w", justify="left",
                          wraplength=TW - 2 * 20 - 30).pack(side="left", fill="x", expand=True, padx=(8, 0))
-        return self._lift_tile(parent, TW, TH, build, color, cmd, bg=CARD, lift=6)
+        return self._lift_tile(parent, TW, TH, build, color, cmd, bg=CARD, lift=6, shadow=False)
 
     def _paint_ghost(self, cv):
         """ცარიელი ფილის ადგილი: წყვეტილი მომრგვალებული ჩარჩო, შუაში რბილ წრეში „+“ და წარწერა."""
@@ -3167,7 +3212,7 @@ class App(BaseTk):
             cv = tk.Canvas(st, width=80, height=58, bg=CARD, highlightthickness=0, bd=0, cursor="hand2")
             cv._no_round = True
             cv.grid(row=0, column=i, padx=(0 if i == 0 else 4, 0 if i == 2 else 4), sticky="we")
-            cv.bind("<ButtonRelease-1>", lambda e: self.open_reminders())
+            on_click(cv, lambda e: self.open_reminders())
             cv.bind("<Configure>", lambda e, k=i: self._paint_stat(k), add="+")
             self.ov_stats.append({"cv": cv, "lbl": lbl, "col": col, "tint": tint, "n": None})
         section_label(self, b, "უახლოესი ვადები").pack(fill="x", pady=(16, 6))
@@ -3258,7 +3303,7 @@ class App(BaseTk):
                                 f"\nგანცხადებაზე პასუხი: {x.get('answer_by') or '—'}")
             for w in (r, pill, nl):
                 w._no_hover = True
-                w.bind("<ButtonRelease-1>", lambda e: self.open_reminders(), add="+")
+            on_click([r, pill, nl], lambda e: self.open_reminders(), group=r)
 
     # ------------------------------------------------------------ შეხსენებები / მართვის პანელი (v46)
     def reminders_changed(self, skip=None):
@@ -3374,13 +3419,14 @@ class App(BaseTk):
             holder.pack(side="left", padx=(0, 6))
         return band
 
-    def _lift_tile(self, parent, w, h, build, color, cmd, bg=BG, lift=4, selected=False):
+    def _lift_tile(self, parent, w, h, build, color, cmd, bg=BG, lift=4, selected=False, shadow=True):
         """ფილა „სივრცული“ ქცევით: მაუსის მიტანისას ამოიწევა (ზემოთ გადაადგილდება), ქვეშ ჩრდილი
         მუქდება და ჩარჩო ფილის ფერს იღებს; დაჭერისას ოდნავ „ჩაიწევა“. გამოიყენება მთავარი ეკრანის
-        ფილებზე და ეკრანების მენიუში — ორივე ერთნაირად იქცევა (ვიზუალური კავშირი)."""
+        ფილებზე და ეკრანების მენიუში — ორივე ერთნაირად იქცევა (ვიზუალური კავშირი).
+        shadow=False — ჩრდილის გარეშე (v58: მთავარი ეკრანის ფილები; ზომა და ადგილი იგივე რჩება)."""
         holder = tk.Frame(parent, bg=bg, width=w + 9, height=h + lift + 8)
         holder.pack_propagate(False)
-        shadow = tk.Frame(holder, bg=_mix(bg, "#000000", 0.12))
+        shadow = tk.Frame(holder, bg=_mix(bg, "#000000", 0.12)) if shadow else None
         outer = tk.Frame(holder, bg=color if selected else BORDER, cursor="arrow" if cmd is None else "hand2")
         inner = tk.Frame(outer, bg=CARD); inner.pack(fill="both", expand=True, padx=1, pady=1)
         inner.pack_propagate(False)
@@ -3391,21 +3437,25 @@ class App(BaseTk):
         kids = inner.winfo_children()
         if kids and isinstance(kids[0], tk.Frame):
             outer._rc_in = {"nw": kids[0], "ne": kids[0]}
-        outer._rc_outside = {"se": shadow}
-        shadow._round_r = rad
+        if shadow is not None:
+            outer._rc_outside = {"se": shadow}
+            shadow._round_r = rad
         st = {"on": False}
 
         def place(mode):
             up = {"rest": 0, "hover": lift, "press": max(1, lift // 3)}[mode] if cmd else 0
             outer.place(x=2, y=lift - up, width=w + 2, height=h + 2)
-            shadow.place(x=4 + up // 2, y=lift + 2 + up, width=w + 2, height=h + 2)
-            shadow.configure(bg=_mix(bg, "#000000", 0.12 + 0.10 * (up > 0)))
+            if shadow is not None:
+                shadow.place(x=4 + up // 2, y=lift + 2 + up, width=w + 2, height=h + 2)
+                shadow.configure(bg=_mix(bg, "#000000", 0.12 + 0.10 * (up > 0)))
             if cmd:
                 outer.configure(bg=color if mode != "rest" else BORDER)
             outer.lift()
             try:
                 self.rounder.relift(outer)
-                self.rounder._paint(outer); self.rounder._paint(shadow)
+                self.rounder._paint(outer)
+                if shadow is not None:
+                    self.rounder._paint(shadow)
             except AttributeError:
                 pass
         place("rest")
@@ -3443,9 +3493,11 @@ class App(BaseTk):
             x._no_hover = isinstance(x, (tk.Frame, tk.Label))
             x.bind("<Enter>", enter, add="+")
             x.bind("<Leave>", leave, add="+")
-            if not isinstance(x, (tk.Button, RButton)):
-                x.bind("<ButtonPress-1>", lambda e: place("press"), add="+")
-                x.bind("<ButtonRelease-1>", lambda e, c=cmd: (place("hover"), c()), add="+")
+        parts = [x for x in walk(holder) if not isinstance(x, (tk.Button, RButton))]
+        for x in parts:
+            x.bind("<ButtonPress-1>", lambda e: place("press"), add="+")
+            x.bind("<ButtonRelease-1>", lambda e: place("hover" if inside() else "rest"), add="+")
+        on_click(parts, lambda e, c=cmd: c(), group=holder)     # მხოლოდ ფილაზე დაწყებული დაწკაპუნება
         return holder
 
     # ------------------------------------------------------------ ღილაკების რეაქცია მაუსზე (ყველგან)
@@ -4178,7 +4230,7 @@ class App(BaseTk):
             for w_ in (row, lbl):
                 w_.bind("<Double-Button-1>", lambda e, pp=p: open_file(pp))
             x = tk.Label(row, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=self.f["base"])
-            x.pack(side="right"); x.bind("<Button-1>", lambda e, r=rec: self._remove(r))
+            x.pack(side="right"); on_click(x, lambda e, r=rec: self._remove(r))
             self.files.append(rec)
             self._set_kind(rec, k)
         self._log(f"დაემატა {len(items)} ფაილი.")
@@ -4677,7 +4729,7 @@ class Slot:
         self.title = hdr.winfo_children()[0]
         self.rm = tk.Label(hdr, text="✕ წაშლა", bg=CARD, fg="#B0B8C4", cursor="hand2", font=A.f["small"])
         self.rm.pack(side="right")
-        self.rm.bind("<Button-1>", lambda e: view.remove_slot(self))
+        on_click(self.rm, lambda e: view.remove_slot(self))
         self.state = tk.Label(hdr, text="", bg=CARD, fg=MUTED, font=A.f["small"])   # (v36: არ ჩანს)
         row = tk.Frame(body, bg=CARD); row.pack(fill="both", expand=True)
         left = tk.Frame(row, bg=CARD, width=320); left.pack(side="left", fill="y", padx=(0, 16)); left.pack_propagate(False)
@@ -4812,7 +4864,7 @@ class Slot:
             for w_ in (row, lbl):
                 w_.bind("<Double-Button-1>", lambda e, pp=p: open_file(pp))
             x = tk.Label(row, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=A.f["base"])
-            x.pack(side="right"); x.bind("<Button-1>", lambda e, r=rec: self._remove(r))
+            x.pack(side="right"); on_click(x, lambda e, r=rec: self._remove(r))
             self.files.append(rec)
             self._set_kind(rec, k)
         self.app.update_idletasks()
@@ -5187,7 +5239,7 @@ class LetterView(tk.Frame):
         extra = self.extra_holidays()
         last, letter_day = workdays.letter_deadline(_dt.date(*t), fee, extra)
         n = workdays.FEE_DAYS[fee]
-        self.dl_info.configure(text=f"{n}-ე სამუშაო დღე: {last:%d.%m.%Y}  →  წერილში: {letter_day:%d.%m.%Y}"
+        self.dl_info.configure(text=f"{georgian.ordinal(n)} სამუშაო დღე: {last:%d.%m.%Y}  →  წერილში: {letter_day:%d.%m.%Y}"
                                     + (f"   (✎ ხელით; ავტომატური: {letter_day:%d.%m.%Y})" if self._dl_manual else ""))
         if not self._dl_manual:
             self._dl_setting = True
@@ -6131,7 +6183,7 @@ def chrome(top, app, title, icon=None, color=BLUE, close=None, drag=True, subtit
     if close:
         x = tk.Label(hd, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=f["base"])
         x.pack(side="right")
-        x.bind("<Button-1>", lambda e: close())
+        on_click(x, lambda e: close())
         Tooltip(x).text = "დახურვა (Esc)"
     if drag:
         st = {}
@@ -6990,7 +7042,7 @@ class PageEditor(ModernWindow):
         cv._bd = cv.create_image(self.CW - 16, 16, anchor="center")
         cv._num = cv.create_text(self.CW // 2, self.CH - 12, text=str(i + 1), fill=MUTED, font=self.app.f["smallb"])
         cv._hover = False
-        cv.bind("<ButtonRelease-1>", lambda e, i=i: self._toggle(i))
+        on_click(cv, lambda e, i=i: self._toggle(i))
         cv.bind("<Enter>", lambda e, i=i: self._hov(i, True))
         cv.bind("<Leave>", lambda e, i=i: self._hov(i, False))
         self.cells.append(cv)
@@ -7438,7 +7490,7 @@ class RCheck(tk.Canvas):
         self._item = self.create_image(0, 0, anchor="nw")
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", lambda e: self._set_hover(False))
-        self.bind("<ButtonRelease-1>", self._click)
+        on_click(self, self._click)
         self.draw()
 
     def _set_hover(self, on):
@@ -7504,7 +7556,7 @@ class UndoRing(tk.Canvas):
         self._ring = self.create_image(0, 0, anchor="nw")
         self._ic = self.create_image(self.SIZE // 2, self.SIZE // 2, anchor="center")
         self._ims = {}
-        self.bind("<ButtonRelease-1>", lambda e: self._undo())
+        on_click(self, lambda e: self._undo())
         self.tip = Tooltip(self)
         self.tip.text = tip
         self._tick()
@@ -7976,7 +8028,7 @@ class Toast(tk.Toplevel):
         top = tk.Frame(body, bg=CARD); top.pack(fill="x", padx=12, pady=(10, 2))
         tk.Label(top, text=title, bg=CARD, fg=color, font=f["h2"], anchor="w").pack(side="left")
         x = tk.Label(top, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=f["base"])
-        x.pack(side="right"); x.bind("<Button-1>", lambda e: self.close())
+        x.pack(side="right"); on_click(x, lambda e: self.close())
         tk.Label(body, text=text, bg=CARD, fg=MUTED, font=f["small"], anchor="w", justify="left",
                  wraplength=self.W - 40).pack(fill="x", padx=12)
         btns = tk.Frame(body, bg=CARD); btns.pack(fill="x", padx=12, pady=(6, 10))
@@ -8375,7 +8427,7 @@ class R2Popup(tk.Toplevel):
         tk.Label(top, image=icons.icon(app, "clock", 18, BLUE), bg=CARD).pack(side="left", padx=(0, 8))
         tk.Label(top, text="ხელმოწერის მოლოდინი", bg=CARD, fg=NAVY, font=f["h2"]).pack(side="left")
         x = tk.Label(top, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=f["base"])
-        x.pack(side="right"); x.bind("<Button-1>", lambda e: self.close())
+        x.pack(side="right"); on_click(x, lambda e: self.close())
         # v46: ტექსტი ფანჯრის სიგანეზე იკეცება (ადრე ხაზის გადატანა ხელით იყო და Windows-ზე მარჯვნივ იჭრებოდა)
         tk.Label(body, text="ხელმოწერისთანავე პროგრამა მეორე წრეს თავად მოამზადებს. პროგრამის დახურვის "
                             "შემდეგაც ამოწმებს — ყოველ 30 წუთში (ხელმოწერისას პროგრამა თავად გაიხსნება).",
@@ -8935,7 +8987,7 @@ class SendView(tk.Frame):
         for w_ in (row, lbl):
             w_.bind("<Double-Button-1>", lambda e, pp=p: open_file(pp))
         x = tk.Label(row, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=A.f["base"])
-        x.pack(side="right"); x.bind("<Button-1>", lambda e, r=rec: self._remove(r))
+        x.pack(side="right"); on_click(x, lambda e, r=rec: self._remove(r))
         self.files.append(rec)
         self._set_kind(rec, k)
         A.update_idletasks()
@@ -9216,7 +9268,7 @@ class SendView(tk.Frame):
         elif not re.fullmatch(r"[ა-ჰ]\s*\d{1,3}\s*\.\s*\d{5,}", on):
             probs.append(f"ბრძანების ნომერი „{on}“ უჩვეულო ფორმატისაა (მოსალოდნელია მაგ. ბ61.01263234)")
         for i, (d, q) in enumerate(v["apps"], 1):
-            nm = "განცხადების" if i == 1 else f"{i}-ე განცხადების"
+            nm = "განცხადების" if i == 1 else f"{georgian.ordinal(i)} განცხადების"
             if not parse_date(d):
                 probs.append(f"{nm} თარიღი ცარიელია ან არასწორია")
             elif od and parse_date(d) > od:
@@ -9656,7 +9708,7 @@ class SwapView(tk.Frame):
         for w_ in (row, lbl):
             w_.bind("<Double-Button-1>", lambda e, pp=p: open_file(pp))
         x = tk.Label(row, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=A.f["base"])
-        x.pack(side="right"); x.bind("<Button-1>", lambda e, r=rec: self._remove(r))
+        x.pack(side="right"); on_click(x, lambda e, r=rec: self._remove(r))
         self.files.append(rec)
         self._set_kind(rec, k)
         A.update_idletasks()
@@ -9850,7 +9902,7 @@ class SwapView(tk.Frame):
         if v["cur_id"] and v["cur_id"] == v["new_id"]:
             probs.append("ამჟამინდელი და მომავალი მოსარგებლე ერთი და იგივე პირია — გადაამოწმეთ")
         for i, (d, q) in enumerate(v["apps"], 1):
-            nm = "განცხადების" if i == 1 else f"{i}-ე განცხადების"
+            nm = "განცხადების" if i == 1 else f"{georgian.ordinal(i)} განცხადების"
             dd = parse_date(d)
             if not dd:
                 probs.append(f"{nm} თარიღი ცარიელია ან არასწორია")

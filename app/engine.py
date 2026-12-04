@@ -129,6 +129,8 @@ class Doc:
         self.pages = [fix_text(p.get_text(sort=True)) for p in self.pdf]
         self.ocr = {}            # page index -> text
         self.boxes = {}          # page index -> (words, image)
+        self.angle = {}          # page index -> მობრუნების კუთხე, რომლითაც OCR წაიკითხა
+        self.ocr_hi = {}         # page index -> მაღალი გარჩევადობის OCR (მხოლოდ საჭიროებისას)
         self.kind = None
 
     @property
@@ -169,16 +171,30 @@ class Doc:
                 r2, c2 = ocr_image_conf(im2, want_boxes=boxes)
                 t2 = r2[0] if boxes else r2
                 if _geo(t2) >= 60 and (best is None or c2 > best[3]):
-                    best = (im2, r2, t2, c2)
+                    best = (im2, r2, t2, c2, ang)
                 if c2 >= 85 and _geo(t2) >= 150:      # აშკარად სწორია — დანარჩენს აღარ ვცდით
                     break
             if best and best[3] >= conf + 15:
                 img, r, txt = best[0], best[1], best[2]
+                self.angle[i] = best[4]
         self.ocr[i] = txt
         _report(self.path, len(self.ocr), total)
         if boxes:
             self.boxes[i] = (r[1], img)
         return (r + (img,)) if boxes else r
+
+    def ocr_page_hi(self, i, dpi=400):
+        """გვერდის ხელახალი OCR მაღალი გარჩევადობით (იმავე მობრუნებით). 200 dpi-ზე Tesseract ზოგჯერ
+        სტრიქონის ბოლოს სხვა შრიფტით ნაბეჭდ სიტყვას კარგავს (მინდობილობაში „ალექსანდრე ჩუტკერაშვილს“ →
+        „ალექსანდრე“) — მხოლოდ ასეთ საეჭვო შემთხვევაში ვიძახებთ, რადგან ~4-ჯერ ნელია."""
+        if i not in self.ocr_hi:
+            self.ocr_page(i)                              # მობრუნების კუთხე ჩვეულებრივი წაკითხვიდან
+            img = render_page(self.pdf[i], dpi=dpi)
+            ang = self.angle.get(i, 0)
+            if ang:
+                img = img.rotate(ang, expand=True)
+            self.ocr_hi[i] = ocr_image(img)
+        return self.ocr_hi[i]
 
     def all_text(self, ocr_limit=0):
         """ტექსტური ფენა + (საჭიროებისას) OCR პირველი რამდენიმე სკანირებული გვერდისთვის."""
@@ -1039,47 +1055,51 @@ def _kw(t):
 
 _REP_HEAD = re.compile(r"(მინდობილი|მინდობილ)\s*(პირ|მესაკუთრ)\S*\W{0,4}$|რნმუნებულ\S*\W{0,4}$|ნარმომადგენ\S*\W{0,4}$")
 _PRIN_HEAD = re.compile(r"(მიმნდობ|მარნმუნებ|გამცემ)\S*\W{0,4}$")
-_NAME_PN = re.compile(r"((?:[ა-ჰ]{2,}\s+)[ა-ჰ]{2,})\s*\(([^(]{0,170}?)(?<!\d)(\d{11})(?!\d)")
+_NAME_PN = re.compile(r"((?:[ა-ჰ]{2,}\s+)?[ა-ჰ]{2,})[\s.,:;]*\(([^(]{0,170}?)(?<!\d)(\d{11})(?!\d)")
+_GRANT_W = re.compile(r"(ვაძლევ|ვანიჭებ|ანიჭებ|მიანიჭებ|მივანიჭე)\S*$")
 
 
-def parse_poa(doc: Doc, exclude=(), log=print):
-    """მინდობილი პირის (წარმომადგენლის) ძებნა სკანირებულ მინდობილობაში.
-    აბრუნებს კანდიდატებს ქულის მიხედვით: [(სახელი გვარი, პ.ნ., ქულა)]"""
-    t = doc.text
-    if len(squash(t)) < 100:
-        parts = []
-        for i in range(min(len(doc.pages), 6)):
-            log(f"OCR: {doc.name}, გვ. {i + 1}…")
-            parts.append(doc.ocr_page(i, boxes=True)[0])
-        t = "\n".join(parts)
-    n = norm(t)
+def _poa_people(n, exclude, people):
+    """ტექსტში „სახელი გვარი (… პ.ნ.)“ ადგილების შეფასება: + მინდობილი, − მიმნდობი/ნოტარიუსი."""
     k = _kw(n)
-    people = {}
     for m in _NAME_PN.finditer(n):
         words = m.group(1).split()
         pn = m.group(3)
         if pn in exclude:
             continue
-        last = words[-1]
-        name = " ".join(words[:-1] + [nominative(last)])
         st, en = m.start(), m.end()
         before, after = k[max(0, st - 90):st], k[en:en + 160]
+        grant = re.search(r"(ვაძლევ|ანიჭებ|მიანიჭებ|მივანიჭე|უფლებამოსილებას)\S*\W{0,3}$", before)
+        if len(words) == 2 and _GRANT_W.match(_kw(words[0])):
+            # „ვაძლევ ალექსანდრე (…“ — გვარი OCR-მა დაკარგა; ზმნა სახელი არ არის
+            words = words[1:]
+            grant = True
+        if len(words) == 1 and not (grant or _REP_HEAD.search(before)):
+            continue                      # ერთი სიტყვა „(…პ.ნ.)“-მდე — მხოლოდ „ვაძლევ …“-ის შემდეგ
+        last = words[-1]
+        name = " ".join(words[:-1] + [nominative(last)])
         sc = 0
         if _REP_HEAD.search(before.rstrip(" :„“\"'«»,")) or _REP_HEAD.search(before):
             sc += 6
         if _PRIN_HEAD.search(before):
             sc -= 5
-        if re.search(r"(ვაძლევ|ანიჭებ|მიანიჭებ|მივანიჭე|უფლებამოსილებას)\S*\s*$", before):
+        if grant:
             sc += 4
-        if last.endswith("სთან"):
-            sc -= 3
-        elif last.endswith("ს") and not last.endswith("ის"):
-            sc += 3                       # მიცემითი: ვის ენიჭება უფლება
-        elif last.endswith("მა") or (last.endswith("მ") and last[-2] in _VOW):
-            sc -= 3                       # მოთხრობითი: ვინ მომართა / ვინ გასცა
+        if len(words) > 1:
+            if last.endswith("სთან"):
+                sc -= 3
+            elif last.endswith("ს") and not last.endswith("ის"):
+                sc += 3                   # მიცემითი: ვის ენიჭება უფლება
+            elif last.endswith("მა") or (last.endswith("მ") and last[-2] in _VOW):
+                sc -= 3                   # მოთხრობითი: ვინ მომართა / ვინ გასცა
+        # „მე გიორგი ქვაჩაძე (…) … ვაძლევ“, „რომ მე ნამდვილად …“ — პირველ პირში მოლაპარაკე მიმნდობია.
+        # ადრე ასეთი პირი, თუ მინდობილი ვერ მოიძებნა, მინდობილად იწერებოდა.
+        if re.search(r"(^|\W)(მე|ნამდვილად)\W{0,3}$", before):
+            sc -= 6
         if re.search(r"^\W*(ანიჭებ|მივანიჭე|შემდეგ\s*უფლებამოსილ|შემდგომში\W*\W?მინდობილ)", after[:120].split(")", 1)[-1]):
             sc += 3
-        if re.search(r"დირექტორ", after[:80]) or re.search(r"დირექტორ\S*\s*$", before[-40:]):
+        if re.search(r"დირექტორ", after[:80]) or re.search(r"დირექტორ\S*\s*$", before[-40:]) \
+                or re.search(r"^[^()]{0,120}\)\s*როგორც[^()]{0,60}(\([^()]{0,40}\))?\s*დირექტორ", after):
             sc -= 3
         if re.search(r"მომმართ", after[:200]):
             sc -= 2
@@ -1088,9 +1108,54 @@ def parse_poa(doc: Doc, exclude=(), log=print):
         p = people.setdefault(pn, {"names": {}, "score": 0})
         p["score"] += sc
         p["names"][name] = p["names"].get(name, 0) + 1
+    return people
+
+
+def parse_poa(doc: Doc, exclude=(), log=print):
+    """მინდობილი პირის (წარმომადგენლის) ძებნა სკანირებულ მინდობილობაში.
+    აბრუნებს კანდიდატებს ქულის მიხედვით: [(სახელი გვარი, პ.ნ., ქულა)].
+    უარყოფითი ქულის პირი (მიმნდობი, ნოტარიუსი) კანდიდატად აღარ ბრუნდება — ადრე, როცა მინდობილი
+    ვერ მოიძებნებოდა, ერთადერთ ნაპოვნ პირს, მიმნდობს, წერდა მინდობილად."""
+    t = doc.text
+    scan = len(squash(t)) < 100
+    pages = min(len(doc.pages), 6)
+    if scan:
+        parts = []
+        for i in range(pages):
+            log(f"OCR: {doc.name}, გვ. {i + 1}…")
+            parts.append(doc.ocr_page(i, boxes=True)[0])
+        t = "\n".join(parts)
+    people = _poa_people(norm(t), exclude, {})
+
+    def ok(pp):
+        good = [(p["score"], max(p["names"], key=lambda x: len(x.split()))) for p in pp.values() if p["score"] > 0]
+        return good and max(good)[1].count(" ") >= 1
+
+    if scan and not ok(people):
+        # მინდობილი ვერ მოიძებნა ან მხოლოდ სახელია (გვარი დაიკარგა) → მაღალი გარჩევადობით ხელახლა
+        hi = {}
+        for i in range(pages):
+            log(f"OCR (მაღალი გარჩევადობა): {doc.name}, გვ. {i + 1}…")
+            try:
+                _poa_people(norm(doc.ocr_page_hi(i)), exclude, hi)
+            except Exception as e:
+                log(f"ვერ წაიკითხა: {e}")
+        for pn, p in hi.items():
+            q = people.get(pn)
+            if q is None:                             # OCR-ის ციფრის შეცდომა → იგივე პირი
+                q = next((v for k2, v in people.items() if _similar_num(k2, pn)), None)
+            if q is None:
+                people[pn] = p
+            else:
+                q["score"] = max(q["score"], p["score"])
+                for nm, c in p["names"].items():
+                    q["names"][nm] = q["names"].get(nm, 0) + c + 1   # მაღალი გარჩევადობის ვარიანტს უპირატესობა
     cands = []
     for pn, p in people.items():
-        name = max(p["names"].items(), key=lambda x: (x[1], -x[0].count("წ")))[0]
+        if p["score"] < 0:
+            continue
+        # სრული სახელი (სახელი + გვარი) ცალკე სახელზე უკეთესია
+        name = max(p["names"].items(), key=lambda x: (len(x[0].split()) > 1, x[1], -x[0].count("წ")))[0]
         cands.append((name, pn, p["score"]))
     cands.sort(key=lambda c: -c[2])
     return {"file": doc.name, "cands": cands, "crop": crop_pn(doc, cands[0][1]) if cands else None}
