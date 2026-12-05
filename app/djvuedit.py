@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""DjVu-ს გვერდების წაშლა და მობრუნება — მთლიანად ადგილობრივად, ინტერნეტისა და გარე პროგრამების გარეშე.
+"""DjVu-ს გვერდების წაშლა, მობრუნება და გადალაგება — მთლიანად ადგილობრივად, ინტერნეტისა და გარე პროგრამების გარეშე.
 
 რატომ ცალკე მოდული: djvu_rs-ს (რომლითაც პროგრამა DjVu-ს კითხულობს) გვერდის წაშლა არ შეუძლია, DjVuLibre-ის
 პროგრამები (djvm) კი Windows-ზე დაყენებული არ არის. ამიტომ მრავალგვერდიან (bundled) DjVu ფაილს თავად ვაწყობთ:
@@ -563,9 +563,10 @@ def _rotate_form(comp, deg):
     return b"FORM" + struct.pack(">I", len(out)) + bytes(out)
 
 
-def edit_pages(data, remove=(), rotate=None):
+def edit_pages(data, remove=(), rotate=None, order=None):
     """data — DjVu ფაილის ბაიტები; remove — წასაშლელი გვერდები (0-დან); rotate — {გვერდი: გრადუსი საათის ისრით}
-    (90/180/270). ბრუნავს ახალ ბაიტებს. გვერდის ნომრები ძველი ფაილისაა (წაშლამდე)."""
+    (90/180/270); order — გვერდების ახალი რიგი (ძველი ნომრების სია, წასაშლელებიანად). ბრუნავს ახალ ბაიტებს.
+    გვერდის ნომრები ყველგან ძველი ფაილისაა."""
     data = bytes(data)
     remove = set(int(x) for x in remove)
     rotate = {int(k): int(v) % 360 for k, v in (rotate or {}).items() if int(v) % 360}
@@ -586,6 +587,17 @@ def edit_pages(data, remove=(), rotate=None):
             continue
         else:                                             # საერთო ლექსიკონი/ანოტაცია — რჩება
             keep.append((f, 0))
+    if order is not None:
+        total = sum(1 for f in info["files"] if f["flags"] & 0x3F == 1)
+        order = [int(x) for x in order]
+        if sorted(order) != list(range(total)):
+            raise DjvuError("გვერდების ახალი რიგი არასწორია")
+        left = [i for i in range(total) if i not in remove]          # keep-ის გვერდები ამ რიგითაა
+        new = [i for i in order if i not in remove]
+        if new != left:
+            by_page = dict(zip(left, [k for k in keep if k[0]["flags"] & 0x3F == 1]))
+            # საერთო ლექსიკონი/ანოტაცია წინ — გადალაგებული გვერდი მასზე მითითებას მის შემდეგ უნდა ხვდებოდეს
+            keep = [k for k in keep if k[0]["flags"] & 0x3F != 1] + [by_page[i] for i in new]
     if not any(f["flags"] & 0x3F == 1 for f, _ in keep):
         raise DjvuError("ყველა გვერდის წაშლა შეუძლებელია — დოკუმენტში ერთი გვერდი მაინც უნდა დარჩეს")
     comps = []

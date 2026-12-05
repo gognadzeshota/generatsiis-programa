@@ -51,7 +51,7 @@ import userdata as ud  # noqa: E402
 import georgian  # noqa: E402
 from georgian import parse_date, date_dmy, fix_symbols  # noqa: E402
 
-VERSION = "59"
+VERSION = "60"
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -4196,7 +4196,7 @@ class App(BaseTk):
             self._add(paths)
 
     def _add(self, paths):
-        have = {path_key(f["path"]) for f in self.files}
+        have = {path_key(ud.original_of(f["path"])) for f in self.files}
         new = []
         for p in expand_paths(paths):
             if path_key(p) not in have:
@@ -4229,14 +4229,14 @@ class App(BaseTk):
             badge.configure(menu=m)
             badge.pack(side="left")
             rec["badge"] = badge
-            self._pages_btn(row, p, lambda: self.schedule_process(300), rec, self)
+            self._pages_btn(row, lambda: self.schedule_process(300), rec, self)
             name = os.path.basename(p)
             lbl = tk.Label(row, text=" " + (name if len(name) <= 24 else name[:22] + "…"), bg=CARD, fg=TEXT,
                            font=self.f["small"], anchor="w")
             lbl.pack(side="left", fill="x", expand=True)
-            Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
+            self._name_tip(rec, lbl)
             for w_ in (row, lbl):
-                w_.bind("<Double-Button-1>", lambda e, pp=p: open_file(pp))
+                w_.bind("<Double-Button-1>", lambda e, r=rec: open_file(r["path"]))
             x = tk.Label(row, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=self.f["base"])
             x.pack(side="right"); on_click(x, lambda e, r=rec: self._remove(r))
             self.files.append(rec)
@@ -4244,19 +4244,42 @@ class App(BaseTk):
         self._log(f"დაემატა {len(items)} ფაილი.")
         self.update_idletasks()
 
-    def _pages_btn(self, row, path, reprocess, rec=None, owner=None):
+    def _name_tip(self, rec, lbl):
+        """ფაილის სახელის მინიშნება; „მხოლოდ პროგრამაში“ შეცვლილი დოკუმენტი ლურჯი სახელით ჩანს."""
+        tip = rec.get("tip")
+        if tip is None:
+            tip = rec["tip"] = Tooltip(lbl)
+            rec["name_lbl"] = lbl
+        path = rec["path"]
+        src = ud.original_of(path)
+        edited = src != path
+        tip.text = src + ("\n✎ შეცვლილია მხოლოდ პროგრამაში (დახურვისას წაიშლება) — საქაღალდეში ძველი ვერსიაა" if edited else "") \
+            + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
+        rec["name_lbl"].configure(fg=BLUE if edited else TEXT)
+
+    def _pages_btn(self, row, reprocess, rec, owner):
         """ფაილის სტრიქონში — ტიპის ნიშნის მარჯვნივ: გვერდების რედაქტორი (PDF/DjVu)."""
-        done = lambda: self._after_pages(path, reprocess, rec, owner)
-        b = light_btn(self, row, "", lambda: self._open_pages(path, done), fg=MUTED, icon="pages",
+        def done(new_path):
+            self._after_pages(new_path, reprocess, rec, owner)
+        b = light_btn(self, row, "", lambda: self._open_pages(rec["path"], done), fg=MUTED, icon="pages",
                       bg=CARD, active="#EEF3FB", padx=5, pady=3, font=self.f["tiny"])
         b.pack(side="left", padx=(6, 0))
-        Tooltip(b).text = "გვერდების რედაქტირება (წაშლა, მობრუნება)"
+        Tooltip(b).text = "გვერდების რედაქტირება (გადალაგება, წაშლა, მობრუნება)"
         return b
 
     def _after_pages(self, path, reprocess, rec, owner):
-        """გვერდები წაიშალა/მობრუნდა — დოკუმენტი თავიდან იკითხება და მუშავდება. თუ ფაილის ტიპი ვერ დადგინდა
-        („სხვა“ — ხშირად გვერდულად დასკანერებული გვერდის გამო), მობრუნების შემდეგ ტიპიც თავიდან დგინდება."""
-        if rec is None or owner is None or rec.get("kind") != "other":
+        """გვერდები შეიცვალა — დოკუმენტი თავიდან იკითხება და მუშავდება. path — სადაც შედეგი ჩაიწერა (საწყისი
+        ფაილი ან პროგრამის ასლი): სია ამ ფაილზე გადადის. თუ ფაილის ტიპი ვერ დადგინდა („სხვა“ — ხშირად
+        გვერდულად დასკანერებული გვერდის გამო), მობრუნების შემდეგ ტიპიც თავიდან დგინდება."""
+        if path != rec["path"]:
+            rec["path"] = path
+            try:
+                if rec["row"].winfo_exists():
+                    self._reg_row(path, rec["row"])
+                    self._name_tip(rec, rec["name_lbl"])
+            except Exception:
+                log_error(traceback.format_exc())
+        if owner is None or rec.get("kind") != "other":
             reprocess()
             return
         res = {}
@@ -4642,7 +4665,7 @@ class App(BaseTk):
         """ხელშეკრულების საქაღალდიდან ერთი დონით ზემოთ → „4. სააგენტოს ბრძანება“."""
         contract = next((f["path"] for f in self.files if f["kind"] == "contract"), None)
         if contract:
-            cdir = os.path.dirname(contract)
+            cdir = os.path.dirname(ud.original_of(contract))
             parent = os.path.dirname(cdir)
             for base in (parent, cdir):
                 try:
@@ -4827,7 +4850,7 @@ class Slot:
             self.add(paths)
 
     def add(self, paths):
-        have = {path_key(f["path"]) for f in self.files}
+        have = {path_key(ud.original_of(f["path"])) for f in self.files}
         new = []
         for p in expand_paths(paths):
             if path_key(p) not in have:
@@ -4865,12 +4888,12 @@ class Slot:
                 m.add_command(label=nm, command=lambda r=rec, kk=kk: self._set_kind(r, kk, reprocess=True),
                               icon="dot", color=KIND_COLOR.get(kk, MUTED))
             badge.configure(menu=m); badge.pack(side="left"); rec["badge"] = badge
-            A._pages_btn(row, p, lambda: self.schedule(300), rec, self)
+            A._pages_btn(row, lambda: self.schedule(300), rec, self)
             name = os.path.basename(p)
             lbl = tk.Label(row, text=" " + (name if len(name) <= 22 else name[:20] + "…"), bg=CARD, fg=TEXT, font=A.f["small"], anchor="w")
-            lbl.pack(side="left", fill="x", expand=True); Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
+            lbl.pack(side="left", fill="x", expand=True); A._name_tip(rec, lbl)
             for w_ in (row, lbl):
-                w_.bind("<Double-Button-1>", lambda e, pp=p: open_file(pp))
+                w_.bind("<Double-Button-1>", lambda e, r=rec: open_file(r["path"]))
             x = tk.Label(row, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=A.f["base"])
             x.pack(side="right"); on_click(x, lambda e, r=rec: self._remove(r))
             self.files.append(rec)
@@ -5367,7 +5390,7 @@ class LetterView(tk.Frame):
     def _out_dir(self, slots):
         contract = next((s.contract_path() for s in slots if s.contract_path()), None)
         if contract:
-            cdir = os.path.dirname(contract); parent = os.path.dirname(cdir)
+            cdir = os.path.dirname(ud.original_of(contract)); parent = os.path.dirname(cdir)
             for base in (parent, cdir):
                 try:
                     subs = sorted(e for e in os.listdir(base) if os.path.isdir(os.path.join(base, e)))
@@ -6875,15 +6898,16 @@ class PageEditor(ModernWindow):
     დაწკაპუნებით გვერდი მოინიშნება (ლურჯი ჩარჩო, ✓ ნიშანი); ზედა ზოლის მოქმედებები **მხოლოდ მონიშნულ გვერდებს**
     ეხება: „მარცხნივ“/„მარჯვნივ“ — მობრუნება 90°-ით (გვერდულად/თავდაყირა დასკანერებული გვერდის გასასწორებლად),
     „წაშლა“ — გვერდი წასაშლელად აღინიშნება (წითელი, მკრთალი, ✕; ხელახლა დაწკაპუნებით ბრუნდება). „შენახვა“ —
-    ყველა ცვლილება ერთად: ახალი ფაილი ძველის ადგილას, იმავე სახელით, და პროგრამა მას თავიდან კითხულობს.
+    ყველა ცვლილება ერთად; გადათრევით გვერდების რიგი იცვლება (მონიშნულის გადათრევა ყველა მონიშნულს გადაიტანს).
+    მოსანიშნი „საქაღალდეშიც შევინახო“: მონიშნული — ახალი ფაილი ძველის ადგილას, იმავე სახელით; მოუნიშნავი —
+    საქაღალდის ფაილი არ იცვლება, შეცვლილი ფაილი ერთჯერადია და პროგრამის დახურვისას იშლება (ud.new_edited_path).
     ყველაფერი ადგილობრივად, ინტერნეტის გარეშე (PDF — PyMuPDF, DjVu — djvuedit.py; მობრუნებისას სურათი არ
     იცვლება — მხოლოდ გვერდის მობრუნების ნიშანი, ამიტომ ხარისხი არ იკარგება). ძველი ფაილის ასლი ინახება
-    %APPDATA% → Brdzaneba → backup_pages-ში."""
+    %APPDATA% → Brdzaneba → backup_pages-ში (არაუმეტეს 30 ფაილი და 30 დღე — ud.prune_backups)."""
     CW, CH = 150, 206              # უჯრა (სურათი + ნომერი)
     TW, TH = 128, 170              # სურათის მაქსიმალური ზომა
     GAP = 14
     SEL = "#E5484D"                # წასაშლელი — წითელი
-    BACKUP_KEEP = 30
 
     def __init__(self, app, path, on_done):
         self._keep_open = True                   # გარეთ დაწკაპუნებით არ იხურება (მონიშვნა არ დაიკარგოს)
@@ -6898,6 +6922,9 @@ class PageEditor(ModernWindow):
         self.cells, self.thumbs = [], {}
         self.rot = {}                            # გვერდი → მობრუნება (გრადუსი, საათის ისრით; 90/180/270)
         self.src = {}                            # გვერდი → PIL სურათი (მობრუნებული მინიატიურისთვის)
+        self.order = []                          # გვერდების რიგი (საწყისი ნომრები)
+        self._drag = None                        # დაჭერა/გადათრევა
+        self.to_folder = False                   # საქაღალდის ფაილიც შეიცვალოს?
         self.n = 0
         self._busy = False
         self._q = queue.Queue()
@@ -6932,6 +6959,14 @@ class PageEditor(ModernWindow):
         self.clear_btn.pack(side="right", padx=(0, 8))
         self.changes = tk.Label(foot, text="", bg=CARD, fg=TEXT, font=f["small"], anchor="w")
         self.changes.pack(side="left")
+        opt = tk.Frame(self.body, bg=CARD)
+        opt.pack(side="bottom", fill="x", pady=(6, 2))
+        self.folder_chk = RCheck(opt, False, self._set_folder)
+        self.folder_chk.pack(side="left")
+        lb = tk.Label(opt, text="  ცვლილებები საქაღალდეშიც შევინახო (ძველი ფაილის ნაცვლად)", bg=CARD, fg=TEXT,
+                      font=f["small"], cursor="hand2")
+        lb.pack(side="left")
+        on_click(lb, lambda e: self._flip_folder())
         self.sa = ScrollArea(self.body, CARD)
         self.sa.pack(fill="both", expand=True)
         app.scrollables.append(self.sa)
@@ -6944,7 +6979,8 @@ class PageEditor(ModernWindow):
             self.info.configure(text="ფაილი ვერ გაიხსნა: " + str(e)[:80], fg="#B42318")
         # სიმაღლე — გვერდების რაოდენობის მიხედვით (ცოტა გვერდზე ცარიელი არე აღარ რჩება), მაქსიმუმ ეკრანის სიმაღლემდე
         rows = max(1, -(-self.n // cols))
-        self.H = min(sh - 120, 800, rows * (self.CH + self.GAP) + 236)
+        self.H = min(sh - 120, 800, rows * (self.CH + self.GAP) + 272)
+        self.order = list(range(self.n))
         for i in range(self.n):
             self._cell(i)
         self._set_info()
@@ -7050,7 +7086,10 @@ class PageEditor(ModernWindow):
         cv._bd = cv.create_image(self.CW - 16, 16, anchor="center")
         cv._num = cv.create_text(self.CW // 2, self.CH - 12, text=str(i + 1), fill=MUTED, font=self.app.f["smallb"])
         cv._hover = False
-        on_click(cv, lambda e, i=i: self._toggle(i))
+        # დაწკაპუნება — მონიშვნა, გადათრევა — რიგის შეცვლა (ამიტომ on_click აქ არ გამოდგება)
+        cv.bind("<ButtonPress-1>", lambda e, i=i: self._press(i, e))
+        cv.bind("<B1-Motion>", self._motion)
+        cv.bind("<ButtonRelease-1>", self._release)
         cv.bind("<Enter>", lambda e, i=i: self._hov(i, True))
         cv.bind("<Leave>", lambda e, i=i: self._hov(i, False))
         self.cells.append(cv)
@@ -7068,7 +7107,10 @@ class PageEditor(ModernWindow):
         pk = i in self.pick and not dead
         hv = cv._hover
         deg = 0 if dead else self.rot.get(i, 0)
-        if dead:
+        drag = self._drag
+        if drag and drag["on"] and i in drag["group"]:
+            border, fill, bw = BLUE, "#D6E4FB", 3
+        elif dead:
             border, fill, bw = self.SEL, "#FDECEC", 3
         elif pk:
             border, fill, bw = BLUE, "#E8F0FD", 3
@@ -7080,12 +7122,15 @@ class PageEditor(ModernWindow):
             ui.show_img(cv, cv._pg, th[1] if dead else th[0])
             cv.itemconfigure(cv._ph, text="")
         ui.show_img(cv, cv._bd, self._badge("x", self.SEL) if dead else (self._badge("check", BLUE) if pk else None))
-        txt = str(i + 1)
+        pos = self.order.index(i)
+        txt = str(pos + 1)
+        if pos != i:
+            txt += f" (იყო {i + 1})"
         if dead:
             txt += " · წაიშლება"
         elif deg:
             txt += " · " + {90: "90° მარჯვნივ", 180: "180°", 270: "90° მარცხნივ"}[deg]
-        cv.itemconfigure(cv._num, text=txt, fill=self.SEL if dead else (BLUE if deg or pk else MUTED))
+        cv.itemconfigure(cv._num, text=txt, fill=self.SEL if dead else (BLUE if deg or pk or pos != i else MUTED))
 
     def _badge(self, name, color):
         """მრგვალი ნიშანი ზედა მარჯვენა კუთხეში: ✓ — მონიშნული (ლურჯი), ✕ — წასაშლელი (წითელი)."""
@@ -7105,6 +7150,105 @@ class PageEditor(ModernWindow):
             im = theme.photo(self.app, render)
             setattr(PageEditor, key, im)
         return im
+
+    # ------------------------------------------------ გადათრევა (რიგის შეცვლა)
+    DRAG_MIN = 8                   # ამაზე ნაკლები გადაადგილება — ჩვეულებრივი დაწკაპუნებაა
+
+    def _press(self, i, e):
+        if not self._busy:
+            self._drag = {"i": i, "x": e.x_root, "y": e.y_root, "on": False, "group": [], "px": e.x_root,
+                          "py": e.y_root}
+
+    def _motion(self, e):
+        d = self._drag
+        if not d:
+            return
+        d["px"], d["py"] = e.x_root, e.y_root
+        if not d["on"]:
+            if abs(e.x_root - d["x"]) + abs(e.y_root - d["y"]) < self.DRAG_MIN:
+                return
+            d["on"] = True
+            i = d["i"]
+            d["group"] = [p for p in self.order if p in self.pick] if i in self.pick else [i]
+            for p in d["group"]:
+                self.cells[p].configure(cursor="fleur")
+                self._paint(p)
+            self._edge_scroll()
+        self._drag_to(d["px"], d["py"])
+
+    def _slot_at(self, x, y):
+        """ეკრანის წერტილი → ბადის ადგილი (0 … n-1)."""
+        cw, ch = self.CW + self.GAP, self.CH + self.GAP
+        col = min(self.cols - 1, max(0, (x - self.grid_fr.winfo_rootx()) // cw))
+        row = max(0, (y - self.grid_fr.winfo_rooty()) // ch)
+        return min(self.n - 1, row * self.cols + col)
+
+    def _drag_to(self, x, y):
+        d = self._drag
+        target = self.order[self._slot_at(x, y)]
+        group = d["group"]
+        if target in group:
+            return
+        # წინ გადათრევისას სამიზნის შემდეგ დგება, უკან — სამიზნის წინ
+        forward = self.order.index(target) > self.order.index(d["i"])
+        rest = [p for p in self.order if p not in group]
+        k = rest.index(target) + (1 if forward else 0)
+        self._set_order(rest[:k] + group + rest[k:])
+
+    def _set_order(self, order):
+        if order == self.order:
+            return
+        self.order = order
+        for pos, p in enumerate(order):
+            self.cells[p].grid(row=pos // self.cols, column=pos % self.cols)
+        for p in order:
+            self._paint(p)
+        self._set_info()
+
+    def _edge_scroll(self):
+        """გადათრევისას ზედა/ქვედა კიდესთან სია თავად გადაიხვევა — შორს გადასატანად."""
+        d = self._drag
+        if not d or not d["on"] or self._closing:
+            return
+        try:
+            top, h = self.sa.winfo_rooty(), self.sa.winfo_height()
+            step = -18 if d["py"] < top + 40 else (18 if d["py"] > top + h - 40 else 0)
+            if step:
+                self.sa.scroll_by(step, smooth=False)
+                self._drag_to(d["px"], d["py"])
+            self.after(40, self._edge_scroll)
+        except tk.TclError:
+            pass
+
+    def _release(self, e):
+        d, self._drag = self._drag, None
+        if not d or self._busy:
+            return
+        if d["on"]:
+            for p in d["group"]:
+                self.cells[p].configure(cursor="hand2")
+                self._paint(p)
+        elif 0 <= e.x < self.CW and 0 <= e.y < self.CH:
+            self._toggle(d["i"])
+
+    def _reordered(self):
+        """დარჩენილი გვერდების რიგი შეიცვალა?"""
+        left = [p for p in self.order if p not in self.sel]
+        return left != sorted(left)
+
+    def _flip_folder(self):
+        if not self._busy:
+            self.folder_chk.value = not self.folder_chk.value
+            self.folder_chk.draw()
+            self._set_folder(self.folder_chk.value)
+
+    def _set_folder(self, value):
+        self.to_folder = bool(value)
+        self._set_info()
+
+    def _pending_copy(self):
+        """პროგრამაში უკვე შეცვლილი ასლი + მონიშნული „საქაღალდეშიც“ — ახალი ცვლილების გარეშეც შეინახება."""
+        return self.to_folder and ud.original_of(self.path) != self.path
 
     # ------------------------------------------------ მონიშვნა და მოქმედებები
     def _toggle(self, i):
@@ -7159,6 +7303,7 @@ class PageEditor(ModernWindow):
     def _clear(self):
         old = self.sel | set(self.rot) | self.pick
         self.sel, self.rot, self.pick = set(), {}, set()
+        self._set_order(sorted(self.order))
         for i in old:
             self._paint(i)
         self._set_info()
@@ -7174,12 +7319,15 @@ class PageEditor(ModernWindow):
         if m:
             self.info.configure(text=f"მონიშნულია {m} გვერდი {self.n}-დან", fg=BLUE)
         else:
-            self.info.configure(text=f"{self.n} გვერდი · მონიშნეთ გვერდები დაწკაპუნებით", fg=MUTED)
+            self.info.configure(text=f"{self.n} გვერდი · დაწკაპუნება — მონიშვნა, გადათრევა — რიგი", fg=MUTED)
         parts = []
         if k:
             parts.append(f"წაიშლება {k}")
         if r:
             parts.append(f"მობრუნდება {r}")
+        moved = self._reordered()
+        if moved:
+            parts.append("რიგი შეცვლილია")
         self.changes.configure(text=("ცვლილებები: " + " · ".join(parts)) if parts else "", fg=TEXT)
         busy = self._busy
         for b in self.act:
@@ -7187,13 +7335,14 @@ class PageEditor(ModernWindow):
         live = [i for i in range(self.n) if i not in self.sel]
         self.all_btn.configure(text="მონიშვნის მოხსნა" if live and all(i in self.pick for i in live)
                                else "ყველას მონიშვნა", state="disabled" if busy else "normal")
-        self.save_btn.configure(state="normal" if (k or r) and k < self.n and not busy else "disabled")
-        self.clear_btn.configure(state="normal" if (k or r or m) and not busy else "disabled")
+        self.save_btn.configure(state="normal" if (k or r or moved or self._pending_copy()) and k < self.n and not busy else "disabled")
+        self.clear_btn.configure(state="normal" if (k or r or m or moved) and not busy else "disabled")
 
     # ------------------------------------------------ შენახვა (წაშლა + მობრუნება)
     def _save(self):
         rot = self._rotations()
-        if self._busy or not (self.sel or rot) or len(self.sel) >= self.n:
+        moved = self._reordered()
+        if self._busy or not (self.sel or rot or moved or self._pending_copy()) or len(self.sel) >= self.n:
             return
         self._busy = True
         self.save_btn.configure(state="disabled", text="ინახება…")
@@ -7201,11 +7350,15 @@ class PageEditor(ModernWindow):
         for b in self.act + [self.all_btn]:
             b.configure(state="disabled")
         pages = sorted(self.sel)
+        order = list(self.order) if moved else None
+        to_folder = self.to_folder
         res = {}
 
         def job():
             try:
-                res["n"] = PageEditor.edit_file(self.path, pages, rot)
+                out = ud.original_of(self.path) if to_folder else ud.new_edited_path(self.path)
+                res["n"] = PageEditor.edit_file(self.path, pages, rot, order, out)
+                res["out"], res["moved"], res["folder"] = out, moved, to_folder
             except Exception as e:
                 res["err"] = e
                 log_error(traceback.format_exc())
@@ -7214,7 +7367,7 @@ class PageEditor(ModernWindow):
         self._wait(res)
 
     def _wait(self, res):
-        if not res:
+        if not ("err" in res or "folder" in res):
             self.after(60, lambda: self._wait(res))
             return
         if "err" in res:
@@ -7236,11 +7389,14 @@ class PageEditor(ModernWindow):
             parts.append(f"წაიშალა {k} გვერდი")
         if r:
             parts.append(f"მობრუნდა {r} გვერდი")
-        Toast(self.app, "✔  გვერდები შეიცვალა" if r else "✔  გვერდები წაიშალა",
-              f"{os.path.basename(self.path)} — {', '.join(parts)}. დოკუმენტი თავიდან იკითხება.", GREEN,
-              auto_close=6)
+        if res["moved"]:
+            parts.append("გადალაგდა")
+        where = "შენახულია საქაღალდეში" if res["folder"] else "შენახულია მხოლოდ პროგრამაში"
+        Toast(self.app, "✔  " + where,
+              f"{os.path.basename(self.path)}" + (f" — {', '.join(parts)}" if parts else "")
+              + ". დოკუმენტი თავიდან იკითხება.", GREEN, auto_close=6)
         try:
-            self.on_done()
+            self.on_done(res["out"])
         except Exception:
             log_error(traceback.format_exc())
 
@@ -7251,53 +7407,62 @@ class PageEditor(ModernWindow):
         super().close(result, refocus)
 
     @staticmethod
-    def edit_file(path, pages, rotate=None):
-        """გვერდების წაშლა და მობრუნება ფაილში (ძველის ადგილას, იმავე სახელით). rotate — {გვერდი: გრადუსი
-        საათის ისრით}, ნომრები ძველი ფაილისაა. ბრუნავს (წაშლილი, მობრუნებული) გვერდების რაოდენობას."""
+    def edit_file(path, pages, rotate=None, order=None, out_path=None):
+        """გვერდების წაშლა, მობრუნება და გადალაგება. rotate — {გვერდი: გრადუსი საათის ისრით}, order — ახალი რიგი;
+        ნომრები ყველგან ძველი ფაილისაა. out_path — სად ჩაიწეროს (ნაგულისხმევად path-ის ადგილას). ბრუნავს (წაშლილი, მობრუნებული) გვერდების რაოდენობას."""
         pages = sorted(set(pages))
         rotate = {i: d % 360 for i, d in (rotate or {}).items() if d % 360 and i not in pages}
+        out_path = out_path or path
         with open(path, "rb") as fh:
             data = fh.read()
+        old = None                                # გადასაწერი ფაილის ძველი შიგთავსი — სარეზერვო ასლისთვის
+        if os.path.exists(out_path):
+            with open(out_path, "rb") as fh:
+                old = fh.read()
         # ასლი — შემთხვევით წაშლილი/მობრუნებული გვერდი რომ დაბრუნდეს
         try:
-            bdir = os.path.join(ud.DATA_DIR, "backup_pages")
+            # ახალი ან ერთჯერადი (მხოლოდ პროგრამის) ფაილის სარეზერვო ასლი არ კეთდება
+            if old is None or ud.original_of(out_path) != out_path:
+                raise FileNotFoundError
+            bdir = ud.BACKUP_DIR
             os.makedirs(bdir, exist_ok=True)
             with open(os.path.join(bdir, time.strftime("%Y%m%d-%H%M%S_") + os.path.basename(path)), "wb") as fh:
-                fh.write(data)
-            olds = sorted(os.listdir(bdir))
-            for nm in olds[:-PageEditor.BACKUP_KEEP]:
-                try:
-                    os.remove(os.path.join(bdir, nm))
-                except OSError:
-                    pass
+                fh.write(old)
+            ud.prune_backups()
         except OSError:
             pass
         if path.lower().endswith((".djvu", ".djv")):
             import djvuedit
-            out = djvuedit.edit_pages(data, pages, rotate)
+            if pages or rotate or order:
+                out = djvuedit.edit_pages(data, pages, rotate, order)
+            else:
+                out = data                        # მხოლოდ პროგრამის ასლის საქაღალდეში გადატანა
         else:
             import pymupdf as fitz
             d = fitz.open(stream=data, filetype="pdf")
             for i, deg in rotate.items():        # ჯერ მობრუნება — ნომრები წაშლამდე ძველია
                 pg = d[i]
                 pg.set_rotation((pg.rotation + deg) % 360)
-            if pages:
+            if order:                             # რიგიც და წაშლაც ერთად
+                d.select([i for i in order if i not in pages])
+            elif pages:
                 d.delete_pages(list(pages))
-            out = d.tobytes(garbage=3, deflate=True)
+            out = d.tobytes(garbage=3, deflate=True) if (pages or rotate or order) else data
             d.close()
         engine.forget(path)                       # ძველი ასლი ქეშიდან (Windows-ზე ფაილს აღარ „ეჭიდება“)
-        tmp = path + ".tmp_generacia"
+        engine.forget(out_path)
+        tmp = out_path + ".tmp_generacia"
         with open(tmp, "wb") as fh:
             fh.write(out)
         try:
-            os.replace(tmp, path)
+            os.replace(tmp, out_path)
         except OSError:
             try:
                 os.remove(tmp)
             except OSError:
                 pass
             raise
-        engine.forget(path)                       # შუალედში (წაკითხვისას) ქეშში მოხვედრილი ძველი ასლიც
+        engine.forget(out_path)                   # შუალედში (წაკითხვისას) ქეშში მოხვედრილი ძველი ასლიც
         return len(pages), len(rotate)
 
 
@@ -8958,7 +9123,7 @@ class SendView(tk.Frame):
             self.add(paths)
 
     def add(self, paths):
-        have = {path_key(x["path"]) for x in self.files}
+        have = {path_key(ud.original_of(x["path"])) for x in self.files}
         new = []
         for p in expand_paths(paths):
             if path_key(p) not in have:
@@ -8988,12 +9153,12 @@ class SendView(tk.Frame):
             m.add_command(label=nm, command=lambda r=rec, kk=kk: self._set_kind(r, kk, reprocess=True),
                               icon="dot", color=KIND_COLOR.get(kk, MUTED))
         badge.configure(menu=m); badge.pack(side="left"); rec["badge"] = badge
-        A._pages_btn(row, p, lambda: self.schedule(300), rec, self)
+        A._pages_btn(row, lambda: self.schedule(300), rec, self)
         name = os.path.basename(p)
         lbl = tk.Label(row, text=" " + (name if len(name) <= 24 else name[:22] + "…"), bg=CARD, fg=TEXT, font=A.f["small"], anchor="w")
-        lbl.pack(side="left", fill="x", expand=True); Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
+        lbl.pack(side="left", fill="x", expand=True); A._name_tip(rec, lbl)
         for w_ in (row, lbl):
-            w_.bind("<Double-Button-1>", lambda e, pp=p: open_file(pp))
+            w_.bind("<Double-Button-1>", lambda e, r=rec: open_file(r["path"]))
         x = tk.Label(row, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=A.f["base"])
         x.pack(side="right"); on_click(x, lambda e, r=rec: self._remove(r))
         self.files.append(rec)
@@ -9513,7 +9678,7 @@ class SendView(tk.Frame):
         თორემ ბრძანების საქაღალდე; ბრძანების გარეშე — ბოლოს გამოყენებული/Documents."""
         order = next((x["path"] for x in self.files if x["kind"] == "order"), None)
         if order:
-            odir = os.path.dirname(order); parent = os.path.dirname(odir)
+            odir = os.path.dirname(ud.original_of(order)); parent = os.path.dirname(odir)
             for base in (parent, odir):
                 try:
                     subs = sorted(e for e in os.listdir(base) if os.path.isdir(os.path.join(base, e)))
@@ -9683,7 +9848,7 @@ class SwapView(tk.Frame):
             self.add(paths)
 
     def add(self, paths):
-        have = {path_key(x["path"]) for x in self.files}
+        have = {path_key(ud.original_of(x["path"])) for x in self.files}
         new = []
         for p in expand_paths(paths):
             if path_key(p) not in have:
@@ -9709,12 +9874,12 @@ class SwapView(tk.Frame):
             m.add_command(label=nm, command=lambda r=rec, kk=kk: self._set_kind(r, kk, reprocess=True),
                           icon="dot", color=KIND_COLOR.get(kk, MUTED))
         badge.configure(menu=m); badge.pack(side="left"); rec["badge"] = badge
-        A._pages_btn(row, p, lambda: self.schedule(300), rec, self)
+        A._pages_btn(row, lambda: self.schedule(300), rec, self)
         name = os.path.basename(p)
         lbl = tk.Label(row, text=" " + (name if len(name) <= 24 else name[:22] + "…"), bg=CARD, fg=TEXT, font=A.f["small"], anchor="w")
-        lbl.pack(side="left", fill="x", expand=True); Tooltip(lbl).text = p + "\n(ორმაგი დაწკაპუნება — ფაილის გახსნა)"
+        lbl.pack(side="left", fill="x", expand=True); A._name_tip(rec, lbl)
         for w_ in (row, lbl):
-            w_.bind("<Double-Button-1>", lambda e, pp=p: open_file(pp))
+            w_.bind("<Double-Button-1>", lambda e, r=rec: open_file(r["path"]))
         x = tk.Label(row, text="✕", bg=CARD, fg="#B0B8C4", cursor="hand2", font=A.f["base"])
         x.pack(side="right"); on_click(x, lambda e, r=rec: self._remove(r))
         self.files.append(rec)
@@ -9955,7 +10120,7 @@ class SwapView(tk.Frame):
         """ქეისის საქაღალდე (ამონაწერის/თავფურცლის): თუ მასში ან ზემოთ არის „4. …“/„ბრძანებ…“ ქვესაქაღალდე — ის."""
         src = next((x["path"] for k in ("extract", "cover", "contract") for x in self.files if x["kind"] == k), None)
         if src:
-            sdir = os.path.dirname(src); parent = os.path.dirname(sdir)
+            sdir = os.path.dirname(ud.original_of(src)); parent = os.path.dirname(sdir)
             for base in (sdir, parent):
                 try:
                     subs = sorted(e for e in os.listdir(base) if os.path.isdir(os.path.join(base, e)))
@@ -10044,6 +10209,8 @@ def main():
         faulthandler.enable(open(os.path.join(ud.DATA_DIR, "crash.log"), "a"))   # „უხმო“ გათიშვის მიზეზი იწერება აქ
     except Exception:
         pass
+    _safe(lambda: ud.cleanup_edited(min_age=86400))      # გათიშვისას დარჩენილი დროებითი ფაილები
+    _safe(ud.prune_backups)                              # 30 დღეზე ძველი სარეზერვო ასლები
     a = App()
 
     def report(exc, val, tb):
@@ -10185,6 +10352,13 @@ def main():
         except Exception:
             pass
         a.destroy()
+        # „მხოლოდ პროგრამაში“ შეცვლილი (ერთჯერადი) ფაილები — ჯერ იხურება (Windows გახსნილს არ შლის), მერე იშლება
+        try:
+            for p in ud.edited_paths():
+                engine.forget(p)
+            ud.cleanup_edited()
+        except Exception:
+            log_error(traceback.format_exc())
         # ჩამოტვირთული განახლება — ახლა იცვლება ფაილები (შემდეგი გაშვება უკვე ახალი ვერსიით);
         # „გადატვირთვა ახლავე“ → პროგრამა თავიდან იხსნება
         try:
