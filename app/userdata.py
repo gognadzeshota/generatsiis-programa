@@ -321,3 +321,76 @@ if __name__ == "__main__":          # ხელით: python userdata.py
     ensure()
     ok = create_shortcut(force=True)
     print("Shortcut OK" if ok else "Shortcut could not be created (you can start the program with start.bat)")
+
+
+# ---------------------------------------------------------------- „მხოლოდ პროგრამაში“ შეცვლილი დოკუმენტები
+# გვერდების რედაქტორში საქაღალდეში შენახვა თუ არ არის მონიშნული, შეცვლილი ფაილი **ერთჯერადია**: დროებით აქ იწერება
+# (იმავე სახელით — docflow-ში და სიაში სახელი არ იცვლება) და პროგრამის დახურვისას იშლება. ერთადერთი გამონაკლისი —
+# docflow-ის ხელმოწერის მოლოდინში მყოფი ბრძანება: მეორე წრეს ის ფაილი ისევ სჭირდება.
+EDITED_DIR = os.path.join(DATA_DIR, "edited_pages")
+_EDITED = {}                      # ასლი → საწყისი ფაილი (მხოლოდ მეხსიერებაში)
+
+
+def _norm(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def original_of(path):
+    """ასლის საწყისი ფაილი (შესანახი საქაღალდე მისგან გამოითვლება); ჩვეულებრივი ფაილისთვის — თვითონ."""
+    return _EDITED.get(_norm(path), path) if path else path
+
+
+def edited_paths():
+    return list(_EDITED)
+
+
+def new_edited_path(path):
+    """შეცვლილი ფაილის დროებითი ადგილი. უკვე დროებითი → იგივე."""
+    if _norm(path) in _EDITED:
+        return path
+    import tempfile
+    os.makedirs(EDITED_DIR, exist_ok=True)
+    out = os.path.join(tempfile.mkdtemp(dir=EDITED_DIR), os.path.basename(path))
+    _EDITED[_norm(out)] = os.path.abspath(path)
+    return out
+
+
+def cleanup_edited(min_age=0):
+    """დროებითი ფაილების წაშლა. min_age (წამი) — გაშვებისას: მხოლოდ ძველი ნარჩენები (პროგრამა თუ გაითიშა)."""
+    import shutil
+    import time
+    if not os.path.isdir(EDITED_DIR):
+        return
+    pending = load_settings().get("docflow_pending")
+    keep = {_norm(os.path.dirname(x["order"])) for x in (pending if isinstance(pending, list) else [])
+            if isinstance(x, dict) and x.get("order")}
+    for nm in os.listdir(EDITED_DIR):
+        d = os.path.join(EDITED_DIR, nm)
+        try:
+            if _norm(d) not in keep and time.time() - os.path.getmtime(d) >= min_age:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- გადაწერილი ფაილების სარეზერვო ასლები
+BACKUP_DIR = os.path.join(DATA_DIR, "backup_pages")
+BACKUP_KEEP = 30                  # არაუმეტეს ამდენი ფაილი
+BACKUP_DAYS = 30                  # და არაუმეტეს ამდენი დღე
+
+
+def prune_backups():
+    """ძველი ასლების წაშლა — გაშვებისას და ყოველი ახალი ასლის შემდეგ. სახელი თარიღით იწყება, ამიტომ
+    დალაგება ძველიდან ახლისკენაა."""
+    import time
+    if not os.path.isdir(BACKUP_DIR):
+        return
+    names = sorted(os.listdir(BACKUP_DIR))
+    extra = set(names[:-BACKUP_KEEP])
+    for nm in names:
+        p = os.path.join(BACKUP_DIR, nm)
+        try:
+            if nm in extra or time.time() - os.path.getmtime(p) > BACKUP_DAYS * 86400:
+                os.remove(p)
+        except OSError:
+            pass
