@@ -12,17 +12,22 @@ from PySide6.QtWidgets import QApplication, QStackedWidget, QVBoxLayout, QWidget
 import userdata as ud
 
 from . import palette as P
-from . import work
+from . import winutil, work
 from .docs import ProgressHub
+from .holidays import HolidaysDialog
 from .home import HomeScreen
+from .letter import LetterScreen
 from .order import OrderScreen
 from .panel import ControlPanel
+from .round2 import Round2
 from .screens import StageScreen
+from .send import SendScreen
 from .widgets import font, install_tooltips, retheme_tree
 from .windows import ModernWindow, PopMenu, Toast, ask_yes_no, show_error, show_info
 from .work import Worker, log_error
 
 SCREEN_KEYS = ("letter", "order", "send", "swap")
+SCREEN_CLASSES = {"letter": LetterScreen, "order": OrderScreen, "send": SendScreen}
 
 
 def title_bar(win):
@@ -63,10 +68,13 @@ class _Dispatcher(QObject):
 class MainWindow(QWidget):
     def __init__(self, version, test_copy=False):
         super().__init__()
+        self._blank = winutil.IS_WIN        # ჯერ არ დახატულა — იხ. nativeEvent
         self.version, self.test_copy = version, test_copy
         self.restart = False
         self.panel = None
         self._closed = False
+        self.used_docflow = False           # ამ სესიაში docflow-ის Chrome გამოვიყენეთ (დახურვისას ითიშება)
+        self.round2 = None
         ud.ensure()
         self.settings = ud.load_settings()
         P.set_mode(self.settings.get("theme", "light"))
@@ -87,14 +95,28 @@ class MainWindow(QWidget):
         self.home = HomeScreen(self)
         self.screens = {"home": self.home}
         for key in SCREEN_KEYS:
-            self.screens[key] = OrderScreen(self, key) if key == "order" else StageScreen(self, key)
+            self.screens[key] = SCREEN_CLASSES.get(key, StageScreen)(self, key)
         for s in self.screens.values():
             self.stack.addWidget(s)
+        self.round2 = Round2(self)
+        self.screens["send"].r2_show()
         self.home.refresh_reminders()
         self._minute = QTimer(self)
         self._minute.timeout.connect(self.home.refresh_reminders)     # შუაღამისას დღეები იცვლება
         self._minute.start(60000)
         title_bar(self)
+
+    # ------------------------------------------------ პირველი კადრი
+    def nativeEvent(self, kind, message):
+        # მხოლოდ პირველ დახატვამდე: მერე უკვე დახატული ფანჯრის ფონით გადავსება თავად „ააციმციმებდა“
+        if getattr(self, "_blank", False) and winutil.erase_background(message, P.bg(P.BG)):
+            return True, 1
+        return False, 0
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self._blank:
+            QTimer.singleShot(500, lambda: setattr(self, "_blank", False))
 
     # ------------------------------------------------ საერთო
     def after(self, ms, fn):
@@ -147,10 +169,16 @@ class MainWindow(QWidget):
         self.not_ready("ბრუნვების ლექსიკონი", 4)
 
     def holidays_dialog(self):
-        self.not_ready("უქმე და არასამუშაო დღეები", 4)
+        HolidaysDialog(self)
+
+    def holidays_changed(self):
+        self.screens["letter"].recalc()
+
+    def reminders_changed(self):
+        self.home.refresh_reminders()
 
     def open_pending(self):
-        self.not_ready("ხელმოწერის მოლოდინი", 3)
+        self.round2.toggle_popup(self.home.panel_btn, "right")
 
     def pending_docflow(self):
         it = self.settings.get("docflow_pending")
@@ -259,6 +287,17 @@ class MainWindow(QWidget):
 
     def shutdown(self):
         """ფანჯარა უკვე დამალულია — დახურვის საქმეები."""
+        # დამალული (მომხმარებლისთვის უხილავი) Chrome ფონში არ უნდა დარჩეს. საცდელი ასლი მხოლოდ იმას თიშავს,
+        # რაც თვითონ გამოიყენა — ძირითადი პროგრამის Chrome-ს არ ეხება
+        if self.used_docflow or not self.test_copy:
+            try:
+                import docflow
+                prof = os.path.join(ud.DATA_DIR, "docflow_chrome")
+                t = threading.Thread(target=docflow.shutdown_hidden, args=(prof,), daemon=True)
+                t.start()
+                t.join(3)
+            except Exception:
+                log_error(traceback.format_exc())
         if not self.test_copy:
             # ხელმოწერის მოლოდინში მყოფი განცხადებები დახურვის შემდეგაც მოწმდება (fonuri.py)
             try:

@@ -6,9 +6,8 @@ import os
 import re
 import traceback
 
-from PySide6.QtCore import QTimer, QVariantAnimation
-from PySide6.QtGui import QColor, QPainter, QPalette
-from PySide6.QtWidgets import QFileDialog, QGridLayout, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 
 import engine
 import render
@@ -16,12 +15,12 @@ import userdata as ud
 from georgian import date_dmy, fix_symbols, parse_date
 
 from . import palette as P
+from .case import MANUAL, CaseScreen, FormCard, PreviewBox, ask_docx_path
 from .docs import DocsPanel
-from .extras import BottomBanner, Picture, SideCrop, UndoRing
+from .extras import BottomBanner, Picture, SideCrop
 from .fields import ST, Check, Chip, ChoiceButton, ComboField, LineField, TextArea, set_status
 from .lexadd import LexSlot
-from .screens import StageScreen
-from .widgets import Button, Card, Label, Line, ScrollArea, Surface, rrect
+from .widgets import Button, Label, Line, ScrollArea, Surface
 from .windows import ask_yes_no, show_error, show_info, show_warning
 from .work import log_error
 
@@ -46,45 +45,9 @@ GROUPS = {
 }
 ALL_FIELDS = [(k, lbl) for g in GROUPS.values() for k, lbl in g[2]]
 DATE_KEYS = {"contract_date", "protocol_date", "cover_date", "letter_date"}
-MANUAL = "✎ ხელით"
 
 
-class FormCard(Card):
-    """ბარათი ფერადი ზოლით და სათაურით; header — სათაურის სტრიქონი, v — შიგთავსი."""
-
-    def __init__(self, title, color, parent=None):
-        super().__init__(parent, stripe=color)
-        self.v = QVBoxLayout(self)
-        self.v.setContentsMargins(15, 13, 15, 13)
-        self.v.setSpacing(0)
-        self.header = QHBoxLayout()
-        self.header.setSpacing(10)
-        self.header.addWidget(Label(title, color, pt=12, bold=True))
-        self.header.addStretch(1)
-        self.v.addLayout(self.header)
-
-
-class _PreviewBox(QWidget):
-    """პირების ცოცხალი გადახედვა — როგორ ჩაიწერება ბრძანებაში."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        v = QVBoxLayout(self)
-        v.setContentsMargins(10, 6, 10, 6)
-        self.label = Label("", P.NAVY, "#F2F6FD", wrap=True)
-        v.addWidget(self.label)
-
-    def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.fillPath(rrect(self.rect(), 8), QColor(P.bg("#F2F6FD")))
-        p.end()
-
-
-class OrderScreen(StageScreen):
-    UNDO_SEC = 10
-    CLEAR_MS = 380
-
+class OrderScreen(CaseScreen):
     def __init__(self, win, key="order"):
         self.extra = {}
         self.sources = {}
@@ -93,8 +56,6 @@ class OrderScreen(StageScreen):
         self.jobs = 0
         self.auto_addr = ""
         self.restore_manual = None
-        self.clearing = False
-        self.ring = None
         super().__init__(win, key)
         self.proc_timer = QTimer(self)
         self.proc_timer.setSingleShot(True)
@@ -102,12 +63,6 @@ class OrderScreen(StageScreen):
         self.reset_form()
 
     # ================================================================ აგება
-    def head_extra(self, layout):
-        layout.addSpacing(6)
-        self.nc_btn = Button("ახალი ქეისი", self.new_case, "reset", bg=P.HEAD_BTN, active=P.HEAD_BTN_H, padx=12,
-                             pady=6, outside=P.NAVY)
-        layout.addWidget(self.nc_btn)
-
     def build_content(self, v, color):
         body = QHBoxLayout()
         body.setContentsMargins(14, 12, 14, 12)
@@ -264,7 +219,7 @@ class OrderScreen(StageScreen):
         self.rep_crop = Picture()
         card.v.addWidget(self.rep_crop)
         card.v.addSpacing(10)
-        self.preview_box = _PreviewBox()
+        self.preview_box = PreviewBox()
         card.v.addWidget(self.preview_box)
         self.rep_row.hide()
         self.rep_info.hide()
@@ -496,12 +451,9 @@ class OrderScreen(StageScreen):
             "აქ გამოჩნდება, როგორ ჩაიწერება პირები ბრძანებაში (ბრუნვაში).")
 
     # ================================================================ „ახალი ქეისი“ / „დაბრუნება“
-    def new_case(self):
-        if self.clearing:
-            return
-        snap = {"files": [(f["path"], f["kind"]) for f in self.docs.files], "fee": self.fee(),
-                "manual": self._manual_values()}
-        self.smooth_clear(lambda: (self._new_case(), self._offer_undo(snap)))
+    def snapshot(self):
+        files = [(f["path"], f["kind"]) for f in self.docs.files]
+        return {"files": files, "has_files": bool(files), "fee": self.fee(), "manual": self._manual_values()}
 
     def _restore_case(self, snap):
         self._new_case()
@@ -520,123 +472,14 @@ class OrderScreen(StageScreen):
         self.docs.clear()
         self.reset_form()
 
-    def smooth_clear(self, then):
-        """ჯერ ფორმა რბილად ადის თავში, შემდეგ შიგთავსი (ველები, ნიშნები, ფაილები, გადახედვა) ერთი საერთო
-        ანიმაციით ქრება და მხოლოდ ამის შემდეგ სუფთავდება — „თავიდან ჩატვირთვის“ შეგრძნების გარეშე."""
-        self.clearing = True
+    def before_clear(self):
         self.banner.hide_banner()
         self.crop_side.clear()
 
-        def fade():
-            edits = [e for e in list(self.fields.values()) + [self.cond_code, self.rep_name, self.rep_pn]]
-            edits = [e.edit if isinstance(e, ComboField) else e for e in edits]
-            fills = [(w, w.fill) for w in list(self.fields.values()) + [self.rep_name, self.rep_pn]
-                     if w.fill != "#FFFFFF"]
-            for w, _ in fills:
-                w._tween.stop()
-            effects = self.docs.fade_effects()
-            labels = [self.preview_box.label, self.cond_info, self.rep_info, self.persons]
-            an = QVariantAnimation(self)
-            an.setDuration(self.CLEAR_MS)
-            an.setStartValue(0.0)
-            an.setEndValue(1.0)
-
-            def step(t):
-                e = t * t * (3 - 2 * t)
-                alpha = int(round(255 * (1 - e)))
-                for w in edits + labels:
-                    pal = w.palette()
-                    for role in (QPalette.Text, QPalette.WindowText):
-                        c = QColor(pal.color(role))
-                        c.setAlpha(alpha)
-                        pal.setColor(role, c)
-                    w.setPalette(pal)
-                for w, c0 in fills:
-                    w.set_fill(P.mix(c0, "#FFFFFF", e))
-                for chip in self.chips.values():
-                    chip.alpha = 1 - e
-                    chip.update()
-                for eff in effects:
-                    eff.setOpacity(1 - e)
-
-            def finish():
-                try:
-                    then()
-                except Exception:
-                    log_error(traceback.format_exc())
-                finally:
-                    for w in edits + labels:      # ცარიელ ველებს ტექსტის ჩვეული ფერი უბრუნდება
-                        w.retheme()
-                    self.clearing = False
-            an.valueChanged.connect(step)
-            an.finished.connect(finish)
-            an.start()
-
-        if self.scroll.verticalScrollBar().value() > 1:
-            self.scroll.scroll_to(0)
-
-            def wait(n=0):
-                if self.scroll.verticalScrollBar().value() <= 1 or n > 60:
-                    self.scroll.to_top()
-                    fade()
-                else:
-                    QTimer.singleShot(16, lambda: wait(n + 1))
-            wait()
-        else:
-            fade()
-
-    def _offer_undo(self, snap):
-        """„ახალი ქეისის“ შემდეგ 10 წამით „დაბრუნება“. ღილაკი ადგილზე რჩება (უხილავი) — ზოლში არაფერი იძვრის."""
-        self._end_undo(instant=True)
-        if not snap["files"]:
-            return
-
-        def restore():
-            self._end_undo()
-            self._restore_case(snap)
-        ring = UndoRing(self.head, self.nc_btn, self.UNDO_SEC, restore, self._end_undo, tip="ქეისის დაბრუნება")
-        self.ring = ring
-        self.nc_btn.setEnabled(False)
-        self._fade_pair(self.nc_btn.set_alpha, ring.set_alpha)
-
-    def _fade_pair(self, out_fn, in_fn, ms=320, done=None):
-        an = QVariantAnimation(self)
-        an.setDuration(ms * 2)
-        an.setStartValue(0.0)
-        an.setEndValue(2.0)
-
-        def step(v):
-            try:
-                if v < 1:
-                    out_fn(1 - v)
-                else:
-                    out_fn(0.0)
-                    in_fn(v - 1)
-            except RuntimeError:                 # რგოლი უკვე წაშლილია
-                an.stop()
-        an.valueChanged.connect(step)
-        if done:
-            an.finished.connect(done)
-        an.start()
-        self._pair = an
-
-    def _end_undo(self, instant=False):
-        ring, self.ring = self.ring, None
-        if ring is None:
-            return
-        if getattr(self, "_pair", None) is not None:
-            self._pair.stop()
-
-        def gone():
-            ring.hide()
-            ring.deleteLater()
-        self.nc_btn.setEnabled(True)
-        if instant:
-            gone()
-            self.nc_btn.set_alpha(1.0)
-        else:
-            ring.timer.stop()
-            self._fade_pair(ring.set_alpha, self.nc_btn.set_alpha, done=gone)
+    def fade_items(self):
+        fields = list(self.fields.values()) + [self.cond_code, self.rep_name, self.rep_pn]
+        labels = [self.preview_box.label, self.cond_info, self.rep_info, self.persons]
+        return fields, list(self.chips.values()), labels, self.docs.fade_effects()
 
     # ================================================================ შექმნა
     def values(self):
@@ -697,13 +540,6 @@ class OrderScreen(StageScreen):
             return parent or cdir
         return self.win.settings.get("out_dir") or os.path.join(os.path.expanduser("~"), "Documents")
 
-    def _ask_path(self, initial):
-        path, _ = QFileDialog.getSaveFileName(self.win, "ბრძანების შენახვა", initial, "Word (*.docx)")
-        if not path:
-            return ""
-        path = os.path.normpath(path)
-        return path if os.path.splitext(path)[1] else path + ".docx"
-
     def generate(self):
         if self.busy():
             show_info(self.win, "ბრძანება", "დოკუმენტები ჯერ კიდევ მუშავდება — მოიცადეთ რამდენიმე წამი.")
@@ -723,7 +559,7 @@ class OrderScreen(StageScreen):
             if t:
                 v[k] = date_dmy(t)
         safe = re.sub(r'[\\/:*?"<>|]', "_", f"ბრძანება - {v['old_code'] or 'ს.კ'}")
-        path = self._ask_path(os.path.join(self._out_dir(), safe + ".docx"))
+        path = ask_docx_path(self.win, "ბრძანების შენახვა", os.path.join(self._out_dir(), safe + ".docx"))
         if not path:
             return
         self.win.settings["out_dir"] = os.path.dirname(path)

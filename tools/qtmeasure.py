@@ -149,6 +149,11 @@ try:
     from PySide6.QtCore import QPoint, QPointF, Qt, QTimer, qVersion
     from PySide6.QtGui import QCursor, QImage, QWheelEvent
     from PySide6.QtWidgets import QApplication
+    sys.path.insert(0, os.path.join(HERE, "tools"))
+    import qt_test                                   # ცალკე სატესტო მონაცემები და ყალბი docflow
+    os.makedirs(qt_test.TEST, exist_ok=True)
+    qt_test.prepare_data()
+    sys.modules["docflow"] = qt_test.fake_docflow()
     import userdata as ud
     from qtui import home, mainwin, widgets
     from qtui import palette as P
@@ -264,6 +269,79 @@ try:
                     f"ხატვა {st[3]:.1f}ms")
             PAUSE[0] = False
             mark("scroll-order", 1.0)        # ახლა შავი კადრის შემოწმება, ჩაწერით
+            for k in range(5):
+                QTimer.singleShot(k * 40, lambda: wheel(sa, 120))
+            QTimer.singleShot(1200, lambda: (w.show_screen("home"), step_s3()))
+        QTimer.singleShot(2500, back)
+
+    # წერილების ეკრანები: qtm_s3.txt — ორი ხაზი (ურბანულის ქეისის საქაღალდე, ხელმოწერილი ბრძანების PDF)
+    def step_s3():
+        ref = os.path.join(HERE, "qtm_s3.txt")
+        if not os.path.exists(ref):
+            log("qtm_s3.txt არ არის — წერილების ეკრანები შევსებული არ გაიზომა")
+            step_theme(0)
+            return
+        with open(ref, encoding="utf-8-sig") as fh:
+            folder, order = [x.strip() for x in fh.read().splitlines() if x.strip()][:2]
+        L, S = w.screens["letter"], w.screens["send"]
+        w.show_screen("letter")
+        t0 = time.perf_counter()
+        L.slots[0].docs.add([folder])
+        S.docs.add([order])
+
+        def poll():
+            if (L.slots[0].busy() or S.busy() or time.perf_counter() - t0 < 3) and time.perf_counter() - t0 < 90:
+                QTimer.singleShot(500, poll)
+                return
+            log(f"წერილები: დამუშავება {time.perf_counter() - t0:.1f}წმ, ფაილი {len(L.slots[0].docs.files)}"
+                f"+{len(S.docs.files)}")
+            QTimer.singleShot(2500, lambda: s3_step(0))
+        poll()
+
+    def s3_step(i):
+        steps = [("s3-home", lambda: w.show_screen("home")), ("s3-letter", lambda: w.show_screen("letter")),
+                 ("theme-letter0", w.toggle_theme), ("theme-letter1", w.toggle_theme),
+                 ("s3-send", lambda: w.show_screen("send")),
+                 ("theme-send0", w.toggle_theme), ("theme-send1", w.toggle_theme),
+                 ("s3-letter2", lambda: w.show_screen("letter")), ("s3-holidays", w.holidays_dialog)]
+        if i < len(steps):
+            timed(*steps[i])
+            QTimer.singleShot(900, lambda: s3_step(i + 1))
+            return
+        for x in list(mainwin.ModernWindow.open_windows):
+            x.close_window()
+        mark("minimize-letter", 0.6)
+        u.PostMessageW(HWND[0], 0x0112, 0xF020, 0)
+        QTimer.singleShot(1500, s3_restore)
+
+    def s3_restore():
+        mark("restore-letter", 1.2)
+        u.SetForegroundWindow(HWND[0])
+        u.PostMessageW(HWND[0], 0x0112, 0xF120, 0)
+        QTimer.singleShot(1500, s3_scroll)
+
+    def s3_scroll():
+        sa = w.screens["letter"].scroll
+        PAUSE[0] = True
+        times = []
+        for _ in range(5):
+            t = time.perf_counter()
+            sa._layer_on()
+            times.append((time.perf_counter() - t) * 1000)
+            sa._layer_off()
+        log(f"წერილის ფორმა: გადასახვევი {sa.verticalScrollBar().maximum()}px, სურათის დახატვა "
+            f"{min(times):.1f}…{max(times):.1f}ms")
+        sa.last_stats = None
+        for k in range(5):
+            QTimer.singleShot(k * 40, lambda: wheel(sa, -120))
+
+        def back():
+            st = sa.last_stats
+            if st:
+                log(f"წერილის გადახვევა: კადრი {st[0]}, ინტერვალი საშ. {st[1]:.1f} მაქს. {st[2]:.1f}ms, "
+                    f"ხატვა {st[3]:.1f}ms")
+            PAUSE[0] = False
+            mark("scroll-letter", 1.0)
             for k in range(5):
                 QTimer.singleShot(k * 40, lambda: wheel(sa, 120))
             QTimer.singleShot(1200, lambda: (w.show_screen("home"), step_theme(0)))

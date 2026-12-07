@@ -10,7 +10,7 @@ from .tiles import NavTile
 from .widgets import Button, Card, IconView, Label, Surface
 
 # რომელ ეტაპზე გადმოვა ეკრანის შიგთავსი (qt-gadatana §4)
-PORT_STAGE = {"letter": 3, "send": 3, "swap": 4}
+PORT_STAGE = {"swap": 4}
 
 
 class StageScreen(Surface):

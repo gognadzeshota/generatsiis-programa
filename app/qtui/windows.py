@@ -167,6 +167,7 @@ class ModernWindow(QWidget):
     # ------------------------------------------------ მდებარეობა
     def _place(self):
         self.setGeometry(self.win.rect())
+        self.update()          # ბარათი თუ დაპატარავდა/გადაიწია, ძველი ჩრდილის კვალიც უნდა წაიშალოს
         # ორჯერ: სიტყვების გადატანიან წარწერებს სიმაღლე მხოლოდ სიგანის დადგენის შემდეგ აქვთ
         self.box.setFixedWidth(self.W or max(210, self.box.sizeHint().width()))
         lay = self.box.layout()
@@ -453,7 +454,9 @@ class Toast(QWidget):
     W = 380
     alive = []
 
-    def __init__(self, title, text, color, action_text=None, action=None, auto_close=0):
+    GLYPH = {"✔": "check", "✖": "x_circle", "⚠": "warn", "✍": "edit"}
+
+    def __init__(self, title, text, color, action_text=None, action=None, auto_close=0, action_icon=None):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
                          | Qt.NoDropShadowWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -465,6 +468,10 @@ class Toast(QWidget):
         v.setContentsMargins(13, 11, 13, 11)
         v.setSpacing(4)
         top = QHBoxLayout()
+        if title and title[0] in self.GLYPH:       # სათაურის სიმბოლო — ხაზოვანი ხატულით
+            top.addWidget(IconView(self.GLYPH[title[0]], 18, color))
+            top.addSpacing(4)
+            title = title[1:].strip()
         top.addWidget(Label(title, color, pt=12, bold=True))
         top.addStretch(1)
         top.addWidget(CloseButton(self.close_toast))
@@ -483,7 +490,8 @@ class Toast(QWidget):
             def run():
                 self.close_toast()
                 action()
-            btns.addWidget(Button(action_text, run, bg=color, active=P.mix(color, "#000000", 0.12), padx=14, pady=4))
+            btns.addWidget(Button(action_text, run, action_icon, bg=color, active=P.mix(color, "#000000", 0.12),
+                                  padx=14, pady=4))
         else:
             btns.addWidget(Button("კარგი", self.close_toast, padx=14, **grey))
         v.addLayout(btns)

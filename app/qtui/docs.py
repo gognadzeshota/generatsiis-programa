@@ -356,15 +356,19 @@ class _FileRow(QWidget):
             open_file(self.panel.win, self.rec["path"])
 
 
+BLUE_DROP = ("#EAF1FD", "#DCE9FC", "#9DBCF0", P.BLUE)       # ფონი, ფონი ჩაგდებისას, ჩარჩო, ტექსტი/აქტიური ჩარჩო
+
+
 class _DropZone(QWidget):
-    def __init__(self, text, cmd, parent=None):
+    def __init__(self, text, cmd, colors=BLUE_DROP, parent=None):
         super().__init__(parent)
         self.cmd = cmd
+        self.colors = colors
         self.over = self.down = False
         self.setCursor(Qt.PointingHandCursor)
         v = QVBoxLayout(self)
         v.setContentsMargins(10, 16, 10, 16)
-        self.label = Label(text, P.BLUE, "#EAF1FD", pt=10, wrap=True)
+        self.label = Label(text, colors[3], colors[0], pt=10, wrap=True)
         self.label.setAlignment(Qt.AlignCenter)
         v.addWidget(self.label)
 
@@ -386,27 +390,37 @@ class _DropZone(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        p.fillPath(rrect(r, 10), QColor(P.bg("#DCE9FC" if self.over else "#EAF1FD")))
-        p.setPen(QPen(QColor(P.bg(P.BLUE if self.over else "#9DBCF0")), 2))
+        fill, over, border, active = self.colors
+        p.fillPath(rrect(r, 10), QColor(P.bg(over if self.over else fill)))
+        p.setPen(QPen(QColor(P.bg(active if self.over else border)), 2))
         p.drawPath(rrect(r, 10))
         p.end()
 
 
 # ---------------------------------------------------------------- სვეტი
 class DocsPanel(Card):
-    """files: [{"path", "kind", "row"}]. changed() — ფაილების ნაკრები/ტიპი შეიცვალა (ეკრანი ამუშავებს)."""
+    """files: [{"path", "kind", "row"}]. changed() — ფაილების ნაკრები/ტიპი შეიცვალა (ეკრანი ამუშავებს).
+    embedded — ბარათის შიგნით (კონფიგურაციის სვეტი): საკუთარი ჩარჩო, სათაური და შიდა გადახვევა არ აქვს."""
 
-    def __init__(self, win, hint, dialog_title, changed, color=P.BLUE, parent=None):
+    def __init__(self, win, hint, dialog_title, changed, color=P.BLUE, parent=None, embedded=False,
+                 drop_colors=BLUE_DROP):
         super().__init__(parent, stripe=color)
         self.win, self.dialog_title, self.changed = win, dialog_title, changed
+        self.embedded = embedded
         self.files = []
+        self.dead = False              # წაშლილი კონფიგურაცია — დაგვიანებული პასუხი აღარ მუშავდება
+        self.on_classified = None      # ფაილის ტიპი დადგინდა: fn(ტიპი)
+        self.on_edit = None            # მომხმარებელმა ფაილი დაამატა ან ამოშალა
         self.setAcceptDrops(True)
         v = QVBoxLayout(self)
-        v.setContentsMargins(15, 13, 15, 10)
         v.setSpacing(0)
-        v.addWidget(Label("დოკუმენტები", color, pt=12, bold=True))
-        v.addSpacing(8)
-        self.drop = _DropZone(f"ჩააგდე ფაილები აქ\n({hint})", self.add_dialog)
+        if embedded:
+            v.setContentsMargins(0, 6, 0, 0)
+        else:
+            v.setContentsMargins(15, 13, 15, 10)
+            v.addWidget(Label("დოკუმენტები", color, pt=12, bold=True))
+            v.addSpacing(8)
+        self.drop = _DropZone(f"ჩააგდე ფაილები აქ\n({hint})", self.add_dialog, drop_colors)
         v.addWidget(self.drop)
         v.addSpacing(8)
         body = QWidget()
@@ -414,11 +428,24 @@ class DocsPanel(Card):
         self.list.setContentsMargins(0, 0, 0, 0)
         self.list.setSpacing(0)
         self.list.addStretch(1)
-        self.scroll = ScrollArea(body, P.CARD)
-        v.addWidget(self.scroll, 1)
+        if embedded:
+            v.addWidget(body)
+            v.addStretch(1)
+        else:
+            self.scroll = ScrollArea(body, P.CARD)
+            v.addWidget(self.scroll, 1)
         self.footer = DocsFooter(win, self.paths, color)
         v.addWidget(self.footer)
         win.progress.footers.append(self.footer)
+
+    def paintEvent(self, e):
+        if not self.embedded:
+            super().paintEvent(e)
+
+    def dispose(self):
+        self.dead = True
+        if self.footer in self.win.progress.footers:
+            self.win.progress.footers.remove(self.footer)
 
     def paths(self):
         return [f["path"] for f in self.files]
@@ -465,6 +492,8 @@ class DocsPanel(Card):
                 new.append(p)
         if not new:
             return
+        if self.on_edit:
+            self.on_edit()
         self.show_added([(p, "pending") for p in new])
         for p in new:
             self._classify(p, 0)
@@ -480,9 +509,13 @@ class DocsPanel(Card):
         self.win.worker.submit(work, priority=priority)
 
     def _classified(self, path, kind):
+        if self.dead:
+            return
         for rec in self.files:
             if rec["path"] == path and rec["kind"] == "pending":
                 self.set_kind(rec, kind)
+        if self.on_classified:
+            self.on_classified(kind)
         self.changed()
 
     def show_added(self, items):
@@ -529,6 +562,8 @@ class DocsPanel(Card):
         self.files = [f for f in self.files if f is not rec]
         self._drop_row(rec)
         self.footer.refresh()
+        if self.on_edit:
+            self.on_edit()
         self.changed()
 
     def clear(self):

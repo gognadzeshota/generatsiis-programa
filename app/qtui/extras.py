@@ -277,9 +277,14 @@ class UndoRing(QWidget):
     """პატარა ხატულა წარწერის გარეშე; გარშემო რგოლი, რომელიც უკუთვლით ილევა. anchor-ის ცენტრზე დგას."""
     SIZE = 30
 
-    def __init__(self, parent, anchor, secs, on_undo, on_expire, tip="დაბრუნება"):
+    def __init__(self, parent, anchor, secs, on_undo, on_expire, tip="დაბრუნება", total=None,
+                 colors=("#4A6488", "#E3EDFF", "#FFFFFF")):
+        """anchor=None — ადგილს განლაგება განსაზღვრავს; total — სრული ვადა (თუ რგოლი შუიდან გრძელდება);
+        colors — (რგოლის ფონი, რკალი, ხატულა); საწყისი ფერები მუქი სათაურის ზოლისაა."""
         super().__init__(parent)
         self.anchor, self.secs, self.on_undo, self.on_expire = anchor, secs, on_undo, on_expire
+        self.total = total or secs
+        self.colors = colors
         self.tip = tip
         self.alpha = 0.0
         self.t0 = time.perf_counter()
@@ -295,6 +300,8 @@ class UndoRing(QWidget):
         self.raise_()
 
     def _place(self):
+        if self.anchor is None:
+            return
         c = self.anchor.geometry().center()
         self.move(c.x() - self.SIZE // 2, c.y() - self.SIZE // 2 + 1)
 
@@ -328,10 +335,11 @@ class UndoRing(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.setOpacity(self.alpha)
         r = QRectF(self.rect()).adjusted(3, 3, -3, -3)
-        p.setPen(QPen(QColor("#4A6488"), 2.2))
+        track, arc, ink = self.colors
+        p.setPen(QPen(QColor(track), 2.2))
         p.drawEllipse(r)
-        p.setPen(QPen(QColor("#E3EDFF"), 2.2, Qt.SolidLine, Qt.RoundCap))
-        p.drawArc(r, 90 * 16, -int(360 * 16 * self.left() / self.secs))
+        p.setPen(QPen(QColor(arc), 2.2, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(r, 90 * 16, -int(360 * 16 * self.left() / self.total))
         s = self.SIZE // 2
-        icons.draw(p, "undo", (self.SIZE - s) / 2, (self.SIZE - s) / 2, s, "#FFFFFF")
+        icons.draw(p, "undo", (self.SIZE - s) / 2, (self.SIZE - s) / 2, s, ink)
         p.end()

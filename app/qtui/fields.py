@@ -44,6 +44,10 @@ def ctrl_action(e):
     return act
 
 
+def _has_files(mime):
+    return mime.hasUrls() and any(u.isLocalFile() for u in mime.urls())
+
+
 def mix_day(a, b, t):
     return P.mix(a, b, max(0.0, min(1.0, t)))
 
@@ -162,6 +166,12 @@ class LineField(QLineEdit):
             return
         super().keyPressEvent(e)
 
+    def dragEnterEvent(self, e):
+        if _has_files(e.mimeData()):
+            e.ignore()                          # ფაილი ველში მისამართად არ ჩაიწერება
+        else:
+            super().dragEnterEvent(e)
+
     def contextMenuEvent(self, e):
         edit_menu(self, e.globalPos())
 
@@ -219,6 +229,12 @@ class TextArea(QPlainTextEdit):
             super().wheelEvent(e)
         else:
             e.ignore()                       # ყველაფერი ჩანს — რგოლი ფორმას გადაახვევს
+
+    def dragEnterEvent(self, e):
+        if _has_files(e.mimeData()):
+            e.ignore()
+        else:
+            super().dragEnterEvent(e)
 
     def contextMenuEvent(self, e):
         edit_menu(self, e.globalPos())
