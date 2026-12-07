@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """მთავარი ფანჯარა და პროგრამის სიცოცხლის ციკლი (გაშვება → დახურვა)."""
-import datetime as _dt
 import os
 import sys
 import threading
@@ -13,22 +12,17 @@ from PySide6.QtWidgets import QApplication, QStackedWidget, QVBoxLayout, QWidget
 import userdata as ud
 
 from . import palette as P
+from . import work
+from .docs import ProgressHub
 from .home import HomeScreen
+from .order import OrderScreen
 from .panel import ControlPanel
 from .screens import StageScreen
 from .widgets import font, install_tooltips, retheme_tree
 from .windows import ModernWindow, PopMenu, Toast, ask_yes_no, show_error, show_info
+from .work import Worker, log_error
 
 SCREEN_KEYS = ("letter", "order", "send", "swap")
-
-
-def log_error(text, version=""):
-    try:
-        os.makedirs(ud.DATA_DIR, exist_ok=True)
-        with open(os.path.join(ud.DATA_DIR, "errors.log"), "a", encoding="utf-8") as f:
-            f.write(f"\n===== {_dt.datetime.now():%Y-%m-%d %H:%M:%S}  v{version} (Qt)\n{text}\n")
-    except Exception:
-        pass
 
 
 def title_bar(win):
@@ -77,6 +71,10 @@ class MainWindow(QWidget):
         self.settings = ud.load_settings()
         P.set_mode(self.settings.get("theme", "light"))
         self._dispatch = _Dispatcher(self)
+        work.VERSION[0] = version
+        self.worker = Worker()                # ერთადერთი ფონური ნაკადი (OCR) — ყველა ეკრანისთვის
+        self.progress = ProgressHub(self)
+        self.lex_done = set()                 # ლექსიკონის შეთავაზებები, რომლებიც ამ სესიაში აღარ გამოჩნდება
         self.setWindowTitle("გენერაცია — Qt (საცდელი)" if test_copy else "გენერაცია")
         if os.path.exists(ud.ICON):
             self.setWindowIcon(QIcon(ud.ICON))
@@ -89,7 +87,7 @@ class MainWindow(QWidget):
         self.home = HomeScreen(self)
         self.screens = {"home": self.home}
         for key in SCREEN_KEYS:
-            self.screens[key] = StageScreen(self, key)
+            self.screens[key] = OrderScreen(self, key) if key == "order" else StageScreen(self, key)
         for s in self.screens.values():
             self.stack.addWidget(s)
         self.home.refresh_reminders()
@@ -127,6 +125,13 @@ class MainWindow(QWidget):
     def not_ready(self, what, stage):
         show_info(self, what, f"ეს ფანჯარა Qt-ზე ჯერ არ არის გადმოტანილი — გადმოვა ეტაპ {stage}-ზე.\n"
                               "მანამდე გამოიყენეთ ძირითადი პროგრამა.")
+
+    def lexicon_changed(self):
+        """ლექსიკონი შეიცვალა — პირების ცოცხალი გადახედვა მაშინვე ახლდება (მისამართი — შემდეგ დამუშავებაზე)."""
+        for s in self.screens.values():
+            fn = getattr(s, "preview_persons", None)
+            if fn is not None:
+                fn()
 
     # ------------------------------------------------ მართვის პანელი / შეხსენებები
     def open_panel(self):
@@ -220,7 +225,7 @@ class MainWindow(QWidget):
                 self.settings["shortcut_exe"] = exe
                 ud.save_settings(self.settings)
         except Exception:
-            log_error(traceback.format_exc(), self.version)
+            log_error(traceback.format_exc())
 
     def start_updates(self):
         if self.test_copy:
@@ -238,7 +243,7 @@ class MainWindow(QWidget):
                       "გადატვირთვა ახლავე", restart, auto_close=25)
             updater.start_background(self, ready)
         except Exception:
-            log_error(traceback.format_exc(), self.version)
+            log_error(traceback.format_exc())
 
     # ------------------------------------------------ დახურვა
     def closeEvent(self, e):
@@ -264,7 +269,7 @@ class MainWindow(QWidget):
                 elif ud.IS_WIN:
                     fonuri.remove_task()
             except Exception:
-                log_error(traceback.format_exc(), self.version)
+                log_error(traceback.format_exc())
         try:
             if ud.edited_paths():
                 import engine
@@ -272,7 +277,7 @@ class MainWindow(QWidget):
                     engine.forget(p)
             ud.cleanup_edited()
         except Exception:
-            log_error(traceback.format_exc(), self.version)
+            log_error(traceback.format_exc())
         try:
             import fonuri
             fonuri.release_mutex()
@@ -282,7 +287,7 @@ class MainWindow(QWidget):
                 if self.restart:
                     updater.relaunch()
         except Exception:
-            log_error(traceback.format_exc(), self.version)
+            log_error(traceback.format_exc())
 
 
 def make_app():
@@ -300,7 +305,7 @@ def install_excepthook(win):
 
     def hook(et, ev, tb):
         text = "".join(traceback.format_exception(et, ev, tb))
-        log_error(text, win.version)
+        log_error(text)
         if busy[0] or not win.isVisible():
             previous(et, ev, tb)
             return

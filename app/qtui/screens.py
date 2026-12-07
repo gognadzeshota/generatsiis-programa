@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""დოკუმენტის ეკრანის „ჩარჩო“: სათაური, ეტაპების ზოლი, ფერადი ხაზი. შიგთავსი — შემდეგ ეტაპებზე."""
+"""დოკუმენტის ეკრანის „ჩარჩო“: სათაური, ეტაპების ზოლი, ფერადი ხაზი. შიგთავსს ქვეკლასი აგებს (build_content);
+ჯერ გადმოუტანელ ეკრანებზე — განმარტების ბარათი."""
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
 
@@ -9,7 +10,7 @@ from .tiles import NavTile
 from .widgets import Button, Card, IconView, Label, Surface
 
 # რომელ ეტაპზე გადმოვა ეკრანის შიგთავსი (qt-gadatana §4)
-PORT_STAGE = {"order": 2, "letter": 3, "send": 3, "swap": 4}
+PORT_STAGE = {"letter": 3, "send": 3, "swap": 4}
 
 
 class StageScreen(Surface):
@@ -53,6 +54,8 @@ class StageScreen(Surface):
         self.menu = win.template_menu(keys)
         self.tpl_btn.clicked.connect(lambda _=False: self.menu.popup_under(self.tpl_btn))
         h.addWidget(self.tpl_btn)
+        self.head = head
+        self.head_extra(h)
         head.setMinimumHeight(60)
         v.addWidget(head)
 
@@ -67,7 +70,12 @@ class StageScreen(Surface):
         stripe = Surface(color)
         stripe.setFixedHeight(3)
         v.addWidget(stripe)
+        self.build_content(v, color)
 
+    def head_extra(self, layout):
+        """სათაურის მარჯვენა მხარის დამატებითი ღილაკები (მაგ. „ახალი ქეისი“)."""
+
+    def build_content(self, v, color):
         v.addStretch(1)
         card = Card(stripe=color)
         card.setFixedWidth(520)
@@ -75,7 +83,7 @@ class StageScreen(Surface):
         c.setContentsMargins(28, 28, 28, 24)
         c.setSpacing(8)
         for text, col, pt, bold in (("ეს ეკრანი Qt-ზე ჯერ არ არის გადმოტანილი", P.NAVY, 12, True),
-                                    (f"გადმოვა ეტაპ {PORT_STAGE[key]}-ზე. სამუშაოდ გამოიყენეთ ძირითადი პროგრამა.",
+                                    (f"გადმოვა ეტაპ {PORT_STAGE[self.key]}-ზე. სამუშაოდ გამოიყენეთ ძირითადი პროგრამა.",
                                      P.MUTED, 10, False)):
             lb = Label(text, col, pt=pt, bold=bold, wrap=True)
             lb.setAlignment(Qt.AlignCenter)

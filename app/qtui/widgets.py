@@ -160,6 +160,7 @@ class Button(QAbstractButton):
         self.padx, self.pady, self.radius, self.outside = padx, pady, radius, outside
         self.badge_mode, self.count, self.align = badge, 0, align
         self._hover = False
+        self.alpha = 1.0           # რბილი გამოჩენა/გაქრობა (ზომა და ადგილი არ იცვლება)
         self.setFont(font(pt, bold))
         self.setFocusPolicy(Qt.NoFocus)
         self.setCursor(Qt.PointingHandCursor)
@@ -170,6 +171,10 @@ class Button(QAbstractButton):
     def set_icon_name(self, name):
         self.icon_name = name
         self.updateGeometry()
+        self.update()
+
+    def set_alpha(self, a):
+        self.alpha = a
         self.update()
 
     def set_count(self, n):
@@ -212,6 +217,7 @@ class Button(QAbstractButton):
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        p.setOpacity(self.alpha)
         m = self.BADGE_M if self.badge_mode else 0
         r = QRectF(self.rect()).adjusted(0, m, -m, 0)
         fill = self.bg
@@ -467,6 +473,12 @@ class ScrollArea(QScrollArea):
             self.mode = "finger"
         self._last_in = now
         self._run()
+
+    def to_top(self):
+        """მაშინვე თავში (ახალი შედეგი ჩაიწერა)."""
+        self._stop()
+        self.p = 0.0
+        self._place()
 
     def scroll_to(self, y):
         self.goal = min(max(0.0, self._snap(y)), float(self._mx()))

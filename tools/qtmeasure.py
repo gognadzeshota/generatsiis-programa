@@ -196,10 +196,78 @@ try:
 
     def step_switch(i):
         if i >= len(seq):
-            QTimer.singleShot(200, lambda: step_theme(0))
+            QTimer.singleShot(200, step_case)
             return
         timed(f"switch{i}-{seq[i]}", lambda: w.show_screen(seq[i]))
         QTimer.singleShot(900, lambda: step_switch(i + 1))
+
+    # შევსებული ბრძანების ეკრანი: qtm_case.txt-ში სატესტო ქეისის საქაღალდის გზა (საცავში არ ინახება)
+    def step_case():
+        ref = os.path.join(HERE, "qtm_case.txt")
+        if not os.path.exists(ref):
+            log("qtm_case.txt არ არის — შევსებული ეკრანი არ გაიზომა")
+            step_theme(0)
+            return
+        with open(ref, encoding="utf-8-sig") as fh:
+            folder = fh.read().strip()
+        scr_o = w.screens["order"]
+        w.show_screen("order")
+        t0 = time.perf_counter()
+        scr_o.docs.add([folder])
+
+        def poll():
+            filled = scr_o.fields["address"].text() if "address" in scr_o.fields else ""
+            if (scr_o.busy() or time.perf_counter() - t0 < 3) and time.perf_counter() - t0 < 90:
+                QTimer.singleShot(500, poll)
+                return
+            log(f"ქეისი: ფაილი {len(scr_o.docs.files)}, დამუშავება {time.perf_counter() - t0:.1f}წმ, "
+                f"დასრულდა: {not scr_o.busy()}, მისამართი ამოღებულია: {bool(filled) or 'ველი სხვა სახელითაა'}")
+            QTimer.singleShot(2500, lambda: case_step(0))
+        poll()
+
+    def case_step(i):
+        steps = [("case-home", lambda: w.show_screen("home")), ("case-order", lambda: w.show_screen("order")),
+                 ("theme-order0", w.toggle_theme), ("theme-order1", w.toggle_theme)]
+        if i < len(steps):
+            timed(*steps[i])
+            QTimer.singleShot(900, lambda: case_step(i + 1))
+            return
+        mark("minimize-order", 0.6)
+        u.PostMessageW(HWND[0], 0x0112, 0xF020, 0)
+        QTimer.singleShot(1500, case_restore)
+
+    def case_restore():
+        mark("restore-order", 1.2)
+        u.SetForegroundWindow(HWND[0])
+        u.PostMessageW(HWND[0], 0x0112, 0xF120, 0)
+        QTimer.singleShot(1500, case_scroll)
+
+    def case_scroll():
+        sa = w.screens["order"].scroll
+        PAUSE[0] = True                      # დრო სუფთად (ჩამწერი კადრებს ანელებს)
+        times = []
+        for _ in range(5):
+            t = time.perf_counter()
+            sa._layer_on()
+            times.append((time.perf_counter() - t) * 1000)
+            sa._layer_off()
+        log(f"ბრძანების ფორმა: გადასახვევი {sa.verticalScrollBar().maximum()}px, სურათის დახატვა "
+            f"{min(times):.1f}…{max(times):.1f}ms")
+        sa.last_stats = None
+        for k in range(5):
+            QTimer.singleShot(k * 40, lambda: wheel(sa, -120))
+
+        def back():
+            st = sa.last_stats
+            if st:
+                log(f"ბრძანების გადახვევა: კადრი {st[0]}, ინტერვალი საშ. {st[1]:.1f} მაქს. {st[2]:.1f}ms, "
+                    f"ხატვა {st[3]:.1f}ms")
+            PAUSE[0] = False
+            mark("scroll-order", 1.0)        # ახლა შავი კადრის შემოწმება, ჩაწერით
+            for k in range(5):
+                QTimer.singleShot(k * 40, lambda: wheel(sa, 120))
+            QTimer.singleShot(1200, lambda: (w.show_screen("home"), step_theme(0)))
+        QTimer.singleShot(2500, back)
 
     def step_theme(i):
         if i >= 2:
@@ -427,7 +495,7 @@ try:
             black = sum(hist[:8]) / n
             white = sum(hist[246:]) / n
             flag = ""
-            anim = name == "restore" and t - te < 0.35
+            anim = name.startswith("restore") and t - te < 0.35
             if black > 0.0005:
                 flag += "  <-- შავი"
             if dark and white > 0.05:

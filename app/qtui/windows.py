@@ -358,6 +358,10 @@ def show_error(win, title, message):
     MsgDialog(win, "error", title, message).wait()
 
 
+def show_warning(win, title, message):
+    MsgDialog(win, "warning", title, message).wait()
+
+
 def ask_yes_no(win, title, message):
     return bool(MsgDialog(win, "question", title, message, yesno=True).wait())
 
