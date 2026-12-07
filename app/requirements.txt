@@ -2,5 +2,6 @@ pymupdf>=1.24
 docxtpl>=0.18
 tesserocr>=2.7
 pillow>=10
+PySide6-Essentials>=6.8
 tkinterdnd2>=0.4
 djvu-rs>=0.46

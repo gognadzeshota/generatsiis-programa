@@ -27,6 +27,7 @@ MODULES = [
     ("fitz", "pymupdf", True),
     ("docxtpl", "docxtpl", True),
     ("PIL", "pillow", True),
+    ("PySide6", "PySide6-Essentials", True),   # ინტერფეისი (~80 მბ)
     ("tesserocr", "tesserocr", False),
     ("tkinterdnd2", "tkinterdnd2", False),
     ("djvu_rs", "djvu-rs", False),
@@ -34,6 +35,14 @@ MODULES = [
 
 NAVY, BG, TEXT, MUTED, GREEN, RED = "#1F3A5F", "#EEF2F7", "#1E2A38", "#6B7785", "#2E9E5B", "#C0392B"
 NO_WINDOW = 0x08000000
+
+
+def _test_copy():
+    try:
+        with open(os.path.join(APP_DIR, "update.json"), encoding="utf-8") as f:
+            return (json.load(f).get("branch") or "main") != "main"
+    except Exception:
+        return False
 
 
 def _missing():
@@ -339,7 +348,8 @@ class InstallWindow:
         self.target = 1.0
         self.title.configure(text="მზადაა", fg=GREEN)
         self.status.configure(text="სამუშაო მაგიდაზე გაჩნდა ხატულა „გენერაცია“. პროგრამა იხსნება…")
-        threading.Thread(target=lambda: ud.create_shortcut(force=True), daemon=True).start()
+        if not _test_copy():          # საცდელი ასლი ძირითადი პროგრამის ხატულას არ უნდა ცვლიდეს
+            threading.Thread(target=lambda: ud.create_shortcut(force=True), daemon=True).start()
         self.root.after(1400, self._relaunch)
 
     def _relaunch(self):

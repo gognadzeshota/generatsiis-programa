@@ -28,8 +28,13 @@ LOG = []
 
 def log(s):
     LOG.append(s)
-    with open(OUT, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(LOG) + "\n")
+    for _ in range(20):           # ანტივირუსი ახლად ჩაწერილ ფაილს წამით კეტავს (PermissionError)
+        try:
+            with open(OUT, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(LOG) + "\n")
+            return
+        except PermissionError:
+            time.sleep(0.05)
 
 
 def now():
@@ -59,6 +64,7 @@ try:
     # (ასე ჩავარდა SetStretchBltMode: „int too long to convert“ — ჩამწერი საერთოდ არ ჩაირთო)
     g.SetStretchBltMode.argtypes = [wintypes.HDC, ctypes.c_int]
     u.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
     u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     u.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
     u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -76,6 +82,7 @@ try:
     K = 3
     FRAMES = []          # (t, raw | None (= წინას მსგავსი), შიდა არე 1/3-ში | None)
     STOP = [False]
+    PAUSE = [False]      # გადახვევის დროის გაზომვისას ჩამწერი ჩერდება — თორემ თავად ანელებს კადრებს
     READY = threading.Event()
     SIZE = [None]
 
@@ -117,6 +124,9 @@ try:
         prev = None
         READY.set()
         while not STOP[0]:
+            if PAUSE[0]:
+                time.sleep(0.02)
+                continue
             t = now()
             g.StretchBlt(mdc, 0, 0, w3, h3, dc, 0, 0, W, H, 0x00CC0020)
             g.GetDIBits(mdc, bmp, 0, h3, buf, ctypes.byref(bi), 0)
@@ -136,21 +146,29 @@ try:
         log("ჩამწერი 5 წმ-ში არ დაიწყო")
 
     from PySide6 import __version__ as PSV
-    from PySide6.QtCore import QTimer, qVersion
-    from qtui import probe
-    from qtui.palette import C
+    from PySide6.QtCore import QPoint, QPointF, Qt, QTimer, qVersion
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication
+    import userdata as ud
+    from qtui import mainwin
+    from qtui import palette as P
 
     log(f"Python {platform.python_version()} | PySide6 {PSV} | Qt {qVersion()} | Windows {platform.version()}")
     t_imp = now()
-    app = probe.make_app([sys.argv[0]])
-    if VARIANT == "D":
-        C.set_mode("dark")
-    w = probe.ProbeWindow()
+    saved_theme = ud.load_settings().get("theme", "light")     # გაზომვის შემდეგ ბრუნდება
+    app = mainwin.make_app()
+    settings = ud.load_settings()
+    settings["theme"] = "dark" if VARIANT == "D" else "light"
+    ud.save_settings(settings)
+    app, w = mainwin.create("60", True)
     t_build = now()
     mark("start", 2.0)
     w.showMaximized()
     HWND[0] = int(w.winId())
     t_show = now()
+    # ყველა ფანჯარაზე მაღლა: სხვისი ღია ფანჯარა (მაგ. თეთრი პანელი მარჯვნივ) კადრში ხვდებოდა და
+    # ღამის რეჟიმში „დაუხატავ თეთრ ფონად“ ითვლებოდა
+    u.SetWindowPos(HWND[0], wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
     scr = app.primaryScreen()
     log(f"ეკრანი {scr.size().width()}x{scr.size().height()} ლოგ., DPR={scr.devicePixelRatio()} | "
         f"იმპორტი {t_imp * 1000:.0f}ms, აგება {t_build * 1000:.0f}ms, show {t_show * 1000:.0f}ms")
@@ -173,21 +191,85 @@ try:
         u.PostMessageW(HWND[0], 0x0112, 0xF120, 0)            # SC_RESTORE
         QTimer.singleShot(1500, lambda: step_switch(0))
 
-    seq = [1, 0, 1, 0]
+    seq = ["letter", "order", "home", "swap", "send", "home"]
 
     def step_switch(i):
         if i >= len(seq):
             QTimer.singleShot(200, lambda: step_theme(0))
             return
-        timed(f"switch{i}-{seq[i]}", lambda: w.show_page(seq[i]))
+        timed(f"switch{i}-{seq[i]}", lambda: w.show_screen(seq[i]))
         QTimer.singleShot(900, lambda: step_switch(i + 1))
 
     def step_theme(i):
         if i >= 2:
-            QTimer.singleShot(600, app.quit)
+            QTimer.singleShot(200, step_panel)
             return
         timed(f"theme{i}", w.toggle_theme)
         QTimer.singleShot(900, lambda: step_theme(i + 1))
+
+    def step_panel():
+        timed("panel-open", w.open_panel)
+        QTimer.singleShot(900, step_panel_close)
+
+    def step_panel_close():
+        timed("panel-close", lambda: w.panel.close_window())
+        QTimer.singleShot(900, lambda: step_scroll(0))
+
+    # გადახვევა: (სახელი, delta, რამდენჯერ, ინტერვალი მწმ) — რგოლი 120-ით, თაჩპადი მცირე ნაწილებით
+    scrolls = [("wheel-down1", -120, 1, 0), ("wheel-up1", 120, 1, 0), ("wheel-down5", -120, 5, 40),
+               ("wheel-up5", 120, 5, 40), ("touch-down", -7, 25, 10), ("touch-up", 7, 40, 10)]
+    TRACE = []
+
+    def wheel(sa, dy):
+        vp = sa.viewport()
+        pos = QPointF(vp.width() / 2, vp.height() / 2)
+        ev = QWheelEvent(pos, vp.mapToGlobal(pos), QPoint(0, 0), QPoint(0, dy), Qt.NoButton, Qt.NoModifier,
+                         Qt.NoScrollPhase, False)
+        QApplication.sendEvent(vp, ev)
+
+    def step_scroll(i):
+        sa = w.home.scroll
+        if i == 0:
+            orig = sa._place
+
+            def traced():
+                orig()
+                TRACE.append(sa.p)
+            sa._place = traced
+            log(f"გადახვევა: მაქს. {sa.verticalScrollBar().maximum()}px, რგოლის ნაბიჯი {sa.line_px():.0f}px")
+        if i >= len(scrolls):
+            vp = sa.viewport()
+            t = time.perf_counter()
+            for _ in range(20):
+                vp.repaint()
+            log(f"ხილული არის სრული დახატვა: {(time.perf_counter() - t) / 20 * 1000:.1f}ms")
+            QTimer.singleShot(200, finish)
+            return
+        name, dy, n, every = scrolls[i]
+        PAUSE[0] = name != "wheel-down5"      # ერთი სცენარი კადრების ჩაწერით (შავი კადრის შემოწმება), სხვები — სუფთა დრო
+        if not PAUSE[0]:
+            mark(name, 1.0)
+        TRACE.clear()
+        sa._fine_t = 0.0
+        sa.last_stats = None
+        for k in range(n):
+            QTimer.singleShot(k * every, lambda: wheel(sa, dy))
+
+        def done():
+            tr = TRACE or [sa.p]
+            steps = [abs(b - a) for a, b in zip([tr[0]] + tr, tr)]
+            st = sa.last_stats
+            log(f"{name}: ბოლო {sa.p:.1f}, დიაპაზონი {min(tr):.1f}…{max(tr):.1f}, მაქს. ნახტომი {max(steps):.1f}px"
+                + (f" | კადრი {st[0]}, ინტერვალი საშ. {st[1]:.1f} მაქს. {st[2]:.1f}ms, ხატვა {st[3]:.1f}ms" if st else ""))
+            PAUSE[0] = False
+            step_scroll(i + 1)
+        QTimer.singleShot(1200, done)
+
+    def finish():
+        st = ud.load_settings()
+        st["theme"] = saved_theme
+        ud.save_settings(st)
+        app.quit()
 
     QTimer.singleShot(2500, step_min)
     app.exec()
