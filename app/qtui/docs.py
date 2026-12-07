@@ -17,6 +17,7 @@ import userdata as ud
 
 from . import icons
 from . import palette as P
+from .pages import PageEditor
 from .widgets import Button, Card, Label, ScrollArea, elide, font, rrect, scrolling
 from .windows import PopMenu, show_error, show_info
 from .work import expand_paths, log_error, path_key
@@ -548,7 +549,31 @@ class DocsPanel(Card):
             show_info(self.win, "გვერდების რედაქტირება",
                       "გვერდების რედაქტირება შესაძლებელია მხოლოდ PDF და DjVu ფაილებში.")
             return
-        self.win.not_ready("გვერდების რედაქტირება", 4)
+        if not os.path.exists(rec["path"]):
+            show_error(self.win, "გვერდების რედაქტირება", "ფაილი ვეღარ მოიძებნა:\n" + rec["path"])
+            return
+        PageEditor(self.win, rec["path"], lambda out: self._after_pages(rec, out))
+
+    def _after_pages(self, rec, path):
+        """გვერდები შეიცვალა — დოკუმენტი თავიდან იკითხება. path — სადაც შედეგი ჩაიწერა (საწყისი ფაილი ან
+        პროგრამის ასლი): სტრიქონი ამ ფაილზე გადადის. „სხვა“ ტიპი (ხშირად გვერდულად დასკანერებული გვერდის გამო)
+        მობრუნების შემდეგ თავიდან დგინდება."""
+        if self.dead or rec not in self.files:
+            return
+        if path != rec["path"]:
+            rec["path"] = path
+            rec["row"].update_name()
+        if rec["kind"] != "other":
+            self.changed()
+            return
+
+        def got(k):
+            if self.dead or rec not in self.files:
+                return
+            if k != "other" and rec["kind"] == "other":
+                self.set_kind(rec, k)
+            self.changed()
+        self._classify(path, -1, got)
 
     def _drop_row(self, rec):
         row = rec["row"]

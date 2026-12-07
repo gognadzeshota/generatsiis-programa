@@ -3,7 +3,7 @@
 „დაბრუნების“ რგოლი-უკუთვლა."""
 import time
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
@@ -342,4 +342,61 @@ class UndoRing(QWidget):
         p.drawArc(r, 90 * 16, -int(360 * 16 * self.left() / self.total))
         s = self.SIZE // 2
         icons.draw(p, "undo", (self.SIZE - s) / 2, (self.SIZE - s) / 2, s, ink)
+        p.end()
+
+
+# ---------------------------------------------------------------- მოსანიშნი კვადრატი
+class RCheck(QWidget):
+    """მომრგვალებული კვადრატი: მონიშნული — მწვანე, თეთრი ✓-ით. command(ახალი მნიშვნელობა)."""
+    SIZE = 22
+
+    def __init__(self, value, command=None, color=P.GREEN, parent=None):
+        super().__init__(parent)
+        self.value, self.command, self.color = bool(value), command, color
+        self.tip = ""
+        self._hover = self._down = False
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_value(self, value):
+        self.value = bool(value)
+        self.update()
+
+    def flip(self):
+        self.set_value(not self.value)
+        if self.command:
+            self.command(self.value)
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+
+    def mousePressEvent(self, e):
+        self._down = e.button() == Qt.LeftButton
+        e.accept()
+
+    def mouseReleaseEvent(self, e):
+        down, self._down = self._down, False
+        e.accept()
+        if down and self.rect().contains(e.position().toPoint()):
+            self.flip()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        n = self.SIZE
+        r = QRectF(1, 1, n - 2, n - 2)
+        if self.value:
+            fill = P.mix(self.color, "#000000", 0.1) if self._hover else self.color
+            p.fillPath(rrect(r, 6), QColor(P.bg(fill)))
+            p.setPen(QPen(QColor("#FFFFFF"), 2.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPolyline([QPointF(6.2, 11.4), QPointF(9.6, 14.8), QPointF(15.8, 7.6)])
+        else:
+            p.fillPath(rrect(r, 6), QColor(P.bg("#FFFFFF")))
+            p.setPen(QPen(QColor(P.bg(self.color if self._hover else "#9AA9BC")), 1.7))
+            p.drawPath(rrect(r.adjusted(0.5, 0.5, -0.5, -0.5), 6))
         p.end()

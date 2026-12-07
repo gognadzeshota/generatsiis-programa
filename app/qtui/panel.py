@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """მართვის პანელი და დოკუმენტების შაბლონების ფანჯარა."""
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QHBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
 import userdata as ud
 
 from . import palette as P
-from .widgets import IconView, Label, Line, Pill, light_btn
+from .fields import LineField
+from .widgets import IconView, Label, Line, Pill, ScrollArea, light_btn
 from .windows import ModernWindow
 
 TPL_COLOR = {"order": P.BLUE, "letter1": "#7A4FD6", "letterN": "#7A4FD6", "send": "#C2417A", "swap": P.BLUE}
@@ -103,7 +104,8 @@ class ControlPanel(ModernWindow):
 
 
 class TemplatesWindow(ModernWindow):
-    """თითო სტრიქონში შაბლონი, „რედაქტირება“ და „აღდგენა“. ძებნა/გადახვევა (7-ზე მეტ შაბლონზე) — ეტაპ 4-ში."""
+    """თითო სტრიქონში შაბლონი, „რედაქტირება“ და „აღდგენა“. 7-ზე მეტ შაბლონზე — ძებნა და გადახვევა."""
+    MAX_ROWS = 7
 
     def __init__(self, win, anchor, replace=None):
         super().__init__(win, "დოკუმენტების შაბლონები", "template", P.BLUE, width=560, anchor=anchor,
@@ -113,7 +115,23 @@ class TemplatesWindow(ModernWindow):
         foot.addStretch(1)
         foot.addWidget(light_btn("შაბლონების საქაღალდე", lambda: self._do(lambda: ud.open_path(ud.DATA_DIR)),
                                  icon="folder"))
-        for k in template_keys():
+        keys = template_keys()
+        self.rows = []
+        host, search = self.body_layout, None
+        if len(keys) > self.MAX_ROWS:            # ბევრი შაბლონი — ძებნა
+            sw, sh = _row()
+            sh.addWidget(IconView("search", 16, P.MUTED))
+            sh.addSpacing(8)
+            search = LineField(20, expand=True)
+            search.textChanged.connect(self._filter)
+            sh.addWidget(search, 1)
+            self.body_layout.addWidget(sw)
+            self.body_layout.addSpacing(8)
+            inner = QWidget()
+            host = QVBoxLayout(inner)
+            host.setContentsMargins(0, 0, 6, 0)
+            host.setSpacing(0)
+        for k in keys:
             r, h = _row()
             h.setContentsMargins(0, 3, 0, 3)
             h.addWidget(_badge_icon("template", TPL_COLOR.get(k, P.BLUE)))
@@ -127,10 +145,23 @@ class TemplatesWindow(ModernWindow):
                            padx=7, pady=6)
             rb.tip = "საწყისი შაბლონის აღდგენა (თქვენი ასლი შეინახება)"
             h.addWidget(rb)
-            self.body_layout.addWidget(r)
+            host.addWidget(r)
+            self.rows.append((ud.TEMPLATES[k][1].lower(), r))
+        if search is not None:
+            host.addStretch(1)
+            sa = ScrollArea(inner, P.CARD)
+            sa.setFixedHeight(self.rows[0][1].sizeHint().height() * self.MAX_ROWS)
+            self.body_layout.addWidget(sa)
         self.show_window(instant=replace is not None)
         if replace is not None:
             replace.close_window(instant=True)
+        if search is not None:
+            QTimer.singleShot(250, lambda: None if self.closing else search.setFocus())
+
+    def _filter(self, text):
+        q = text.strip().lower()
+        for name, r in self.rows:
+            r.setVisible(not q or q in name)
 
     def _do(self, fn):
         self.close_window()

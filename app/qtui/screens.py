@@ -1,17 +1,11 @@
 # -*- coding: utf-8 -*-
-"""დოკუმენტის ეკრანის „ჩარჩო“: სათაური, ეტაპების ზოლი, ფერადი ხაზი. შიგთავსს ქვეკლასი აგებს (build_content);
-ჯერ გადმოუტანელ ეკრანებზე — განმარტების ბარათი."""
-from PySide6.QtCore import Qt
+"""დოკუმენტის ეკრანის „ჩარჩო“: სათაური, ეტაპების ზოლი, ფერადი ხაზი. შიგთავსს ქვეკლასი აგებს (build_content)."""
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
 
 from . import palette as P
 from .stages import STAGES, TEMPLATE_MENU, nav_keys
 from .tiles import NavTile
-from .widgets import Button, Card, IconView, Label, Surface
-
-# რომელ ეტაპზე გადმოვა ეკრანის შიგთავსი (qt-gadatana §4)
-PORT_STAGE = {"swap": 4}
-
+from .widgets import Button, IconView, Label, Surface
 
 class StageScreen(Surface):
     def __init__(self, win, key):
@@ -76,17 +70,4 @@ class StageScreen(Surface):
         """სათაურის მარჯვენა მხარის დამატებითი ღილაკები (მაგ. „ახალი ქეისი“)."""
 
     def build_content(self, v, color):
-        v.addStretch(1)
-        card = Card(stripe=color)
-        card.setFixedWidth(520)
-        c = QVBoxLayout(card)
-        c.setContentsMargins(28, 28, 28, 24)
-        c.setSpacing(8)
-        for text, col, pt, bold in (("ეს ეკრანი Qt-ზე ჯერ არ არის გადმოტანილი", P.NAVY, 12, True),
-                                    (f"გადმოვა ეტაპ {PORT_STAGE[self.key]}-ზე. სამუშაოდ გამოიყენეთ ძირითადი პროგრამა.",
-                                     P.MUTED, 10, False)):
-            lb = Label(text, col, pt=pt, bold=bold, wrap=True)
-            lb.setAlignment(Qt.AlignCenter)
-            c.addWidget(lb)
-        v.addWidget(card, 0, Qt.AlignHCenter)
-        v.addStretch(2)
+        raise NotImplementedError

@@ -360,7 +360,23 @@ try:
 
     def step_panel_close():
         timed("panel-close", lambda: w.panel.close_window())
-        QTimer.singleShot(900, lambda: step_scroll(0))
+        QTimer.singleShot(900, lambda: s4_step(0))
+
+    # ეტაპი 4: მხარის ჩანაცვლება, შეხსენებები, ლექსიკონი
+    def close_all():
+        for x in list(mainwin.ModernWindow.open_windows):
+            x.close_window()
+
+    def s4_step(i):
+        steps = [("s4-swap", lambda: w.show_screen("swap")), ("theme-swap0", w.toggle_theme),
+                 ("theme-swap1", w.toggle_theme), ("s4-home", lambda: w.show_screen("home")),
+                 ("s4-reminders", w.open_reminders), ("s4-reminders-close", close_all),
+                 ("s4-lexicon", w.open_lexicon), ("s4-lexicon-close", close_all)]
+        if i < len(steps):
+            timed(*steps[i])
+            QTimer.singleShot(900, lambda: s4_step(i + 1))
+            return
+        QTimer.singleShot(200, lambda: step_scroll(0))
 
     # გადახვევა: (სახელი, delta, რამდენჯერ, ინტერვალი მწმ) — რგოლი 120-ით, თაჩპადი მცირე ნაწილებით
     scrolls = [("wheel-down1", -120, 1, 0), ("wheel-up1", 120, 1, 0), ("wheel-down5", -120, 5, 40),

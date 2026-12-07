@@ -17,17 +17,19 @@ from .docs import ProgressHub
 from .holidays import HolidaysDialog
 from .home import HomeScreen
 from .letter import LetterScreen
+from .lexicon_win import LexiconDialog
 from .order import OrderScreen
 from .panel import ControlPanel
+from .reminders_win import RemindersWindow
 from .round2 import Round2
-from .screens import StageScreen
 from .send import SendScreen
+from .swap import SwapScreen
 from .widgets import font, install_tooltips, retheme_tree
 from .windows import ModernWindow, PopMenu, Toast, ask_yes_no, show_error, show_info
 from .work import Worker, log_error
 
 SCREEN_KEYS = ("letter", "order", "send", "swap")
-SCREEN_CLASSES = {"letter": LetterScreen, "order": OrderScreen, "send": SendScreen}
+SCREEN_CLASSES = {"letter": LetterScreen, "order": OrderScreen, "send": SendScreen, "swap": SwapScreen}
 
 
 def title_bar(win):
@@ -72,6 +74,8 @@ class MainWindow(QWidget):
         self.version, self.test_copy = version, test_copy
         self.restart = False
         self.panel = None
+        self.rem_win = None
+        self.lex_win = None
         self._closed = False
         self.used_docflow = False           # ამ სესიაში docflow-ის Chrome გამოვიყენეთ (დახურვისას ითიშება)
         self.round2 = None
@@ -95,7 +99,7 @@ class MainWindow(QWidget):
         self.home = HomeScreen(self)
         self.screens = {"home": self.home}
         for key in SCREEN_KEYS:
-            self.screens[key] = SCREEN_CLASSES.get(key, StageScreen)(self, key)
+            self.screens[key] = SCREEN_CLASSES[key](self, key)
         for s in self.screens.values():
             self.stack.addWidget(s)
         self.round2 = Round2(self)
@@ -144,10 +148,6 @@ class MainWindow(QWidget):
             self.setUpdatesEnabled(True)
         title_bar(self)
 
-    def not_ready(self, what, stage):
-        show_info(self, what, f"ეს ფანჯარა Qt-ზე ჯერ არ არის გადმოტანილი — გადმოვა ეტაპ {stage}-ზე.\n"
-                              "მანამდე გამოიყენეთ ძირითადი პროგრამა.")
-
     def lexicon_changed(self):
         """ლექსიკონი შეიცვალა — პირების ცოცხალი გადახედვა მაშინვე ახლდება (მისამართი — შემდეგ დამუშავებაზე)."""
         for s in self.screens.values():
@@ -163,10 +163,14 @@ class MainWindow(QWidget):
         self.panel = ControlPanel(self, self.home.panel_btn)
 
     def open_reminders(self):
-        self.not_ready("შეხსენებები", 4)
+        if self.rem_win is not None and self.rem_win in ModernWindow.open_windows:
+            self.rem_win.close_window()
+            return
+        self.rem_win = RemindersWindow(self)
 
     def open_lexicon(self):
-        self.not_ready("ბრუნვების ლექსიკონი", 4)
+        if self.lex_win is None or self.lex_win not in ModernWindow.open_windows:
+            self.lex_win = LexiconDialog(self)
 
     def holidays_dialog(self):
         HolidaysDialog(self)
@@ -174,8 +178,12 @@ class MainWindow(QWidget):
     def holidays_changed(self):
         self.screens["letter"].recalc()
 
-    def reminders_changed(self):
+    def reminders_changed(self, skip=None):
+        """შეხსენებები შეიცვალა — ზარის რიცხვი, „დღეს“ და (თუ ღიაა) შეხსენებების ფანჯარა."""
         self.home.refresh_reminders()
+        w = self.rem_win
+        if w is not None and w is not skip and w in ModernWindow.open_windows:
+            w.refresh()
 
     def open_pending(self):
         self.round2.toggle_popup(self.home.panel_btn, "right")
