@@ -147,13 +147,14 @@ try:
 
     from PySide6 import __version__ as PSV
     from PySide6.QtCore import QPoint, QPointF, Qt, QTimer, qVersion
-    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtGui import QCursor, QImage, QWheelEvent
     from PySide6.QtWidgets import QApplication
     import userdata as ud
-    from qtui import mainwin
+    from qtui import home, mainwin, widgets
     from qtui import palette as P
 
     log(f"Python {platform.python_version()} | PySide6 {PSV} | Qt {qVersion()} | Windows {platform.version()}")
+    from PIL import Image, ImageChops
     t_imp = now()
     saved_theme = ud.load_settings().get("theme", "light")     # გაზომვის შემდეგ ბრუნდება
     app = mainwin.make_app()
@@ -243,7 +244,7 @@ try:
             for _ in range(20):
                 vp.repaint()
             log(f"ხილული არის სრული დახატვა: {(time.perf_counter() - t) / 20 * 1000:.1f}ms")
-            QTimer.singleShot(200, finish)
+            QTimer.singleShot(200, step_pixels)
             return
         name, dy, n, every = scrolls[i]
         PAUSE[0] = name != "wheel-down5"      # ერთი სცენარი კადრების ჩაწერით (შავი კადრის შემოწმება), სხვები — სუფთა დრო
@@ -264,6 +265,124 @@ try:
             PAUSE[0] = False
             step_scroll(i + 1)
         QTimer.singleShot(1200, done)
+
+    def grab_view():
+        """ეკრანიდან (ფიზიკური პიქსელები) გადასახვევი არე."""
+        sa = w.home.scroll
+        vp = sa.viewport()
+        vp.repaint()
+        for _ in range(3):
+            widgets.dwm_flush()
+        g_ = vp.mapToGlobal(QPoint(0, 0))
+        pm = scr.grabWindow(0, g_.x(), g_.y(), vp.width() - 2, vp.height() - 2)
+        img = pm.toImage().convertToFormat(QImage.Format_RGB32)
+        return Image.frombuffer("RGB", (img.width(), img.height()), bytes(img.constBits()), "raw", "BGRX",
+                                img.bytesPerLine(), 1).copy()
+
+    def differing(a, b, shift=0):
+        h = a.height - 14
+        d_ = ImageChops.difference(a.crop((0, shift, a.width, h)), b.crop((0, 0, b.width, h - shift)))
+        r, gr, bl = d_.split()
+        m = ImageChops.lighter(ImageChops.lighter(r, gr), bl)
+        return sum(m.histogram()[25:])
+
+    def step_pixels():
+        """გადახვევისას ელემენტები ერთმანეთის მიმართ „ირხევა“? (ვიჯეტებით და სურათის ფენით)."""
+        PAUSE[0] = True
+        sa = w.home.scroll
+        dpr = sa.devicePixelRatioF()
+        QCursor.setPos(2, scr.geometry().height() - 2)           # მაუსი არაფერზე არ „დგას“
+        app.processEvents()
+        times = []
+        for _ in range(5):
+            t = time.perf_counter()
+            sa._layer_on()
+            times.append((time.perf_counter() - t) * 1000)
+            sa._layer_off()
+        log(f"გადახვევის სურათის დახატვა (ერთხელ, მოძრაობის დასაწყისში): {min(times):.1f}…{max(times):.1f}ms, "
+            f"ბადე {sa.grid()}px")
+        for use in (False, True):
+            widgets.SCROLL_T[0] = time.perf_counter()
+            sa.p = 0.0
+            sa._place()
+            app.processEvents()
+            base = grab_view()
+            if use:
+                sa._layer_on()
+                log(f"სურათი vs ვიჯეტები გაჩერებისას (0px): განსხვავებული პიქსელი {differing(base, grab_view())}")
+            res = []
+            for s_ in range(1, 9):
+                widgets.SCROLL_T[0] = time.perf_counter()
+                sa.p = float(s_)
+                sa._place()
+                im = grab_view()
+                res.append(f"{s_}px:{differing(base, im, round(s_ * dpr))}")
+            log(("სურათის ფენით" if use else "ვიჯეტებით (ძველი)") + " — ფორმის ცვლილება გადაწევისას: " + " ".join(res))
+            if use:
+                widgets.SCROLL_T[0] = time.perf_counter()
+                sa.p = float(sa._mx())
+                sa._place()
+                a = grab_view()
+                sa._layer_off()
+                widgets.SCROLL_T[0] = time.perf_counter()
+                app.processEvents()
+                log(f"სურათი vs ვიჯეტები გაჩერებისას ({sa._mx()}px): განსხვავებული პიქსელი {differing(a, grab_view())}")
+        sa.p = 0.0
+        sa._place()
+        PAUSE[0] = False
+        QTimer.singleShot(300, step_drag)
+
+    def step_drag():
+        """განყოფილების გადათრევა: მაუსის მოვლენა ყოველ 8 მწმ-ში, უწყვეტად — მეორე უნდა მოძრაობდეს ამ დროსვე."""
+        board = w.home.board
+        a, b = board.order[0], board.order[1]
+        start = board.mapToGlobal(QPoint(0, board.PAD)).y() + board.y[a] + 20
+        far = board.y[b]
+        path = [start + far * i / 60 for i in range(61)] + [start + far * (60 - i) / 60 for i in range(61)]
+        order0 = list(board.order)
+        seen, ticks, work, waits = [], [], [], []
+        orig = board._tick
+        real_flush = home.dwm_flush
+
+        def flush():
+            t = time.perf_counter()
+            r = real_flush()
+            waits.append((time.perf_counter() - t) * 1000)
+            return r
+        home.dwm_flush = flush
+
+        def traced():
+            t = time.perf_counter()
+            orig()
+            ticks.append(time.perf_counter())
+            work.append((ticks[-1] - t) * 1000 - (waits[-1] if waits else 0))
+            seen.append(board.y[b])
+        board.timer.timeout.disconnect()
+        board.timer.timeout.connect(traced)
+        board.press(a, start)
+        PAUSE[0] = True             # ეკრანის ჩამწერი თავად ანელებს კადრებს (~17 → ~26 მწმ) — დრო სუფთად იზომება
+
+        mouse = QTimer(w)
+        mouse.setTimerType(Qt.PreciseTimer)
+        todo = list(path)
+
+        def move():
+            if todo:
+                board.motion(todo.pop(0))
+            else:
+                mouse.stop()
+                moving = [y for y in seen]
+                gaps = [(q - p_) * 1000 for p_, q in zip(ticks, ticks[1:])]
+                log(f"გადათრევა: კადრი {len(ticks)} (საშ. ინტერვალი {sum(gaps) / max(1, len(gaps)):.1f}ms, "
+                    f"მაქს. {max(gaps or [0]):.1f}), მეორე განყოფილება {max(moving):.0f}→{min(moving):.0f}px, "
+                    f"სხვადასხვა მდებარეობა {len(set(round(v) for v in moving))}, "
+                    f"გამოთვლა+დახატვა საშ. {sum(work) / max(1, len(work)):.1f} მაქს. {max(work or [0]):.1f}ms")
+                home.dwm_flush = real_flush
+                PAUSE[0] = False
+                board.release()
+                QTimer.singleShot(600, lambda: (log(f"რიგი უცვლელია: {board.order == order0}"), finish()))
+        mouse.timeout.connect(move)
+        mouse.start(8)
 
     def finish():
         st = ud.load_settings()

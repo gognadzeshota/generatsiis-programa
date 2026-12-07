@@ -7,8 +7,9 @@ import sys
 import time
 
 import userdata as ud
-from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen, QPixmap,
+                           QRegion)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractSlider, QApplication, QFrame, QLabel, QScrollArea,
                                QSizePolicy, QWidget)
 
@@ -272,7 +273,7 @@ class Pill(QWidget):
 
 
 # ---------------------------------------------------------------- გადახვევადი არე
-def _dwm_flush():
+def dwm_flush():
     """ეკრანის განახლების მოლოდინი (Windows) — კადრები თანაბარი ტემპით გამოდის."""
     if sys.platform == "win32":
         try:
@@ -282,6 +283,27 @@ def _dwm_flush():
         except Exception:
             pass
     return False
+
+
+class _ScrollLayer(QWidget):
+    """გადახვევისას შიგთავსის სურათი, ეკრანის **ნამდვილ** პიქსელებში გადაადგილებული.
+
+    რატომ: 125%-ზე ვიჯეტის მდებარეობა მხოლოდ მთელი ლოგიკური px-ია (= 1.25 ეკრანის px), ამიტომ ყოველი ვიჯეტი
+    თავისებურად მრგვალდებოდა და ელემენტები ერთმანეთის მიმართ 1px-ით „ირხეოდა“ (გადახვევისას მცირე „გაჭედვის“
+    შეგრძნება). ერთიანი სურათი 1px ბიჯით და თანაბრად მოძრაობს. დგას მხოლოდ მოძრაობისას; მაუსს არ იჭერს."""
+
+    def __init__(self, area):
+        super().__init__(area.viewport())
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.area, self.pm, self.off = area, None, 0
+        self.hide()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(P.bg(self.area.color)))     # კიდის მიღმა (რეზინა) ფონი
+        p.drawPixmap(QPointF(0, -self.off / self.devicePixelRatioF()), self.pm)
+        p.end()
 
 
 class ScrollArea(QScrollArea):
@@ -310,6 +332,8 @@ class ScrollArea(QScrollArea):
         self._own = False         # ზოლს ჩვენ ვცვლით (და არა მომხმარებელი)
         self._line = None
         self._stats = None
+        self._layer = None
+        self.use_layer = True     # გაზომვისთვის გამორთვადი
         self.last_stats = None    # (კადრი, საშ. ინტერვალი მწმ, მაქს. მწმ, ხატვა მწმ) — გაზომვისთვის
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -340,9 +364,24 @@ class ScrollArea(QScrollArea):
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
             "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }")
 
+    # ------------------------------------------------ ეკრანის პიქსელების ბადე
+    def grid(self):
+        """რამდენი ლოგიკური px უდრის ეკრანის მთელ პიქსელებს (125% → 4). გაჩერება ამ ბადეზე ხდება — იქ ვიჯეტები
+        და გადახვევის სურათი პიქსელ-პიქსელ ემთხვევა და გაჩერებისას არაფერი „ხტება“."""
+        dpr = self.devicePixelRatioF()
+        for n in (1, 2, 4, 5, 8, 10, 20):
+            if abs(n * dpr - round(n * dpr)) < 1e-4:
+                return n
+        return 1
+
+    def _snap(self, y):
+        q = self.grid()
+        return float(round(y / q) * q)
+
     # ------------------------------------------------ რეზინა
     def _mx(self):
-        return self.verticalScrollBar().maximum()
+        mx = self.verticalScrollBar().maximum()
+        return mx - mx % self.grid()
 
     def _dim(self):
         return float(max(120, min(260, self.viewport().height() // 3)))
@@ -417,7 +456,7 @@ class ScrollArea(QScrollArea):
                 g = self._rubber(min(0.0, self._unrubber(min(0.0, self.goal)) + px * 0.3))
             elif g > mx:
                 g = mx + self._rubber(max(0.0, self._unrubber(max(0.0, self.goal - mx)) + px * 0.3))
-            self.goal = g
+            self.goal = min(max(self._snap(g), 0.0), float(mx)) if 0 <= g <= mx else g
             self.mode = "wheel"
         else:                                             # თაჩპადი
             if self.mode != "finger":
@@ -430,7 +469,7 @@ class ScrollArea(QScrollArea):
         self._run()
 
     def scroll_to(self, y):
-        self.goal = float(min(max(0.0, y), self._mx()))
+        self.goal = min(max(0.0, self._snap(y)), float(self._mx()))
         self.mode = "wheel"
         self._last_in = time.perf_counter() - 1
         self._run()
@@ -438,7 +477,9 @@ class ScrollArea(QScrollArea):
     def _sb_moved(self, value):
         if not self._own:                                 # ზოლის გადათრევა — პირდაპირ, ანიმაციის გარეშე
             self._stop()
-            self.p = float(value)
+            self.p = min(self._snap(value), float(self._mx()))
+            body = self.widget()
+            body.move(body.x(), -int(self.p))
             SCROLL_T[0] = time.perf_counter()
 
     def _sb_action(self, action):
@@ -459,11 +500,38 @@ class ScrollArea(QScrollArea):
         if not self._timer.isActive():
             self._t = time.perf_counter()
             self._stats = [0, 0.0, 0.0, 0.0]              # კადრები, ჯამი dt, max dt, ჯამი ხატვა
+            self._layer_on()
             self._timer.start(0)
+
+    def _layer_on(self):
+        """შიგთავსი ერთხელ იხატება სურათად — მოძრაობისას მხოლოდ ის გადაადგილდება (მთელრიცხვიან მასშტაბზე არ სჭირდება)."""
+        dpr = self.devicePixelRatioF()
+        if not self.use_layer or self.grid() == 1:
+            return
+        if QApplication.mouseButtons() != Qt.NoButton and not self.verticalScrollBar().underMouse():
+            return                  # შიგთავსში რაღაც გადაითრევა (განყოფილება) — სურათი მას „გააყინავდა“
+        body = self.widget()
+        pm = QPixmap(math.ceil(body.width() * dpr), math.ceil(body.height() * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(QColor(P.bg(self.color)))
+        body.render(pm, QPoint(), QRegion(), QWidget.DrawChildren)
+        if self._layer is None:
+            self._layer = _ScrollLayer(self)
+        self._layer.pm = pm
+        self._layer.off = round(self.p * dpr)
+        self._layer.setGeometry(self.viewport().rect())
+        self._layer.show()
+        self._layer.raise_()
+
+    def _layer_off(self):
+        if self._layer is not None and self._layer.isVisible():
+            self._layer.hide()
+            self._layer.pm = None
 
     def _stop(self):
         self._timer.stop()
         self.mode, self.v = None, 0.0
+        self._layer_off()
 
     def _step(self, dt, now, mx):
         """ფიზიკის ერთი ნაბიჯი. False — მოძრაობა დასრულდა."""
@@ -474,9 +542,9 @@ class ScrollArea(QScrollArea):
             if self.p < 0 or self.p > mx:                 # აშვებისას კიდის მიღმაა — ზამბარა აბრუნებს
                 self.v = 0.0
                 self.mode = m = "back"
-            else:
-                self.mode = None
-                return False
+            else:                                         # ≤2px-ით ბადეზე „ჩაჯდება“
+                self.goal, self.v = min(self._snap(self.p), float(mx)), 0.0
+                self.mode = m = "wheel"
         if m == "wheel":
             if (self.goal < 0 or self.goal > mx) and now - self._last_in > self.WHEEL_HOLD:
                 self.goal = min(max(0.0, self.goal), float(mx))
@@ -510,9 +578,12 @@ class ScrollArea(QScrollArea):
         y = -int(round(self.p))
         if body.y() != y:                                 # კიდის მიღმა (რეზინა) — შიგთავსს თავად ვაადგილებთ
             body.move(body.x(), y)
+        if self._layer is not None and self._layer.isVisible():
+            self._layer.off = round(self.p * self.devicePixelRatioF())
+            self._layer.update()
 
     def _frame(self):
-        synced = _dwm_flush()
+        synced = dwm_flush()
         now = time.perf_counter()
         dt = min(0.05, max(0.001, now - self._t))
         self._t = SCROLL_T[0] = now
@@ -531,6 +602,7 @@ class ScrollArea(QScrollArea):
             self._finished()
 
     def _finished(self):
+        self._layer_off()
         st, self._stats = self._stats, None
         if st and st[0] >= 3:
             n = st[0]
@@ -559,6 +631,8 @@ class ScrollArea(QScrollArea):
     # ------------------------------------------------ ზომა / დამალვა
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        if self._layer is not None and self._layer.isVisible():
+            self._layer_on()                              # ზომა შეიცვალა — სურათი თავიდან
         if self.mode is None:
             self.p = float(self.verticalScrollBar().value())
 

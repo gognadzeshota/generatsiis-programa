@@ -25,7 +25,7 @@ class StageScreen(Surface):
         h = QHBoxLayout(head)
         h.setContentsMargins(14, 8, 18, 8)
         h.setSpacing(0)
-        h.addWidget(Button("⌂  მთავარი", lambda: win.show_screen("home"), bg=P.HEAD_BTN, active=P.HEAD_BTN_H,
+        h.addWidget(Button("მთავარი", lambda: win.show_screen("home"), "home", bg=P.HEAD_BTN, active=P.HEAD_BTN_H,
                            padx=12, pady=6, outside=P.NAVY))
         h.addSpacing(18)
         h.addWidget(IconView(icon, 22, "#FFFFFF", ctx=P.NAVY, badge=color, pad=8))

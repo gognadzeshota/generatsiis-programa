@@ -8,6 +8,16 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 
 import icons as shapes          # ფორმების მონაცემები — საერთო Tk ვერსიასთან
 
+# მხოლოდ Qt ინტერფეისის ხატულები (icons.py საერთოა Tk ვერსიასთან — მას არ ვცვლით)
+OWN = {
+    # „მთავარი“ — სახლი: სახურავი, კედლები, კარი; იმავე ბადეზე და სისქით, როგორც დანარჩენი
+    "home": [
+        ("path", [(3, 11), (12, 3.6), (21, 11)], [0, 1.8, 0], False),
+        ("path", [(5.5, 9.6), (5.5, 20.2), (18.5, 20.2), (18.5, 9.6)], [0, 2.2, 2.2, 0], False),
+        ("path", [(9.8, 20.2), (9.8, 14.4), (14.2, 14.4), (14.2, 20.2)], [0, 1.2, 1.2, 0], False),
+    ],
+}
+
 _paths = {}
 
 
@@ -32,7 +42,7 @@ def draw(painter, name, x, y, size, color, stroke=shapes.STROKE):
     painter.scale(size / 24.0, size / 24.0)
     col = QColor(color)
     pen = QPen(col, stroke, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-    for i, el in enumerate(shapes.SHAPES[name]):
+    for i, el in enumerate(OWN.get(name) or shapes.SHAPES[name]):
         if el[0] == "fill":
             (cx, cy), r = el[1], el[2]
             painter.setPen(Qt.NoPen)

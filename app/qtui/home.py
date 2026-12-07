@@ -4,9 +4,9 @@ import datetime as _dt
 import math
 import time
 
-from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 
 import reminders
 import userdata as ud
@@ -15,7 +15,7 @@ from . import icons
 from . import palette as P
 from .stages import HOME_SECTIONS
 from .tiles import GhostTile, HomeTile
-from .widgets import (Button, Card, IconView, Label, Line, Pill, ScrollArea, Surface, elide, font,
+from .widgets import (Button, Card, IconView, Label, Line, Pill, ScrollArea, Surface, dwm_flush, elide, font,
                       paint_card, rrect)
 
 WEEKDAYS = ("ორშაბათი", "სამშაბათი", "ოთხშაბათი", "ხუთშაბათი", "პარასკევი", "შაბათი", "კვირა")
@@ -257,10 +257,11 @@ class Board(QWidget):
         saved = [t for t in (self.settings.get("home_order") or []) if t in self.secs]
         self.order = saved + [t for t, _ in HOME_SECTIONS if t not in saved]
         self.y, self.tw, self.drag = {}, {}, None
+        self._last_tick = 0.0
         self.show_overview = True
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.PreciseTimer)
-        self.timer.setInterval(15)
+        self.timer.setSingleShot(True)
         self.timer.timeout.connect(self._tick)
         self.relayout()
 
@@ -317,7 +318,9 @@ class Board(QWidget):
             if t == HOME_SECTIONS[0][0]:
                 self.overview.raise_()
         d["py"] = gy - self.mapToGlobal(self.rect().topLeft()).y() - self.PAD
-        self.timer.start()
+        # მხოლოდ გაჩერებული ტაიმერი ირთვება: ყოველ მოძრაობაზე start() ათვლას თავიდან იწყებდა და სანამ მაუსი
+        # მოძრაობდა (მოვლენა ~8 მწმ-ში), კადრი საერთოდ არ სრულდებოდა — განყოფილებები მხოლოდ პაუზაზე ინაცვლებდა
+        self._kick()
 
     def _targets(self):
         """გადათრეული — მაუსთან; სხვები — უწყვეტად, მისი მდებარეობის პროპორციულად."""
@@ -338,8 +341,14 @@ class Board(QWidget):
             base += ho + g
         return out
 
+    def _kick(self):
+        if not self.timer.isActive():
+            self.timer.start(0)
+
     def _tick(self):
+        synced = dwm_flush()                 # კადრი ეკრანის განახლებას ემთხვევა (როგორც გადახვევისას)
         now = time.perf_counter()
+        gap, self._last_tick = now - self._last_tick, now
         d = self.drag
         busy = False
         if d and d.get("on"):
@@ -358,8 +367,11 @@ class Board(QWidget):
             self.put(t, y0 + (y1 - y0) * (1 - (1 - k) ** 3))
             if k >= 1:
                 self.tw.pop(t, None)
-        if not busy and not self.tw:
-            self.timer.stop()
+        QApplication.sendPostedEvents(self.window(), QEvent.UpdateRequest)     # დახატვა ახლავე
+        if busy or self.tw:
+            # dwm_flush თავად ელოდება ეკრანს; დამატებითი პაუზა მხოლოდ მაშინ, თუ ის არ ელოდა (ცარიელი ბრუნვა არ იყოს).
+            # ადრე ხანგრძლივი დახატვის შემდეგ 12 მწმ ემატებოდა და კადრი ორ განახლებას იკავებდა
+            self.timer.start(0 if synced and gap > 0.006 else 12)
 
     def release(self):
         d, self.drag = self.drag, None
@@ -373,7 +385,7 @@ class Board(QWidget):
         slots, _ = self.slots(self.order)
         for x, (y, _h) in slots.items():
             self.tw[x] = (self.y.get(x, y), y, time.perf_counter(), 230)
-        self.timer.start()
+        self._kick()
         if self.settings.get("home_order") != self.order:
             self.settings["home_order"] = list(self.order)
             ud.save_settings(self.settings)
