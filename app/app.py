@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """გენერაცია — გამშვები.
 
-ინტერფეისი Qt-ზეა (qtui/). თუ PySide6 ვერ ჩაიტვირთა — ეშვება ძველი Tk ინტერფეისი (app_tk.py), ერთი
-გაფრთხილებით. ეს ფაილი ყოველთვის „app.py“ რჩება: დესკტოპის ხატულა, ინსტალერი, განახლება და ფონური
+ინტერფეისი Qt-ზეა (qtui/). თუ PySide6 ვერ ჩაიტვირთა ახლახან განახლებულ კომპიუტერზე — ბრუნდება წინა
+ვერსია. ეს ფაილი ყოველთვის „app.py“ რჩება: დესკტოპის ხატულა, ინსტალერი, განახლება და ფონური
 შემოწმება მას უშვებს, განახლება კი ვერსიას აქედან კითხულობს."""
 import json
 import os
@@ -13,7 +13,7 @@ sys.path.insert(0, APP_DIR)
 
 import userdata as ud  # noqa: E402
 
-VERSION = "60"
+VERSION = "61"
 
 
 def test_copy():
@@ -46,22 +46,23 @@ if __name__ == "__main__":
         pass
 
 
-def _tk_fallback(reason):
-    """PySide6 ვერ ჩაიტვირთა — ძველი ინტერფეისი. გაფრთხილება ერთხელ თითო ვერსიაზე."""
+def _qt_failed(error):
+    """PySide6 ვერ ჩაიტვირთა. ახლახან განახლებულ კომპიუტერზე ძველი ვერსია ბრუნდება (მუშაობა არ უნდა
+    შეჩერდეს); სხვა შემთხვევაში — გასაგები შეტყობინება, რომ პროგრამა „უხმოდ“ არ გაითიშოს."""
     try:
-        s = ud.load_settings()
-        if s.get("qt_fail_v") != VERSION:
-            s["qt_fail_v"] = VERSION
-            ud.save_settings(s)
-            if ud.IS_WIN:
-                import ctypes
-                ctypes.windll.user32.MessageBoxW(
-                    None, "ახალი ინტერფეისი ვერ ჩაიტვირთა — პროგრამა ძველი ინტერფეისით გაიხსნება.\n\n"
-                    + reason[:300], "გენერაცია", 0x30)
+        import updater
+        updater._log(f"ინტერფეისი ვერ ჩაიტვირთა: {type(error).__name__}: {error}")
+        if not test_copy() and updater.rollback_if_failed():
+            updater.relaunch()
+            return
     except Exception:
         pass
-    import app_tk
-    app_tk.main()
+    if ud.IS_WIN:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            None, "პროგრამის ინტერფეისი ვერ ჩაიტვირთა. გადატვირთეთ კომპიუტერი; თუ განმეორდა, საჭიროა "
+            "Windows 10 (1809 ან ახალი) და 64-ბიტიანი Python.\n\n" + f"{type(error).__name__}: {error}"[:300],
+            "გენერაცია", 0x10)
 
 
 def main():
@@ -74,8 +75,16 @@ def main():
     try:
         import PySide6.QtWidgets  # noqa: F401
     except Exception as e:
-        _tk_fallback(f"{type(e).__name__}: {e}")
+        _qt_failed(e)
         return
+    if not test_copy():
+        try:
+            import updater
+            if updater.boot_guard():      # წინა გაშვება ფანჯრის გამოჩენამდე „უხმოდ“ გაითიშა
+                updater.relaunch()
+                return
+        except Exception:
+            pass
     for fn in (lambda: ud.cleanup_edited(min_age=86400), ud.prune_backups):
         try:
             fn()

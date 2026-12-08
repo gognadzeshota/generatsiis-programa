@@ -58,7 +58,7 @@ _mutex = None
 def hold_mutex():
     """პროგრამა გაშვებისას ქმნის — ფონური სკრიპტი ამით იგებს, რომ პროგრამა ღიაა (გათიშვისას თავისით ქრება)."""
     global _mutex
-    if not ud.IS_WIN:
+    if not ud.IS_WIN or _mutex:        # მეორე ჰენდლი release_mutex-ის შემდეგაც „ღიად“ ტოვებდა პროგრამას
         return
     try:
         import ctypes

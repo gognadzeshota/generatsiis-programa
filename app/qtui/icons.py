@@ -6,9 +6,9 @@ Tk-ში ხატულა PIL-ით დიდად იხატებოდ
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 
-import icons as shapes          # ფორმების მონაცემები — საერთო Tk ვერსიასთან
+import icons as shapes          # ფორმების მონაცემები
 
-# მხოლოდ Qt ინტერფეისის ხატულები (icons.py საერთოა Tk ვერსიასთან — მას არ ვცვლით)
+# მოგვიანებით დამატებული ხატულები
 OWN = {
     # „მთავარი“ — სახლი: სახურავი, კედლები, კარი; იმავე ბადეზე და სისქით, როგორც დანარჩენი
     "home": [

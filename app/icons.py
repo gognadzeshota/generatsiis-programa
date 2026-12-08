@@ -3,14 +3,10 @@
 
 ადრე ფილებზე ემოჯი (✉ 📄 📝 🏛 👤) იყო: Windows-ზე თითოეულს თავისი შრიფტი და ზომა აქვს, ამიტომ
 ერთი ფილის ხატულა დიდი ჩანდა, მეორისა — პატარა, ხაზების სისქეც განსხვავებული იყო. აქ ყველა ხატულა
-ერთ 24×24 ბადეზეა დახატული, ერთი და იმავე ხაზის სისქით (2 ერთეული), მომრგვალებული წვეროებით და
-ბოლოებით; PIL-ით იხატება 8-ჯერ დიდად და მცირდება (გლუვი კიდეები), ფონი გამჭვირვალეა (PNG). ყველა კუთხე და ხაზის ბოლო მომრგვალებულია."""
-import base64
-import io
+ერთ 24×24 ბადეზეა აღწერილი, ერთი და იმავე ხაზის სისქით (2 ერთეული), მომრგვალებული წვეროებით და
+ბოლოებით. აქ მხოლოდ ფორმების მონაცემებია — ხატავს qtui/icons.py (ვექტორულად)."""
 import math
-import tkinter as tk
 
-SS = 8                      # სუპერსემპლინგი
 STROKE = 2.0                # ხაზის სისქე 24-ერთეულიან ბადეზე (ყველა ხატულაზე ერთნაირი)
 
 # ძველი ემოჯი → ხატულის სახელი (STAGES-ში ემოჯი რჩება ტექსტური ალტერნატივისთვის)
@@ -236,60 +232,9 @@ SHAPES = {
     "grip": [("fill", (x, y), 1.55) for x in (9, 15) for y in (6, 12, 18)],
 }
 
-# ტექსტური სიმბოლო → ხატულა (app.py ამით ცვლის ✔ ✕ ✖ … წარწერების დასაწყისში)
+# ტექსტური სიმბოლო → ხატულა (✔ ✕ ✖ … წარწერების დასაწყისში)
 GLYPHS = {"✔": "check", "✓": "check", "✕": "x", "×": "x", "✖": "x_circle", "⚠": "warn", "✎": "edit",
           "⏳": "clock", "•": "dot", "○": "ring"}
 
 
-def _render(name, size, color, stroke):
-    from PIL import Image, ImageDraw
-    n = size * SS
-    k = n / 24.0
-    pic = Image.new("RGBA", (n, n), (0, 0, 0, 0))
-    d = ImageDraw.Draw(pic)
-    w = max(1, int(round(stroke * k)))
-    cap = w / 2.0
-
-    def dot(x, y):
-        d.ellipse([x - cap, y - cap, x + cap, y + cap], fill=color)
-
-    for el in SHAPES[name]:
-        if el[0] == "fill":                   # სავსე წრე (წერტილი, „!“-ის ქვედა ნაწილი)
-            (cx, cy), r = el[1], el[2]
-            d.ellipse([(cx - r) * k, (cy - r) * k, (cx + r) * k, (cy + r) * k], fill=color)
-            continue
-        if el[0] == "circle":
-            (cx, cy), r = el[1], el[2]
-            cx, cy, r = cx * k, cy * k, r * k
-            d.ellipse([cx - r - cap, cy - r - cap, cx + r + cap, cy + r + cap], fill=color)
-            d.ellipse([cx - r + cap, cy - r + cap, cx + r - cap, cy + r - cap], fill=(0, 0, 0, 0))
-            continue
-        _, pts, r, closed = el
-        path = [(x * k, y * k) for x, y in _rounded(pts, r, closed)]
-        d.line(path, fill=color, width=w, joint="curve")
-        for x, y in path:                     # მომრგვალებული ბოლოები/შეერთებები (PIL-ის ხაზს ბრტყელი ბოლო აქვს)
-            dot(x, y)
-    return pic.resize((size, size), Image.LANCZOS)
-
-
 SHAPES["rot_cw"] = [(el[0], [(24 - x, y) for x, y in el[1]]) + tuple(el[2:]) for el in SHAPES["rot_ccw"]]
-
-_cache = {}
-
-
-def icon(master, name, size, color, stroke=STROKE, ctx=None):
-    """Tk-ს სურათი (გამჭვირვალე ფონით). name — SHAPES-ის გასაღები ან ძველი ემოჯი.
-    ctx — ფონის ფერი, რომელზეც ხატულა დგას (ღამის რეჟიმში ფერი მის მიხედვით ითარგმნება)."""
-    name = EMOJI.get(name, name)
-    key = (name, size, color.upper(), stroke, (ctx or "").upper())
-    im = _cache.get(key)
-    if im is None:
-        import theme
-        if ctx:
-            # ფონი ცნობილია: ფონის ფერის ხატულა (დამალული) დამალულივე რჩება, მუქი ღია ფონზე — ნათდება
-            im = theme.photo(master, lambda: _render(name, size, theme.fg(color, ctx), stroke))
-        else:
-            # theme: ღამის რეჟიმში მუქი ხატულა ნათდება (ღია/თეთრი — ფერად ღილაკზეა და რჩება)
-            im = theme.photo(master, lambda: _render(name, size, theme.icon_color(color), stroke))
-        _cache[key] = im
-    return im

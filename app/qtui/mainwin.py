@@ -287,6 +287,7 @@ class MainWindow(QWidget):
             return
         try:
             import updater
+            QTimer.singleShot(0, updater.booted)          # ფანჯარა გამოჩნდა და ციკლი მუშაობს
             QTimer.singleShot(4000, updater.mark_ok)
 
             def ready(v):
