@@ -161,6 +161,7 @@ class LexAddDialog(ModernWindow):
                 col.addWidget(Label(caption, P.MUTED, pt=9))
                 e = LineField(20)
                 e.set_value(value)
+                e.history.reset()
                 e.textChanged.connect(lambda _t: self._refresh())
                 e.returnPressed.connect(self.submit)
                 col.addWidget(e)

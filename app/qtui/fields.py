@@ -4,9 +4,10 @@
 ფერები (სტატუსის ფონი) დღისაა — დახატვისას palette თარგმნის, ამიტომ რეჟიმის გადართვას დამატებითი კოდი არ სჭირდება.
 Ctrl+C/V/X/A/Z/Y ქართულ განლაგებაზეც მუშაობს (კლავიში ფიზიკური კოდით ამოიცნობა)."""
 import sys
+import time
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPalette, QPen, QTextOption
+from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPalette, QPen, QTextCursor, QTextOption
 from PySide6.QtWidgets import (QAbstractButton, QFrame, QLineEdit, QPlainTextEdit,
                                QSizePolicy, QWidget)
 
@@ -42,6 +43,54 @@ def ctrl_action(e):
     if act == "undo" and mods & Qt.ShiftModifier:
         act = "redo"
     return act
+
+
+class History:
+    """ველის ცვლილებების ისტორია: Ctrl+Z — უკან, Ctrl+Y — წინ. სწრაფად აკრეფილი ასოები ერთ ნაბიჯად ერთიანდება.
+    Qt-ის საკუთარი ისტორია არ გამოდგება: პროგრამულ ჩაწერაზე (ამოცნობა, ჩამოსაშლელი) ის იშლება."""
+
+    def __init__(self, get, put):
+        self.get, self.put, self.applying = get, put, False
+        self.reset()
+
+    def reset(self):
+        self.states, self.i, self.t = [self.get()], 0, 0.0
+
+    def record(self, *_):
+        if self.applying:
+            return
+        val = self.get()
+        if val == self.states[self.i]:
+            return
+        now = time.monotonic()
+        del self.states[self.i + 1:]
+        if now - self.t < 0.8 and self.i > 0 and abs(len(val) - len(self.states[self.i])) <= 1:
+            self.states[self.i] = val          # იგივე „სიტყვის“ აკრეფა
+        else:
+            self.states.append(val)
+            self.i += 1
+        self.t = now
+
+    def step(self, d):
+        """True — ტექსტი შეიცვალა."""
+        j = self.i + d
+        if not 0 <= j < len(self.states):
+            return False
+        self.i, self.t = j, 0.0
+        self.applying = True
+        try:
+            self.put(self.states[j])
+        finally:
+            self.applying = False
+        return True
+
+
+def reset_history(root):
+    """ახალი ქეისი / დაბრუნება: ძველი ქეისის მნიშვნელობები Ctrl+Z-ით აღარ უნდა ამოტივტივდეს."""
+    for w in root.findChildren(QWidget):
+        h = getattr(w, "history", None)
+        if isinstance(h, History):
+            h.reset()
 
 
 def _has_files(mime):
@@ -104,12 +153,14 @@ def edit_menu(w, global_pos):
     """მარჯვენა ღილაკის მენიუ პროგრამის სტილში."""
     win = w.window()
     menu = PopMenu(win)
-    for label, act in (("ამოჭრა", "cut"), ("კოპირება", "copy"), ("ჩასმა", "paste"), (None, None),
-                       ("ყველას მონიშვნა", "all"), (None, None), ("დაბრუნება", "undo"), ("გამეორება", "redo")):
+    for label, act, key in (("ამოჭრა", "cut", "Ctrl+X"), ("კოპირება", "copy", "Ctrl+C"),
+                            ("ჩასმა", "paste", "Ctrl+V"), (None, None, None),
+                            ("ყველას მონიშვნა", "all", "Ctrl+A"), (None, None, None),
+                            ("დაბრუნება", "undo", "Ctrl+Z"), ("გამეორება", "redo", "Ctrl+Y")):
         if label is None:
             menu.add_separator()
         else:
-            menu.add_command(label, lambda a=act: (w.setFocus(), w.do(a)))
+            menu.add_command(label, lambda a=act: (w.setFocus(), w.do(a)), shortcut=key)
     menu.popup_under(win.mapFromGlobal(global_pos))        # წერტილი — ModernWindow ორივეს იღებს
 
 
@@ -135,7 +186,12 @@ class LineField(QLineEdit):
         else:
             self.setFixedWidth(self._w)
         self.textEdited.connect(lambda _t: self.edited.emit())
+        self.history = History(self.text, self._put_history)
+        self.textChanged.connect(self.history.record)
         self.retheme()
+
+    def _put_history(self, text):
+        self.setText(text)                      # კურსორი ბოლოშია
 
     def retheme(self):
         _transparent_base(self, P.fg(P.TEXT, P.CARD))
@@ -153,9 +209,13 @@ class LineField(QLineEdit):
         self.setCursorPosition(0)              # გრძელი ტექსტი თავიდან ჩანს
 
     def do(self, act):
-        {"copy": self.copy, "paste": self.paste, "cut": self.cut, "all": self.selectAll, "undo": self.undo,
-         "redo": self.redo}[act]()
-        if act in ("paste", "cut", "undo", "redo") and not self.isReadOnly():
+        before = self.text()
+        if act in ("undo", "redo"):
+            if not self.isReadOnly():
+                self.history.step(-1 if act == "undo" else 1)
+        else:
+            {"copy": self.copy, "paste": self.paste, "cut": self.cut, "all": self.selectAll}[act]()
+        if self.text() != before:               # ცარიელმა Ctrl+Z-მა ველი „ხელით“ შეცვლილად არ უნდა მონიშნოს
             self.edited.emit()
 
     def keyPressEvent(self, e):
@@ -199,7 +259,14 @@ class TextArea(QPlainTextEdit):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setViewportMargins(4, 2, 4, 2)
         self.setFixedHeight(QFontMetrics(self.font()).lineSpacing() * lines + 16)
+        self.setUndoRedoEnabled(False)
+        self.history = History(self.toPlainText, self._put_history)
+        self.textChanged.connect(self.history.record)
         self.retheme()
+
+    def _put_history(self, text):
+        self.setPlainText(text)
+        self.moveCursor(QTextCursor.End)
 
     def retheme(self):
         _transparent_base(self, P.fg(P.TEXT, P.CARD))
@@ -213,8 +280,11 @@ class TextArea(QPlainTextEdit):
         self.viewport().update()
 
     def do(self, act):
-        {"copy": self.copy, "paste": self.paste, "cut": self.cut, "all": self.selectAll, "undo": self.undo,
-         "redo": self.redo}[act]()
+        if act in ("undo", "redo"):
+            if not self.isReadOnly():
+                self.history.step(-1 if act == "undo" else 1)
+            return
+        {"copy": self.copy, "paste": self.paste, "cut": self.cut, "all": self.selectAll}[act]()
 
     def keyPressEvent(self, e):
         act = ctrl_action(e)

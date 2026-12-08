@@ -134,6 +134,7 @@ class RemRow(QWidget):
         h.addSpacing(4)
         self.ent = _NameField()
         self.ent.set_value(item.get("name", ""))
+        self.ent.history.reset()
         self.ent.editingFinished.connect(self.save_name)
         self.ent.returnPressed.connect(self.ent.clearFocus)
         h.addWidget(self.ent, 1)

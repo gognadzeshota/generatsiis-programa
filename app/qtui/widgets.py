@@ -34,12 +34,16 @@ def font(pt=10, bold=False):
     return f
 
 
-def retheme_tree(root):
-    for w in [root] + root.findChildren(QWidget):
+def retheme_tree(root, skip=()):
+    """skip — ქვე-ხეები, რომლებსაც ახლა არ ვეხებით."""
+    todo = [root]
+    while todo:
+        w = todo.pop()
         fn = getattr(w, "retheme", None)
         if fn is not None:
             fn()
         w.update()
+        todo += [c for c in reversed(w.children()) if c.isWidgetType() and c not in skip]
 
 
 def rrect(r, radius):

@@ -9,6 +9,7 @@ docflow-ის „დოკუმენტებში“ ამ განცხ
   • Chrome ეკრანზეა → მის ეკრანს არ ვეხებით: შეტყობინება „მოვამზადო?“.
 „დაფიქსირება“ — ორივე წრეზე მხოლოდ მომხმარებელი. გამორთვა: settings.json-ში "docflow_round2": false."""
 import os
+import sys
 import threading
 import time
 import traceback
@@ -49,7 +50,8 @@ class Round2:
         # საცდელი ასლი თავისით არ ამოწმებს: პარამეტრები ძირითად პროგრამასთან საერთოა და ორივე ერთად
         # დაიწყებდა მეორე წრეს („ახლავე შემოწმება“ მუშაობს)
         if ud.IS_WIN and not win.test_copy:
-            self.timer.start(15000)
+            # „--signed“ — პროგრამა ფონურმა შემოწმებამ გახსნა (ხელი მოეწერა): მაშინვე ვამოწმებთ
+            self.timer.start(3000 if "--signed" in sys.argv else 15000)
 
     def enabled(self):
         return self.win.settings.get("docflow_round2", True) is not False

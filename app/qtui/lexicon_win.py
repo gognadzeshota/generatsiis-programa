@@ -92,10 +92,16 @@ class _EntryRow(QWidget):
 
 class LexiconDialog(ModernWindow):
     UNDO_SEC = 10
+    FIRST_ROWS = 16        # რამდენი სტრიქონი იგება გახსნისას (ხილულ არეს ავსებს)
+    CHUNK_ROWS = 12        # დანარჩენი — ნაწილ-ნაწილ, რომ ფანჯარა მაშინვე გაიხსნას
 
     def __init__(self, win, word=None, gen=None):
         super().__init__(win, "ბრუნვების ლექსიკონი", "lexicon", P.BLUE, width=WIDTH)
         self.rows = []
+        self._pending = []
+        self._more_timer = QTimer(self)
+        self._more_timer.setInterval(15)
+        self._more_timer.timeout.connect(self._build_more)
         self._editing = None
         self._gen_auto = True
         self._setting_gen = False
@@ -188,17 +194,18 @@ class LexiconDialog(ModernWindow):
             self.list.removeWidget(r)
             r.deleteLater()
         self.rows = []
-        for w, g, lc in lexicon.items3():
-            r = _EntryRow(self, w, g, lc)
-            r.set_selected(w == self._editing)
-            self.list.insertWidget(self.list.count() - 1, r)
-            self.rows.append(r)
-        self._filter(reset=False)
+        self._more_timer.stop()
+        self._pending = list(lexicon.items3())
+        total = len(self._pending)
+        # შესწორება/წაშლის შემდეგ სია ერთიანად იგება — გადახვევის ადგილი და ახალი სტრიქონი საჭიროა
+        self._add_rows(total if flash or keep else self.FIRST_ROWS)
+        if self._pending:
+            self._more_timer.start()
         try:
             extra = f"  ·  + ქუჩების ცნობარი: {quchebi.count()}"
         except Exception:
             extra = ""
-        self.count.setText(f"{len(self.rows)} ჩანაწერი" + extra)
+        self.count.setText(f"{total} ჩანაწერი" + extra)
 
         def after():
             if self.closing:
@@ -212,6 +219,22 @@ class LexiconDialog(ModernWindow):
                         self.sa.scroll_to(r.y() - self.sa.viewport().height() // 2)
                     r.flash()
         QTimer.singleShot(30, after)
+
+    def _add_rows(self, n):
+        part, self._pending = self._pending[:n], self._pending[n:]
+        q = self.q.text().strip()
+        for w, g, lc in part:
+            r = _EntryRow(self, w, g, lc)
+            r.set_selected(w == self._editing)
+            self.list.insertWidget(self.list.count() - 1, r)
+            r.setVisible(r.matches(q))
+            self.rows.append(r)
+
+    def _build_more(self):
+        if not self.closing:
+            self._add_rows(self.CHUNK_ROWS)
+        if self.closing or not self._pending:
+            self._more_timer.stop()
 
     def _filter(self, reset=True):
         q = self.q.text().strip()

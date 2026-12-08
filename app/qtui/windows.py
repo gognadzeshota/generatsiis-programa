@@ -369,7 +369,7 @@ def ask_yes_no(win, title, message):
 
 # ---------------------------------------------------------------- მენიუ
 class _MenuRow(QWidget):
-    def __init__(self, text, icon, color, has_icon, fire, parent=None):
+    def __init__(self, text, icon, color, has_icon, fire, parent=None, shortcut=None):
         super().__init__(parent)
         self.fire = fire
         self.hover = self.down = False
@@ -384,6 +384,9 @@ class _MenuRow(QWidget):
                 h.addSpacing(16)
             h.addWidget(iv)
         h.addWidget(Label(text), 1)
+        if shortcut:
+            h.addSpacing(18)
+            h.addWidget(Label(shortcut, P.MUTED, pt=9))
 
     def enterEvent(self, e):
         self.hover = True
@@ -419,8 +422,8 @@ class PopMenu:
         self.items = []
         self.box = None
 
-    def add_command(self, label, command, icon=None, color=None):
-        self.items.append((label, command, icon, color))
+    def add_command(self, label, command, icon=None, color=None, shortcut=None):
+        self.items.append((label, command, icon, color, shortcut))
 
     def add_separator(self):
         self.items.append(None)
@@ -438,12 +441,12 @@ class PopMenu:
                 m.body_layout.addWidget(Line())
                 m.body_layout.addSpacing(4)
                 continue
-            label, cmd, icon, color = it
+            label, cmd, icon, color, shortcut = it
 
             def fire(cmd=cmd):
                 m.close_window()
                 QTimer.singleShot(20, cmd)
-            m.body_layout.addWidget(_MenuRow(label, icon, color, has_icon, fire))
+            m.body_layout.addWidget(_MenuRow(label, icon, color, has_icon, fire, shortcut=shortcut))
         m.show_window()
 
 

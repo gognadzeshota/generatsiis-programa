@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
 
 from . import palette as P
 from .extras import UndoRing
-from .fields import ComboField
+from .fields import ComboField, reset_history
 from .screens import StageScreen
 from .widgets import Button, Card, Label, rrect
 from .work import log_error
@@ -139,6 +139,7 @@ class CaseScreen(StageScreen):
             def finish():
                 try:
                     then()
+                    reset_history(self)
                 except Exception:
                     log_error(traceback.format_exc())
                 finally:
@@ -174,6 +175,7 @@ class CaseScreen(StageScreen):
         def restore():
             self._end_undo()
             self._restore_case(snap)
+            reset_history(self)
         ring = UndoRing(self.head, self.nc_btn, self.UNDO_SEC, restore, self._end_undo, tip="ქეისის დაბრუნება")
         self.ring = ring
         self.nc_btn.setEnabled(False)

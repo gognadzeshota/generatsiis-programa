@@ -14,6 +14,7 @@ import userdata as ud
 from . import palette as P
 from . import winutil, work
 from .docs import ProgressHub
+from .findbar import FindBar
 from .holidays import HolidaysDialog
 from .home import HomeScreen
 from .letter import LetterScreen
@@ -102,6 +103,8 @@ class MainWindow(QWidget):
             self.screens[key] = SCREEN_CLASSES[key](self, key)
         for s in self.screens.values():
             self.stack.addWidget(s)
+        self._stale = []                    # ეკრანები, რომლებიც რეჟიმის გადართვის შემდეგ ჯერ არ გადაღებილა
+        self.findbar = FindBar(self)
         self.round2 = Round2(self)
         self.screens["send"].r2_show()
         self.home.refresh_reminders()
@@ -132,21 +135,37 @@ class MainWindow(QWidget):
                       "ეს ეკრანი მომდევნო განახლებაში დაემატება.\n\n"
                       "ამჟამად მზადაა „ბრძანება — მხარის ჩანაცვლების თაობაზე“.")
             return
+        self.findbar.close_bar()
+        self._retheme_screen(self.screens[key])
         self.stack.setCurrentWidget(self.screens[key])
 
     def toggle_theme(self):
         mode = "light" if P.is_dark() else "dark"
         self.settings["theme"] = mode
         ud.save_settings(self.settings)
-        # ყველა ფერი ერთად იცვლება და ფანჯარა ერთ კადრში იხატება
+        # ხილული ნაწილი ერთად იცვლება და ფანჯარა ერთ კადრში იხატება; დამალული ეკრანები — შემდეგ, სათითაოდ
+        # (ყველა ერთად შევსებულ ქეისზე 100 მწმ-ს სცდებოდა)
+        current = self.stack.currentWidget()
+        self._stale = [s for s in self.screens.values() if s is not current]
         self.setUpdatesEnabled(False)
         try:
             P.set_mode(mode)
             self.home.theme_changed()
-            retheme_tree(self)
+            retheme_tree(self, skip=self._stale)
         finally:
             self.setUpdatesEnabled(True)
         title_bar(self)
+        QTimer.singleShot(120, self._retheme_next)
+
+    def _retheme_screen(self, screen):
+        if screen in self._stale:
+            self._stale.remove(screen)
+            retheme_tree(screen)
+
+    def _retheme_next(self):
+        if self._stale:
+            self._retheme_screen(self._stale[0])
+            QTimer.singleShot(40, self._retheme_next)
 
     def lexicon_changed(self):
         """ლექსიკონი შეიცვალა — პირების ცოცხალი გადახედვა მაშინვე ახლდება (მისამართი — შემდეგ დამუშავებაზე)."""

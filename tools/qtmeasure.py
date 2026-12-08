@@ -232,7 +232,9 @@ try:
 
     def case_step(i):
         steps = [("case-home", lambda: w.show_screen("home")), ("case-order", lambda: w.show_screen("order")),
-                 ("theme-order0", w.toggle_theme), ("theme-order1", w.toggle_theme)]
+                 ("theme-order0", w.toggle_theme), ("theme-order1", w.toggle_theme),
+                 ("s5-find", lambda: (w.findbar.open_bar(), w.findbar.entry.set_value("01."), w.findbar.search())),
+                 ("s5-find-next", lambda: w.findbar.step(1)), ("s5-find-close", w.findbar.close_bar)]
         if i < len(steps):
             timed(*steps[i])
             QTimer.singleShot(900, lambda: case_step(i + 1))

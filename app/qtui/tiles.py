@@ -4,7 +4,7 @@
 თითო ფილა ერთი ვიჯეტია საკუთარი დახატვით (Tk-ში ~10 ცალკე ფანჯარა იყო). ჩრდილის გარეშე."""
 import math
 
-from PySide6.QtCore import QEasingCurve, QRect, QRectF, Qt, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QPointF, QRect, QRectF, Qt, QVariantAnimation
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
@@ -92,6 +92,16 @@ class LiftTile(QWidget):
     def outer_rect(self):
         return QRectF(2, self.lift - self.up, self.w_ + 2, self.h_ + 2)
 
+    def content_origin(self):
+        """შიგთავსის (0, 0) ვიჯეტის კოორდინატებში — ფილის აწევის გათვალისწინებით."""
+        r = self.outer_rect()
+        return QPointF(r.x() + 1, r.y() + 1)
+
+    def text_blocks(self):
+        """ფილაზე დახატული ტექსტები: [(ტექსტი, არე შიგთავსში, შრიფტი, flags)] — დახატვა და Ctrl+F ერთსა და
+        იმავეს კითხულობს."""
+        return []
+
     def paintEvent(self, e):
         p = QPainter(self)
         r = self.outer_rect()
@@ -154,38 +164,48 @@ class HomeTile(LiftTile):
                 return text
         return ""
 
-    def paint_content(self, p, w, h):
-        col = self.color
-        p.fillRect(QRectF(-1, -1, w + 2, 8), QColor(P.bg(col)))
-        y = 7 + 18
-        icons.draw(p, self.icon, (w - 46) / 2, y, 46, P.fg(col, P.CARD))
-        y += 46 + 6
-        f = font(17, True)
-        th = QFontMetrics(f).height()
-        p.setFont(f)
-        p.setPen(QColor(P.fg(col, P.CARD)))
-        p.drawText(QRectF(0, y, w, th), Qt.AlignCenter, self.title)
-        y += th + 10
-        small = font(9)
-        fm = QFontMetrics(small)
+    def _rows(self):
         rows = [("topic", "თემატიკა", self.topic)]
         if self.addressee:
             rows.append((self.addressee[0], "ადრესატი", self.addressee[1]))
-        tips = []
-        for j, (ic, tip, val) in enumerate(rows):
+        return rows
+
+    def text_blocks(self):
+        w = self.w_
+        y = 7 + 18 + 46 + 6                              # ზოლი, ხატულა
+        f = font(17, True)
+        th = QFontMetrics(f).height()
+        out = [(self.title, QRectF(0, y, w, th), f, Qt.AlignCenter)]
+        y += th + 10
+        small = font(9)
+        fm = QFontMetrics(small)
+        tw = w - 40 - 26
+        for j, (_ic, _tip, val) in enumerate(self._rows()):
             if j:
-                y += 7
-                p.fillRect(QRectF(20, y, w - 40, 1), QColor(P.bg(P.BORDER)))
-                y += 8
+                y += 15                                  # გამყოფი ხაზი
             y += 3
-            icons.draw(p, ic, 20, y + 1, 18, P.fg(col, P.CARD))
-            tips.append((QRect(23, int(self.lift + y + 1), 18, 20), tip))
-            tw = w - 40 - 26
             br = fm.boundingRect(0, 0, tw, 400, Qt.TextWordWrap, val)
-            p.setFont(small)
-            p.setPen(QColor(P.fg(P.MUTED, P.CARD)))
-            p.drawText(QRectF(46, y, tw, br.height()), Qt.TextWordWrap | Qt.AlignLeft | Qt.AlignTop, val)
+            out.append((val, QRectF(46, y, tw, br.height()), small, Qt.TextWordWrap | Qt.AlignLeft | Qt.AlignTop))
             y += max(20, br.height())
+        return out
+
+    def paint_content(self, p, w, h):
+        col = self.color
+        p.fillRect(QRectF(-1, -1, w + 2, 8), QColor(P.bg(col)))
+        icons.draw(p, self.icon, (w - 46) / 2, 7 + 18, 46, P.fg(col, P.CARD))
+        title, *values = self.text_blocks()
+        p.setFont(title[2])
+        p.setPen(QColor(P.fg(col, P.CARD)))
+        p.drawText(title[1], title[3], title[0])
+        tips = []
+        for j, ((ic, tip, _val), (val, r, f, flags)) in enumerate(zip(self._rows(), values)):
+            if j:
+                p.fillRect(QRectF(20, r.y() - 11, w - 40, 1), QColor(P.bg(P.BORDER)))
+            icons.draw(p, ic, 20, r.y() + 1, 18, P.fg(col, P.CARD))
+            tips.append((QRect(23, int(self.lift + r.y() + 1), 18, 20), tip))
+            p.setFont(f)
+            p.setPen(QColor(P.fg(P.MUTED, P.CARD)))
+            p.drawText(r, flags, val)
         self._tips = tips
 
 
@@ -205,15 +225,20 @@ class NavTile(LiftTile):
         p.fillRect(QRectF(-1, -1, w + 2, 5), QColor(P.bg(P.mix(col, "#000000", 0.25) if cur else col)))
         bg = self.fill()
         icons.draw(p, self.icon, 12, 4 + (h - 4 - 22) / 2, 22, P.fg("#FFFFFF" if cur else col, bg))
+        colors = (P.fg("#FFFFFF" if cur else col, bg), P.fg("#F1F4FA" if cur else P.MUTED, bg))
+        for (text, r, f, flags), color in zip(self.text_blocks(), colors):
+            p.setFont(f)
+            p.setPen(QColor(color))
+            p.drawText(r, flags, text)
+
+    def text_blocks(self):
+        w, h = self.w_, self.h_
         tf, sf = font(10, True), font(8)
         a, b = QFontMetrics(tf).height(), QFontMetrics(sf).height()
         y = 4 + (h - 4 - a - b) / 2
-        p.setFont(tf)
-        p.setPen(QColor(P.fg("#FFFFFF" if cur else col, bg)))
-        p.drawText(QRectF(44, y, w - 52, a), Qt.AlignLeft | Qt.AlignVCenter, self.title)
-        p.setFont(sf)
-        p.setPen(QColor(P.fg("#F1F4FA" if cur else P.MUTED, bg)))
-        p.drawText(QRectF(44, y + a, w - 52, b), Qt.AlignLeft | Qt.AlignVCenter, self.topic)
+        flags = Qt.AlignLeft | Qt.AlignVCenter
+        return [(self.title, QRectF(44, y, w - 52, a), tf, flags),
+                (self.topic, QRectF(44, y + a, w - 52, b), sf, flags)]
 
 
 class GhostTile(QWidget):
