@@ -9,73 +9,76 @@ from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
 from . import icons
 from . import palette as P
-from .widgets import IconView, Label, paint_card, rrect, scrolling
+from .widgets import IconView, Label, ScrollArea, paint_card, rrect, scrolling
 from .windows import CloseButton
 
 
 # ---------------------------------------------------------------- გაფრთხილებები
-class _Banner(QWidget):
-    BG, FG = "#FFF4D6", "#7A4B00"
+class _BannerHead(QWidget):
+    """სათაური — ფანჯარა მისით გადაიწევა."""
 
-    def __init__(self, on_close, parent=None):
-        super().__init__(parent)
-        h = QHBoxLayout(self)
-        h.setContentsMargins(12, 8, 8, 8)
-        h.setSpacing(8)
-        self.rows = QVBoxLayout()
-        self.rows.setSpacing(2)
-        h.addLayout(self.rows, 1)
-        self.x = CloseButton(on_close)
-        self.x.tip = "დახურვა"
-        h.addWidget(self.x, 0, Qt.AlignTop)
-        self.items = []
+    def __init__(self, banner):
+        super().__init__(banner)
+        self.banner, self._d = banner, None
+        self.setCursor(Qt.SizeAllCursor)
 
-    def set_lines(self, lines):
-        for w in self.items:
-            w.hide()
-            self.rows.removeWidget(w)
-            w.deleteLater()
-        self.items = []
-        for line in lines:
-            row = QWidget()
-            h = QHBoxLayout(row)
-            h.setContentsMargins(0, 0, 0, 0)
-            h.setSpacing(8)
-            h.addWidget(IconView("warn", 15, self.FG, ctx=self.BG), 0, Qt.AlignTop)
-            h.addWidget(Label(line, self.FG, self.BG, wrap=True), 1)
-            self.rows.addWidget(row)
-            self.items.append(row)
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._d = e.globalPosition().toPoint() - self.banner.pos()
+        e.accept()
 
-    def height_for(self, width):
-        text_w = max(100, width - 12 - 8 - 8 - self.x.width() - 15 - 8)
-        h = 0
-        for row in self.items:
-            lb = row.layout().itemAt(1).widget()
-            h += max(18, lb.heightForWidth(text_w)) + 2
-        return h + 16
+    def mouseMoveEvent(self, e):
+        if self._d is not None:
+            self.banner.drag_to(e.globalPosition().toPoint() - self._d)
+        e.accept()
 
-    def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.fillPath(rrect(self.rect(), 10), QColor(P.bg(self.BG)))
-        p.end()
+    def mouseReleaseEvent(self, e):
+        self._d = None
+        e.accept()
 
 
 class BottomBanner(QWidget):
-    """სამუშაო არის ქვედა ნაწილში ნელა ამოცურდება (~0.65 წმ) და ისევე ჩადის. გადახვევის არე ზოლის ზომით
-    მხოლოდ მოძრაობის ბოლოს მცირდება, რომ ბოლო ველებამდე ჩასვლა შეიძლებოდეს."""
-    GAP, MAX_H, MS = 10, 220, 650
+    """გაფრთხილებების ცალკე ფანჯარა: სამუშაო არის ქვედა მარჯვენა ნაწილში ნელა ამოცურდება (~0.65 წმ) და ისევე
+    ჩადის. ბარათებს ზემოდან ედება და მათ ზომას/მოყვანილობას არ ცვლის (ადრე გამოჩენისას ფორმა პატარავდებოდა).
+    სათაურით გადაიწევა, ✕ ხურავს; ბევრი გაფრთხილება შიგნით გადაიხვევა."""
+    BG, FG, EDGE = "#FFF4D6", "#7A4B00", "#E8C36A"
+    WIDTH, MAX_BODY, MS = 640, 170, 650
+    PAD, MARGIN = 8, 4                  # PAD — ჩრდილის ადგილი
 
-    def __init__(self, host, host_layout):
+    def __init__(self, host, host_layout=None):
         super().__init__(host)
-        self.host, self.host_layout = host, host_layout
-        self.banner = _Banner(self.hide_banner, self)
+        self.host = host
         self.text = ""
         self.shown = False
-        self.vis = 0.0
+        self.vis = 0.0                  # 0 — ქვემოთ დამალული, 1 — ადგილზე
         self.src = self.dst = 0.0
         self.t0 = 0.0
         self.done = None
+        self.drag_off = QPoint(0, 0)    # მომხმარებლის მიერ გადაწევა საწყისი ადგილიდან
+        self.items = []
+        v = QVBoxLayout(self)
+        v.setContentsMargins(self.PAD + 12, self.PAD + 6, self.PAD + 6, self.PAD + 8)
+        v.setSpacing(4)
+        self.head = _BannerHead(self)
+        h = QHBoxLayout(self.head)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(8)
+        h.addWidget(IconView("warn", 16, self.FG, ctx=self.BG))
+        self.title = Label("", self.FG, self.BG, bold=True)
+        h.addWidget(self.title)
+        h.addStretch(1)
+        x = CloseButton(self.hide_banner)
+        x.tip = "დახურვა"
+        x.setCursor(Qt.PointingHandCursor)
+        h.addWidget(x)
+        v.addWidget(self.head)
+        body = QWidget()
+        self.rows = QVBoxLayout(body)
+        self.rows.setContentsMargins(0, 0, 6, 0)
+        self.rows.setSpacing(3)
+        self.rows.addStretch(1)
+        self.area = ScrollArea(body, self.BG)
+        v.addWidget(self.area)
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self._tick)
@@ -84,19 +87,52 @@ class BottomBanner(QWidget):
 
     def eventFilter(self, obj, e):
         if obj is self.host and e.type() == QEvent.Resize and self.isVisible():
+            self._fit()
             self._place()
         return False
 
-    def _height(self):
-        return self.banner.height_for(self.host.width()) + self.GAP
+    def set_lines(self, lines):
+        for w in self.items:
+            w.hide()
+            self.rows.removeWidget(w)
+            w.deleteLater()
+        self.items = []
+        for line in lines:
+            lb = Label("•  " + line, self.FG, self.BG, wrap=True)
+            self.rows.insertWidget(self.rows.count() - 1, lb)
+            self.items.append(lb)
+        self.title.setText(f"გაფრთხილება  ·  {len(lines)}" if len(lines) > 1 else "გაფრთხილება")
+
+    def _fit(self):
+        w = max(260, min(self.WIDTH, self.host.width() - 2 * self.MARGIN))
+        text_w = w - 2 * self.PAD - 18 - 18
+        body = 0
+        for lb in self.items:
+            lb.setFixedWidth(text_w)
+            body += lb.heightForWidth(text_w) + 3
+        area = max(20, min(self.MAX_BODY, body))
+        self.area.setFixedHeight(area)
+        self.setFixedSize(w, area + self.head.sizeHint().height() + 4 + 2 * self.PAD + 14)
+
+    def _rest(self):
+        x = self.host.width() - self.width() - self.MARGIN + self.drag_off.x()
+        y = self.host.height() - self.height() - self.MARGIN + self.drag_off.y()
+        x = max(0, min(x, self.host.width() - self.width()))
+        y = max(0, min(y, self.host.height() - self.height()))
+        return QPoint(x, y)
 
     def _place(self):
-        h = self._height()
-        self.setGeometry(0, self.host.height() - int(round(self.vis)), self.host.width(), h)
-        self.banner.setGeometry(0, self.GAP, self.host.width(), h - self.GAP)
+        r = self._rest()
+        self.move(r.x(), r.y() + round((self.host.height() - r.y()) * (1 - self.vis)))
 
-    def _pad(self, h):
-        self.host_layout.setContentsMargins(0, 0, 0, h)
+    def drag_to(self, pos):
+        if self.timer.isActive():
+            return
+        base = QPoint(self.host.width() - self.width() - self.MARGIN, self.host.height() - self.height() - self.MARGIN)
+        self.drag_off = pos - base
+        p = self._rest()
+        self.drag_off = p - base
+        self.move(p)
 
     def _go(self, dst, done=None):
         self.src, self.dst, self.done = self.vis, dst, done
@@ -121,14 +157,15 @@ class BottomBanner(QWidget):
         self.shown = True
         if text != self.text:
             self.text = text
-            self.banner.set_lines(lines)
+            self.set_lines(lines)
         if not self.isVisible():
             self.vis = 0.0
         self.show()
         self.raise_()
+        self._fit()
+        self.area.to_top()
         self._place()
-        target = min(self.MAX_H, self._height())
-        self._go(target, lambda: self._pad(target))
+        self._go(1.0)
 
     def hide_banner(self):
         if not self.shown:
@@ -137,11 +174,34 @@ class BottomBanner(QWidget):
 
         def gone():
             if not self.shown:
-                self._pad(0)
                 self.hide()
                 self.text = ""
-                self.banner.set_lines([])
+                self.set_lines([])
         self._go(0.0, gone)
+
+    def mousePressEvent(self, e):
+        e.accept()
+
+    def mouseReleaseEvent(self, e):
+        e.accept()
+
+    def wheelEvent(self, e):
+        e.accept()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(self.PAD, self.PAD, -self.PAD, -self.PAD)
+        p.setBrush(Qt.NoBrush)
+        base = 40 if P.is_dark() else 22
+        for i in range(1, self.PAD):
+            a = round(base * (1 - i / self.PAD) ** 2)
+            p.setPen(QPen(QColor(0, 0, 0, a), 1.4))
+            p.drawPath(rrect(r.adjusted(-i, -i + 2, i, i + 2), 10 + i))
+        p.fillPath(rrect(r, 10), QColor(P.bg(self.BG)))
+        p.setPen(QPen(QColor(P.bg(self.EDGE)), 1.2))
+        p.drawPath(rrect(r, 10))
+        p.end()
 
 
 # ---------------------------------------------------------------- ამოჭრილი სურათი

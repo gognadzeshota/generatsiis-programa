@@ -13,13 +13,14 @@ import userdata as ud
 
 from . import palette as P
 from . import winutil, work
-from .docs import ProgressHub
+from .docs import ProgressHub, apply_edit
 from .findbar import FindBar
 from .holidays import HolidaysDialog
 from .home import HomeScreen
 from .letter import LetterScreen
 from .lexicon_win import LexiconDialog
 from .order import OrderScreen
+from .pages import PageEditor
 from .panel import ControlPanel
 from .reminders_win import RemindersWindow
 from .round2 import Round2
@@ -77,6 +78,7 @@ class MainWindow(QWidget):
         self.panel = None
         self.rem_win = None
         self.lex_win = None
+        self.editor = None
         self._closed = False
         self.used_docflow = False           # ამ სესიაში docflow-ის Chrome გამოვიყენეთ (დახურვისას ითიშება)
         self.round2 = None
@@ -180,6 +182,12 @@ class MainWindow(QWidget):
             self.panel.close_window()
             return
         self.panel = ControlPanel(self, self.home.panel_btn)
+
+    def open_editor(self):
+        """მთავარი ეკრანის „დოკუმენტის ცვლილება“ — ცარიელი რედაქტორი (ფაილები ჩაიგდება ან აირჩევა)."""
+        if self.editor is None or self.editor not in ModernWindow.open_windows:
+            self.editor = PageEditor(self, on_done=lambda out, origs, folder: apply_edit(self, out, origs, folder),
+                                     in_case=False)
 
     def open_reminders(self):
         if self.rem_win is not None and self.rem_win in ModernWindow.open_windows:

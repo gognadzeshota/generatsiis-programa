@@ -14,7 +14,7 @@ ROOT_DIR = os.path.dirname(APP_DIR)                      # Brdzaneba საქ�
 DATA_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~/.config"), "Brdzaneba")
 # შაბლონები: გასაღები → (ფაილის სახელი, აღწერა)
 TEMPLATES = {
-    "order": ("shabloni.docx", "ბრძანების შაბლონი"),
+    "order": ("shabloni.docx", "კონფიგურაციის ბრძანების შაბლონი"),
     "letter1": ("werili_1.docx", "წერილი — ერთი კონფიგურაცია"),
     "letterN": ("werili_N.docx", "წერილი — რამდენიმე კონფიგურაცია"),
     "send": ("werili_mxare.docx", "წერილი განმცხადებელს — ბრძანების გაგზავნა"),

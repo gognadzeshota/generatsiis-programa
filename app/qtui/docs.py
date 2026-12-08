@@ -4,8 +4,10 @@
 ოთხივე დოკუმენტის ეკრანი ამ კომპონენტს იყენებს. ფაილი სიაში მაშინვე ჩნდება („ამოცნობა…“), ტიპი ფონურად დგინდება."""
 import math
 import os
+import threading
 import time
 import traceback
+import zipfile
 
 from PySide6.QtCore import QObject, QRectF, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
@@ -19,7 +21,7 @@ from . import icons
 from . import palette as P
 from .pages import PageEditor
 from .widgets import Button, Card, Label, ScrollArea, elide, font, rrect, scrolling
-from .windows import PopMenu, show_error, show_info
+from .windows import PopMenu, Toast, ask_yes_no, show_error, show_info
 from .work import expand_paths, log_error, path_key
 
 KIND_COLOR = {"pending": "#A7B1BF", "contract": "#2E6BD9", "cover": "#7A4FD6", "letter": "#9B59B6",
@@ -33,6 +35,90 @@ def open_file(win, path):
         show_error(win, "ფაილი", "ფაილი ვეღარ მოიძებნა:\n" + path)
         return
     ud.open_path(path)
+
+
+# ---------------------------------------------------------------- საქაღალდე და ZIP
+ZIP_NAME = "მასალები.zip"
+_FOLDER_RANK = ("extract", "contract", "cover", "order", "letter", "poa", "other", "pending")
+
+
+def case_folder(files):
+    """საქაღალდე, სადაც პროგრამისთვის გაზიარებული დოკუმენტები დევს (შესაქმნელი Word-ისა და ZIP-ის ადგილი).
+    files — [{"path", "kind"}]. სხვადასხვა საქაღალდიდან: სადაც მეტი დოკუმენტია; თანაბრისას — ამონაწერის,
+    შემდეგ ხელშეკრულების… საქაღალდე. ფაილი/საქაღალდე აღარ არის — None."""
+    found = {}
+    for f in files:
+        d = os.path.dirname(os.path.abspath(ud.original_of(f["path"])))
+        if not os.path.isdir(d):
+            continue
+        kind = f.get("kind")
+        rank = _FOLDER_RANK.index(kind) if kind in _FOLDER_RANK else len(_FOLDER_RANK)
+        n, best, name = found.get(path_key(d), (0, rank, d))
+        found[path_key(d)] = (n + 1, min(best, rank), name)
+    if not found:
+        return None
+    return min(found.values(), key=lambda x: (-x[0], x[1]))[2]
+
+
+def write_zip(paths, out):
+    """paths → ZIP (სახელები — საწყისი ფაილისა; ერთნაირი სახელი ორჯერ — „(2)“). ჯერ დროებით ფაილში."""
+    used = set()
+    tmp = out + ".tmp_generacia"
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in paths:
+                base, ext = os.path.splitext(os.path.basename(ud.original_of(p)))
+                name, n = base + ext, 2
+                while name.lower() in used:
+                    name = f"{base} ({n}){ext}"
+                    n += 1
+                used.add(name.lower())
+                z.write(p, name)
+        os.replace(tmp, out)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def screen_files(win):
+    """მიმდინარე ეკრანის ყველა დოკუმენტი (წერილის ეკრანზე — ყველა კონფიგურაციისა), გამეორების გარეშე."""
+    out, seen = [], set()
+    for panel in win.stack.currentWidget().findChildren(DocsPanel):
+        if panel.dead:
+            continue
+        for f in panel.files:
+            k = path_key(f["path"])
+            if k not in seen:
+                seen.add(k)
+                out.append(f)
+    return out
+
+
+def apply_edit(win, out, origs, to_folder, clicked=None):
+    """„დოკუმენტის ცვლილების“ შედეგი ქეისის სიებში: საწყისი ფაილის სტრიქონი შედეგზე გადადის, გაერთიანებული
+    დანარჩენი ნაწილების სტრიქონები ქრება. clicked — (სვეტი, სტრიქონი), საიდანაც რედაქტორი გაიხსნა.
+    to_folder=False — საქაღალდეში არაფერი შეცვლილა: მხოლოდ ის სვეტი იცვლება."""
+    if not to_folder and clicked is None:
+        return                      # მთავარი ეკრანიდან ახალ ფაილად — ქეისები არ იცვლება
+    consumed = {path_key(o) for o in origs}
+    panels = [clicked[0]] if not to_folder else win.findChildren(DocsPanel)
+    for panel in panels:
+        if panel.dead:
+            continue
+        mine = [r for r in panel.files if path_key(ud.original_of(r["path"])) in consumed]
+        if not mine:
+            continue
+        keep = next((r for r in mine if clicked and r is clicked[1]), None) or \
+            next((r for r in mine if path_key(ud.original_of(r["path"])) == path_key(origs[0])), mine[0])
+        for r in mine:
+            if r is not keep:
+                panel.files = [f for f in panel.files if f is not r]
+                panel._drop_row(r)
+        panel.footer.refresh()
+        panel._after_pages(keep, out)
 
 
 # ---------------------------------------------------------------- მიმდინარეობა
@@ -173,12 +259,22 @@ class DocsFooter(QWidget):
         v.setSpacing(2)
         self.line = _ProgressLine(color)
         v.addWidget(self.line)
+        row = QHBoxLayout()
+        row.setSpacing(4)
         self.btn = Button("ყველას გახსნა", self.open_all, "files", bg=P.CARD, active="#E4ECFB", fg=color, pt=9,
                           padx=10, pady=5)
-        self.btn.alpha = 0.0
-        self.btn.setEnabled(False)
         self.btn.tip = "ყველა ჩაგდებული დოკუმენტის გახსნა"
-        v.addWidget(self.btn)
+        row.addWidget(self.btn, 1)
+        self.zip_btn = Button("ZIP-ად შენახვა", self.save_zip, "archive", bg=P.CARD, active="#E4ECFB", fg=color,
+                              pt=9, padx=10, pady=5)
+        self.zip_btn.tip = ("ეკრანზე ატვირთული ყველა დოკუმენტი ერთ ZIP ფაილში — „მასალები“,\n"
+                            "იმავე საქაღალდეში, სადაც დოკუმენტებია")
+        row.addWidget(self.zip_btn, 1)
+        v.addLayout(row)
+        for b in (self.btn, self.zip_btn):
+            b.alpha = 0.0
+            b.setEnabled(False)
+        self._zipping = False
         self.stamp = None
         self._active = False
         self._shown = False
@@ -192,9 +288,11 @@ class DocsFooter(QWidget):
         if n:
             self.btn.setText(f"ყველას გახსნა  ·  {n}")
             self.btn.setEnabled(True)
+            self.zip_btn.setEnabled(not self._zipping)
         if bool(n) != self._shown:
             self._shown = bool(n)
             self.btn.setEnabled(self._shown)
+            self.zip_btn.setEnabled(self._shown and not self._zipping)
             if self._an is not None:
                 self._an.stop()
             an = QVariantAnimation(self)
@@ -202,8 +300,49 @@ class DocsFooter(QWidget):
             an.setStartValue(float(self.btn.alpha))
             an.setEndValue(1.0 if n else 0.0)
             an.valueChanged.connect(self.btn.set_alpha)
+            an.valueChanged.connect(self.zip_btn.set_alpha)
             an.start()
             self._an = an
+
+    def save_zip(self):
+        files = screen_files(self.win)
+        paths = [f["path"] for f in files if os.path.exists(f["path"])]
+        if not paths:
+            show_error(self.win, "ZIP", "დოკუმენტები ვეღარ მოიძებნა.")
+            return
+        folder = case_folder(files)
+        if not folder:
+            show_error(self.win, "ZIP", "დოკუმენტების საქაღალდე ვეღარ მოიძებნა.")
+            return
+        out = os.path.join(folder, ZIP_NAME)
+        if os.path.exists(out) and not ask_yes_no(self.win, "ZIP", "ამ საქაღალდეში „" + ZIP_NAME + "“ უკვე არის.\n\n"
+                                                  "ჩავანაცვლო ახლით?"):
+            return
+        missing = len(files) - len(paths)
+        self._zipping = True
+        self.zip_btn.setEnabled(False)
+
+        def done(error):
+            self._zipping = False
+            self.zip_btn.setEnabled(self._shown)
+            if error is not None:
+                show_error(self.win, "ZIP", "ZIP ფაილი ვერ შეინახა" + (
+                    " — „" + ZIP_NAME + "“ სხვა პროგრამაშია გახსნილი." if isinstance(error, PermissionError)
+                    else ":\n" + str(error)))
+                return
+            Toast("✔  " + ZIP_NAME + " შენახულია", f"{len(paths)} დოკუმენტი → {folder}"
+                  + (f"\n{missing} ფაილი ვეღარ მოიძებნა" if missing else ""), P.GREEN,
+                  "საქაღალდის გახსნა", lambda: ud.open_path(folder), auto_close=7)
+
+        def job():
+            try:
+                write_zip(paths, out)
+                error = None
+            except Exception as e:
+                log_error(traceback.format_exc())
+                error = e
+            self.win.after(0, lambda: done(error))
+        threading.Thread(target=job, daemon=True).start()     # Google Drive-ზე წაკითხვა ფანჯარას არ აჩერებს
 
     def open_all(self):
         paths = [p for p in self.paths_fn() if p and os.path.exists(p)]
@@ -335,7 +474,7 @@ class _FileRow(QWidget):
         h.addWidget(self.badge)
         self.pages = Button("", lambda: panel.open_pages(rec), "pages", bg=P.CARD, active="#EEF3FB", fg=P.MUTED,
                             pt=8, padx=5, pady=3)
-        self.pages.tip = "გვერდების რედაქტირება (გადალაგება, წაშლა, მობრუნება)"
+        self.pages.tip = "დოკუმენტის ცვლილება (წაშლა, გადაადგილება, ამოტრიალება, გაერთიანება, DjVu → PDF)"
         h.addWidget(self.pages)
         self.name = _FileName(self)
         h.addWidget(self.name, 1)
@@ -421,7 +560,7 @@ class DocsPanel(Card):
             v.setContentsMargins(15, 13, 15, 10)
             v.addWidget(Label("დოკუმენტები", color, pt=12, bold=True))
             v.addSpacing(8)
-        self.drop = _DropZone(f"ჩააგდე ფაილები აქ\n({hint})", self.add_dialog, drop_colors)
+        self.drop = _DropZone(f"ჩააგდე დოკუმენტები აქ\n({hint})", self.add_dialog, drop_colors)
         v.addWidget(self.drop)
         v.addSpacing(8)
         body = QWidget()
@@ -552,7 +691,10 @@ class DocsPanel(Card):
         if not os.path.exists(rec["path"]):
             show_error(self.win, "გვერდების რედაქტირება", "ფაილი ვეღარ მოიძებნა:\n" + rec["path"])
             return
-        PageEditor(self.win, rec["path"], lambda out: self._after_pages(rec, out))
+        others = [f["path"] for f in self.files if f is not rec and f["path"].lower().endswith(engine.SUPPORTED)]
+        PageEditor(self.win, rec["path"],
+                   lambda out, origs, folder: apply_edit(self.win, out, origs, folder, (self, rec)),
+                   case_files=others, in_case=True)
 
     def _after_pages(self, rec, path):
         """გვერდები შეიცვალა — დოკუმენტი თავიდან იკითხება. path — სადაც შედეგი ჩაიწერა (საწყისი ფაილი ან
@@ -563,14 +705,14 @@ class DocsPanel(Card):
         if path != rec["path"]:
             rec["path"] = path
             rec["row"].update_name()
-        if rec["kind"] != "other":
+        if rec["kind"] not in ("other", "pending"):
             self.changed()
             return
 
         def got(k):
             if self.dead or rec not in self.files:
                 return
-            if k != "other" and rec["kind"] == "other":
+            if rec["kind"] == "pending" or (k != "other" and rec["kind"] == "other"):
                 self.set_kind(rec, k)
             self.changed()
         self._classify(path, -1, got)

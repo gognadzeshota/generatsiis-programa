@@ -18,7 +18,7 @@ from georgian import fix_symbols, parse_date
 
 from . import palette as P
 from .case import MANUAL, CaseScreen, FormCard, PreviewBox, ask_docx_path
-from .docs import DocsPanel
+from .docs import DocsPanel, case_folder
 from .extras import BottomBanner
 from .fields import Chip, ComboField, LineField, TextArea, set_status
 from .lexadd import LexSlot
@@ -378,21 +378,9 @@ class SwapScreen(CaseScreen):
         return probs
 
     def _out_dir(self):
-        """ქეისის საქაღალდე (ამონაწერის/თავფურცლის): თუ მასში ან ზემოთ არის „4. …“/„ბრძანებ…“ ქვესაქაღალდე — ის."""
-        src = next((f["path"] for k in ("extract", "cover", "contract") for f in self.docs.files
-                    if f["kind"] == k), None)
-        if src:
-            sdir = os.path.dirname(ud.original_of(src))
-            for base in (sdir, os.path.dirname(sdir)):
-                try:
-                    subs = sorted(e for e in os.listdir(base) if os.path.isdir(os.path.join(base, e)))
-                except Exception:
-                    continue
-                for e in subs:
-                    if "ბრძანებ" in e or re.match(r"^\s*4\s*[.)\-_ ]", e):
-                        return os.path.join(base, e)
-            return sdir
-        return self.win.settings.get("swap_out_dir") or os.path.join(os.path.expanduser("~"), "Documents")
+        """ზუსტად ის საქაღალდე, სადაც ატვირთული დოკუმენტებია; დოკუმენტების გარეშე — ბოლოს გამოყენებული."""
+        return case_folder(self.docs.files) or self.win.settings.get("swap_out_dir") \
+            or os.path.join(os.path.expanduser("~"), "Documents")
 
     def generate(self):
         if self.busy():

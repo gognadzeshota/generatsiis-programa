@@ -199,7 +199,7 @@ class LexiconDialog(ModernWindow):
         total = len(self._pending)
         # შესწორება/წაშლის შემდეგ სია ერთიანად იგება — გადახვევის ადგილი და ახალი სტრიქონი საჭიროა
         self._add_rows(total if flash or keep else self.FIRST_ROWS)
-        if self._pending:
+        if self._pending and self.is_open:
             self._more_timer.start()
         try:
             extra = f"  ·  + ქუჩების ცნობარი: {quchebi.count()}"
@@ -219,6 +219,11 @@ class LexiconDialog(ModernWindow):
                         self.sa.scroll_to(r.y() - self.sa.viewport().height() // 2)
                     r.flash()
         QTimer.singleShot(30, after)
+
+    def opened(self):
+        # დანარჩენი სტრიქონები — ფანჯრის გამოჩენის შემდეგ, რომ ამოსვლა არ შეფერხდეს
+        if self._pending:
+            self._more_timer.start()
 
     def _add_rows(self, n):
         part, self._pending = self._pending[:n], self._pending[n:]

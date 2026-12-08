@@ -21,7 +21,7 @@ from georgian import fix_symbols, parse_date
 
 from . import palette as P
 from .case import MANUAL, CaseScreen, FormCard, ask_docx_path
-from .docs import DocsPanel
+from .docs import DocsPanel, case_folder
 from .extras import BottomBanner, SideCrop
 from .fields import ST, Chip, ChoiceButton, LineField, set_status
 from .lexadd import LexSlot
@@ -115,9 +115,6 @@ class Slot(FormCard):
 
     def manual_values(self):
         return {k: e.text() for k, e in self.fields.items() if self.chips[k].text == MANUAL}
-
-    def contract_path(self):
-        return next((f["path"] for f in self.docs.files if f["kind"] == "contract"), None)
 
     def busy(self):
         return self.timer.isActive() or self.docs.pending()
@@ -663,17 +660,6 @@ class LetterScreen(CaseScreen):
         return ""
 
     def _out_dir(self, slots):
-        contract = next((s.contract_path() for s in slots if s.contract_path()), None)
-        if contract:
-            cdir = os.path.dirname(ud.original_of(contract))
-            parent = os.path.dirname(cdir)
-            for base in (parent, cdir):
-                try:
-                    subs = sorted(e for e in os.listdir(base) if os.path.isdir(os.path.join(base, e)))
-                except Exception:
-                    continue
-                for e in subs:
-                    if "ურბანულ" in e or "წერილ" in e:
-                        return os.path.join(base, e)
-            return parent or cdir
-        return self.win.settings.get("letter_out_dir") or os.path.join(os.path.expanduser("~"), "Documents")
+        """ზუსტად ის საქაღალდე, სადაც ატვირთული დოკუმენტებია (ყველა კონფიგურაციისა ერთად)."""
+        return case_folder([f for s in slots for f in s.docs.files]) or self.win.settings.get("letter_out_dir") \
+            or os.path.join(os.path.expanduser("~"), "Documents")

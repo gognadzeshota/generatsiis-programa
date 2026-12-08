@@ -6,9 +6,12 @@
 ✕-ს ფენა თავად იღებს, აშვებისას ხურავს და ის დაწკაპუნება ქვემოთ მდგარ ფილას აღარ გადაეცემა (v57-ის ხარვეზი
 აქ პრინციპულად ვერ გაჩნდება).
 """
+import math
+import time
+
 from PySide6.QtCore import QEasingCurve, QEvent, QEventLoop, QPoint, QRect, QRectF, Qt, QTimer, QVariantAnimation
-from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import (QApplication, QGraphicsOpacityEffect, QHBoxLayout, QVBoxLayout, QWidget)
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QRegion
+from PySide6.QtWidgets import (QApplication, QHBoxLayout, QVBoxLayout, QWidget)
 
 from . import icons
 from . import palette as P
@@ -117,6 +120,11 @@ class ModernWindow(QWidget):
         self._t = 0.0
         self._loop = None
         self._prev_focus = None
+        self._anim = None
+        self._shot = None          # ბარათის სურათი, სანამ ფანჯარა ამოდის/ქრება
+        self._card = QRect()       # ბარათის ადგილი (ანიმაციისას თავად ბარათი ეკრანს მიღმაა)
+        self._born = 0.0
+        self.is_open = False       # ამოსვლის ანიმაცია დასრულდა
         self.setFocusPolicy(Qt.StrongFocus)
         self.box = _CardBox(radius, self)
         v = QVBoxLayout(self.box)
@@ -166,6 +174,9 @@ class ModernWindow(QWidget):
 
     # ------------------------------------------------ მდებარეობა
     def _place(self):
+        if self._shot is not None and not self.closing:
+            self._stop_anim()          # ზომა ანიმაციის შუაში შეიცვალა — ბარათი მაშინვე ადგილზე ჩნდება
+            self._settle()
         self.setGeometry(self.win.rect())
         self.update()          # ბარათი თუ დაპატარავდა/გადაიწია, ძველი ჩრდილის კვალიც უნდა წაიშალოს
         # ორჯერ: სიტყვების გადატანიან წარწერებს სიმაღლე მხოლოდ სიგანის დადგენის შემდეგ აქვთ
@@ -206,19 +217,40 @@ class ModernWindow(QWidget):
         self.raise_()
         self._place()
         self.setFocus()
+        self._born = time.perf_counter()
         if instant:
             self._t = 1.0
-            self.update()
+            self._settle()
         else:
             self._animate(0.0, 1.0, 170)
         return self
 
+    def opened(self):
+        """ფანჯარა ბოლომდე გამოჩნდა — მძიმე საქმე (სიის შევსება) აქედან იწყება."""
+
+    def _stop_anim(self):
+        an, self._anim = self._anim, None
+        if an is not None:
+            an.stop()          # ადრე ძველი ანიმაცია მუშაობას აგრძელებდა და შეცდომა ცვიოდა (სწრაფი დახურვისას)
+
+    def _snapshot(self):
+        """ბარათი ერთხელ იხატება სურათად. ადრე გამჭვირვალობის ეფექტი ყოველ კადრზე თავიდან ხატავდა მთელ
+        ფანჯარას (სია, გვერდები) — ლექსიკონი და გვერდების რედაქტორი „ცუდად იხსნებოდა“ და ციმციმებდა."""
+        dpr = self.devicePixelRatioF()
+        pm = QPixmap(math.ceil(self.box.width() * dpr), math.ceil(self.box.height() * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.transparent)
+        self.box.render(pm, QPoint(), QRegion(), QWidget.DrawChildren)
+        return pm
+
     def _animate(self, a, b, ms, done=None):
-        eff = QGraphicsOpacityEffect(self.box)
-        eff.setOpacity(a)
-        self.box.setGraphicsEffect(eff)
+        self._stop_anim()
+        if self._shot is None:
+            self._card = QRect(self.box.geometry())
+            self._shot = self._snapshot()
+            self.box.move(-self.box.width() - 4000, self._card.y())     # ნამდვილი ბარათი დროებით ეკრანს მიღმა
         slide = -8 if self.anchor is not None else 10
-        base = QPoint(self.box.pos().x(), self._pos.y() if not self.moved else self.box.pos().y())
+        self._slide = slide if b > a else 0
         an = QVariantAnimation(self)
         an.setDuration(ms)
         an.setStartValue(float(a))
@@ -227,14 +259,12 @@ class ModernWindow(QWidget):
 
         def step(v):
             self._t = v
-            eff.setOpacity(v)
-            if b > a:
-                self.box.move(base.x(), base.y() + round(slide * (1 - v)))
-            self.update()
+            self.update(self._card.adjusted(-18, -22, 18, 26))     # მხოლოდ ბარათის არე — დანარჩენი არ იხატება
 
         def end():
+            self._anim = None
             if b >= 1:
-                self.box.setGraphicsEffect(None)      # ეფექტის გარეშე ტექსტი მკვეთრია
+                self._settle()
             if done:
                 done()
         an.valueChanged.connect(step)
@@ -242,6 +272,19 @@ class ModernWindow(QWidget):
         step(float(a))
         an.start()
         self._anim = an
+
+    def _settle(self):
+        """ამოსვლა დასრულდა — სურათის ადგილას ნამდვილი ბარათი."""
+        if self._shot is not None:
+            self._shot = None
+            self.box.move(self._card.topLeft())
+        self.update()
+        if not self.is_open and not self.closing:
+            self.is_open = True
+            self.opened()
+
+    def _card_rect(self):
+        return self._card if self._shot is not None else self.box.geometry()
 
     def close_window(self, result=None, instant=False):
         if self.closing:
@@ -266,6 +309,7 @@ class ModernWindow(QWidget):
             self.hide()
             self.deleteLater()
         if instant:
+            self._stop_anim()
             kill()
         else:
             self._animate(self._t, 0.0, 130, kill)
@@ -290,13 +334,16 @@ class ModernWindow(QWidget):
         return False
 
     def mousePressEvent(self, e):
-        self._press_out = not self.box.geometry().contains(e.position().toPoint())
+        # ახლად გახსნილ ფანჯარას გარეთ დაწკაპუნება არ ხურავს: ორმაგი დაწკაპუნების მეორე ნაწილი მას
+        # გახსნისთანავე თიშავდა
+        self._press_out = (not self._card_rect().contains(e.position().toPoint())
+                           and time.perf_counter() - self._born > 0.5)
         e.accept()
 
     def mouseReleaseEvent(self, e):
         out, self._press_out = self._press_out, False
         e.accept()
-        if out and not self.box.geometry().contains(e.position().toPoint()):
+        if out and not self._card_rect().contains(e.position().toPoint()):
             self.close_window()
 
     def wheelEvent(self, e):
@@ -311,13 +358,18 @@ class ModernWindow(QWidget):
         """რბილი ჩრდილი ბარათის გარშემო (რამდენიმე ნახევრად გამჭვირვალე რგოლი)."""
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        g = QRectF(self.box.geometry())
+        g = QRectF(self._card_rect())
+        if self._shot is not None:
+            g.translate(0, round(self._slide * (1 - self._t)))
         p.setBrush(Qt.NoBrush)
         base = 22 if P.is_dark() else 11
         for i in range(1, 13):
             a = round(base * self._t * (1 - i / 13) ** 2)
             p.setPen(QPen(QColor(0, 0, 0, a), 1.6))
             p.drawPath(rrect(g.adjusted(-i, -i + 4, i, i + 4), self.radius + i))
+        if self._shot is not None:
+            p.setOpacity(max(0.0, min(1.0, self._t)))
+            p.drawPixmap(g.topLeft(), self._shot)
         p.end()
 
 

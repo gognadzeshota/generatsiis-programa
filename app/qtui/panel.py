@@ -96,8 +96,8 @@ class ControlPanel(ModernWindow):
             replace.close_window(instant=True)
 
     def _do(self, fn):
-        self.close_window()
-        QTimer.singleShot(180, fn)
+        self.close_window(instant=True)
+        QTimer.singleShot(0, fn)
 
     def _templates(self):
         self.win.panel = TemplatesWindow(self.win, self.anchor, replace=self)
@@ -164,8 +164,8 @@ class TemplatesWindow(ModernWindow):
             r.setVisible(not q or q in name)
 
     def _do(self, fn):
-        self.close_window()
-        QTimer.singleShot(180, fn)
+        self.close_window(instant=True)
+        QTimer.singleShot(0, fn)
 
     def _back(self):
         self.win.panel = ControlPanel(self.win, self.anchor, replace=self)

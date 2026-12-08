@@ -23,7 +23,7 @@ from . import palette as P
 from . import winutil
 from .case import MANUAL, CaseScreen, FormCard, PreviewBox, ask_docx_path
 from .docflow_ui import DocflowProgress
-from .docs import DocsPanel
+from .docs import DocsPanel, case_folder
 from .extras import BottomBanner
 from .fields import Chip, LineField, TextArea, set_status
 from .stages import LETTER_COLOR, SEND_COLOR
@@ -541,22 +541,9 @@ class SendScreen(CaseScreen):
         return next((f["path"] for f in self.docs.files if f["kind"] == "order"), None)
 
     def _out_dir(self):
-        """ბრძანების PDF-ის ქეისის საქაღალდე: თუ იქ არის „გაგზავნ…“/„განმცხადებ…“ ქვესაქაღალდე — ის,
-        თორემ ბრძანების საქაღალდე; ბრძანების გარეშე — ბოლოს გამოყენებული/Documents."""
-        order = self._order_path()
-        if order:
-            odir = os.path.dirname(ud.original_of(order))
-            parent = os.path.dirname(odir)
-            for base in (parent, odir):
-                try:
-                    subs = sorted(e for e in os.listdir(base) if os.path.isdir(os.path.join(base, e)))
-                except Exception:
-                    continue
-                for e in subs:
-                    if "გაგზავნ" in e or "განმცხადებ" in e:
-                        return os.path.join(base, e)
-            return odir
-        return self.win.settings.get("send_out_dir") or os.path.join(os.path.expanduser("~"), "Documents")
+        """ზუსტად ის საქაღალდე, სადაც ატვირთული დოკუმენტებია; დოკუმენტების გარეშე — ბოლოს გამოყენებული."""
+        return case_folder(self.docs.files) or self.win.settings.get("send_out_dir") \
+            or os.path.join(os.path.expanduser("~"), "Documents")
 
     def generate(self):
         if self.busy():

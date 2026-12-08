@@ -25,6 +25,9 @@ _api = None
 # Tesseract-ის ერთი ეგზემპლარი ერთდროულად მხოლოდ ერთ სურათს ამუშავებს. ორი ნაკადიდან ერთდროული
 # გამოძახება პროგრამას „უხმოდ“ თიშავდა (segfault) — ამიტომ ყველა OCR ამ საკეტით მიდის.
 OCR_LOCK = threading.Lock()
+# PyMuPDF ნაკადებისთვის უსაფრთხო არ არის: დამუშავება და გვერდების რედაქტორის სურათები ერთდროულად
+# რომ ხატავდეს, პროგრამა შეიძლება „უხმოდ“ გაითიშოს — ყველა გამოძახება ამ საკეტით.
+PDF_LOCK = threading.RLock()
 
 
 def ocr_image(img: Image.Image, want_boxes=False):
@@ -102,8 +105,10 @@ def _report(path, done, total, starting=False):
 
 def render_page(page, dpi=200):
     from PIL import ImageOps
-    pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
-    img = Image.open(io.BytesIO(pix.tobytes("png")))
+    with PDF_LOCK:
+        pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+        png = pix.tobytes("png")
+    img = Image.open(io.BytesIO(png))
     h = img.histogram()
     if sum(h[:100]) / max(1, sum(h)) < 0.01:             # ძალიან მკრთალი სკანი → კონტრასტის გაძლიერება
         img = ImageOps.autocontrast(img, cutoff=1)        # (ჩვეულებრივ სკანს არ ვეხებით — OCR-ს აუარესებს)
@@ -123,10 +128,14 @@ class Doc:
             # DjVu → PDF მეხსიერებაში (ხარისხის დაკარგვის გარეშე), შემდეგ ჩვეულებრივად
             import djvu_rs
             data = djvu_rs.Document.open(path).to_pdf(dpi=0, jpeg_quality=None)
-            self.pdf = pymupdf.open(stream=data, filetype="pdf")
+            with PDF_LOCK:
+                self.pdf = pymupdf.open(stream=data, filetype="pdf")
         else:
-            self.pdf = pymupdf.open(path)
-        self.pages = [fix_text(p.get_text(sort=True)) for p in self.pdf]
+            with PDF_LOCK:
+                self.pdf = pymupdf.open(path)
+        with PDF_LOCK:
+            raw = [p.get_text(sort=True) for p in self.pdf]
+        self.pages = [fix_text(t) for t in raw]
         self.ocr = {}            # page index -> text
         self.boxes = {}          # page index -> (words, image)
         self.angle = {}          # page index -> მობრუნების კუთხე, რომლითაც OCR წაიკითხა
@@ -148,7 +157,10 @@ class Doc:
         return n
 
     def page_is_scan(self, i):
-        return len(self.pages[i].strip()) < 80 and self.pdf[i].get_images()
+        if len(self.pages[i].strip()) >= 80:
+            return False
+        with PDF_LOCK:
+            return self.pdf[i].get_images()
 
     def ocr_page(self, i, boxes=False):
         if i in self.ocr and not boxes:
@@ -235,7 +247,8 @@ def forget(path):
         for key in [k for k in _DOC_CACHE if k[0] == path]:
             d = _DOC_CACHE.pop(key)
             try:
-                d.pdf.close()
+                with PDF_LOCK:
+                    d.pdf.close()
             except Exception:
                 pass
 

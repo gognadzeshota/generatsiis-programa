@@ -187,10 +187,10 @@ def date_dmy(t):
 
 
 def date_long(t):
-    """(2026,5,25) → '2026 წლის 25 მაისის'"""
+    """(2026,5,4) → '2026 წლის 04 მაისის' — დღე დოკუმენტში ყოველთვის ორნიშნაა."""
     if not t:
         return ""
-    return f"{t[0]} წლის {t[2]} {MONTHS_GEN[t[1] - 1]}"
+    return f"{t[0]} წლის {t[2]:02d} {MONTHS_GEN[t[1] - 1]}"
 
 
 def join_ka(items):
@@ -265,7 +265,7 @@ def date_dative(t):
     """(2022,7,21) → '2022 წლის 21 ივლისს'"""
     if not t:
         return ""
-    return f"{t[0]} წლის {t[2]} {MONTHS_DAT[t[1] - 1]}"
+    return f"{t[0]} წლის {t[2]:02d} {MONTHS_DAT[t[1] - 1]}"
 
 
 def deadline_phrase(t, current_year):

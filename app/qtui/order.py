@@ -16,7 +16,7 @@ from georgian import date_dmy, fix_symbols, parse_date
 
 from . import palette as P
 from .case import MANUAL, CaseScreen, FormCard, PreviewBox, ask_docx_path
-from .docs import DocsPanel
+from .docs import DocsPanel, case_folder
 from .extras import BottomBanner, Picture, SideCrop
 from .fields import ST, Check, Chip, ChoiceButton, ComboField, LineField, TextArea, set_status
 from .lexadd import LexSlot
@@ -521,24 +521,9 @@ class OrderScreen(CaseScreen):
         return probs
 
     def _out_dir(self):
-        """ხელშეკრულების საქაღალდიდან ერთი დონით ზემოთ → „4. სააგენტოს ბრძანება“."""
-        contract = next((f["path"] for f in self.docs.files if f["kind"] == "contract"), None)
-        if contract:
-            cdir = os.path.dirname(ud.original_of(contract))
-            parent = os.path.dirname(cdir)
-            for base in (parent, cdir):
-                try:
-                    subs = sorted(e for e in os.listdir(base) if os.path.isdir(os.path.join(base, e)))
-                except Exception:
-                    continue
-                for e in subs:
-                    if re.match(r"^\s*4\s*[.)\-_ ]", e):
-                        return os.path.join(base, e)
-                for e in subs:
-                    if "ბრძანებ" in e:
-                        return os.path.join(base, e)
-            return parent or cdir
-        return self.win.settings.get("out_dir") or os.path.join(os.path.expanduser("~"), "Documents")
+        """ზუსტად ის საქაღალდე, სადაც ატვირთული დოკუმენტებია; დოკუმენტების გარეშე — ბოლოს გამოყენებული."""
+        return case_folder(self.docs.files) or self.win.settings.get("out_dir") \
+            or os.path.join(os.path.expanduser("~"), "Documents")
 
     def generate(self):
         if self.busy():
