@@ -354,6 +354,33 @@ def mark_ok():
     st = _load(STATE)
     if st.get("pending_ok"):
         st["pending_ok"] = False
+        st.pop("booting", None)
+        _save(STATE, st)
+
+
+def boot_guard():
+    """ფანჯრის შექმნამდე, ახლახან დაყენებულ ვერსიაზე. Qt-ის ფატალური შეცდომა (მაგ. ძველი Windows) პროცესს
+    Python-ის გამონაკლისის გარეშე თიშავს — excepthook არ ეშვება და პროგრამა სამუდამოდ ვეღარ გაიხსნებოდა.
+    ამიტომ „ვიწყებ“ ნიშანი იწერება და booted() შლის; ნიშანი დარჩა → ძველს ვაბრუნებთ. True → დაბრუნდა."""
+    st = _load(STATE)
+    if not st.get("pending_ok") or _other_instance():
+        return False                  # სხვა ასლი სწორედ ახლა იხსნება/ღიაა — მისი ნიშანი შეცდომა არ არის
+    if st.get("booting") and st.get("booting") == st.get("applied"):
+        return rollback_if_failed()
+    st["booting"] = st.get("applied")
+    _save(STATE, st)
+    try:
+        import fonuri
+        fonuri.hold_mutex()           # ორჯერ ზედიზედ გაშვებისას მეორე ასლმა ნიშანი ჩავარდნად არ ჩათვალოს
+    except Exception:
+        pass
+    return False
+
+
+def booted():
+    """ფანჯარა გამოჩნდა — „ვიწყებ“ ნიშანი აღარ საჭიროა."""
+    st = _load(STATE)
+    if st.pop("booting", None) is not None:
         _save(STATE, st)
 
 
@@ -372,6 +399,7 @@ def rollback_if_failed():
         _log(f"დაბრუნება ვერ მოხერხდა: {e}")
         return False
     st.update({"pending_ok": False, "bad": st.get("applied")})
+    st.pop("booting", None)
     _save(STATE, st)
     _log(f"v{st.get('applied')} გაშვებისას ჩავარდა — დაბრუნდა v{st.get('from')}")
     return True

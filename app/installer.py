@@ -27,13 +27,21 @@ MODULES = [
     ("fitz", "pymupdf", True),
     ("docxtpl", "docxtpl", True),
     ("PIL", "pillow", True),
+    ("PySide6", "PySide6-Essentials", True),   # ინტერფეისი (~80 მბ)
     ("tesserocr", "tesserocr", False),
-    ("tkinterdnd2", "tkinterdnd2", False),
     ("djvu_rs", "djvu-rs", False),
 ]
 
 NAVY, BG, TEXT, MUTED, GREEN, RED = "#1F3A5F", "#EEF2F7", "#1E2A38", "#6B7785", "#2E9E5B", "#C0392B"
 NO_WINDOW = 0x08000000
+
+
+def _test_copy():
+    try:
+        with open(os.path.join(APP_DIR, "update.json"), encoding="utf-8") as f:
+            return (json.load(f).get("branch") or "main") != "main"
+    except Exception:
+        return False
 
 
 def _missing():
@@ -95,6 +103,26 @@ def _log(text):
             f.write(text if text.endswith("\n") else text + "\n")
     except Exception:
         pass
+
+
+def _updating():
+    """ახლახან განახლდა და ახალი ვერსია ჯერ არ გახსნილა (წინა ვერსიის ასლი არსებობს)."""
+    try:
+        import updater
+        return not _test_copy() and bool(updater._load(updater.STATE).get("pending_ok"))
+    except Exception:
+        return False
+
+
+def _restore_previous():
+    """განახლების შემდეგ ბიბლიოთეკა ვერ დაყენდა (მაგ. პროქსი ბლოკავს) — წინა ვერსია ბრუნდება და იხსნება;
+    ადრე ასეთ კომპიუტერზე პროგრამა საერთოდ აღარ გაიხსნებოდა."""
+    try:
+        import updater
+        if updater.rollback_if_failed():
+            updater.relaunch()
+    except Exception as e:
+        _log(str(e))
 
 
 def ensure():
@@ -217,7 +245,10 @@ class InstallWindow:
 
     def _close(self):
         if self.result != "busy":
+            failed = self.result == "fail" and any(n for _m, _p, n in self.miss)
             self.root.destroy()
+            if failed and not _test_copy():
+                _restore_previous()          # მუშაობს მხოლოდ ახლახან განახლებულზე
             sys.exit(0)
 
     def _button(self, text, cmd, primary=False):
@@ -234,7 +265,8 @@ class InstallWindow:
     def _start(self):
         for w in self.btns.winfo_children():
             w.destroy()
-        self.title.configure(text="პროგრამა მზადდება პირველი გაშვებისთვის", fg=TEXT)
+        self.title.configure(text="ახალი ვერსია მზადდება" if _updating()
+                             else "პროგრამა მზადდება პირველი გაშვებისთვის", fg=TEXT)
         self.cv.itemconfigure(self.fill, fill="#2E6BD9")
         self.target = self.shown = 0.02
         self.result = "busy"
@@ -339,7 +371,8 @@ class InstallWindow:
         self.target = 1.0
         self.title.configure(text="მზადაა", fg=GREEN)
         self.status.configure(text="სამუშაო მაგიდაზე გაჩნდა ხატულა „გენერაცია“. პროგრამა იხსნება…")
-        threading.Thread(target=lambda: ud.create_shortcut(force=True), daemon=True).start()
+        if not _test_copy():          # საცდელი ასლი ძირითადი პროგრამის ხატულას არ უნდა ცვლიდეს
+            threading.Thread(target=lambda: ud.create_shortcut(force=True), daemon=True).start()
         self.root.after(1400, self._relaunch)
 
     def _relaunch(self):
@@ -359,8 +392,14 @@ class InstallWindow:
         self.result = "fail"
         self.title.configure(text="ვერ მოხერხდა", fg=RED)
         self.cv.itemconfigure(self.fill, fill=RED)
+        if _updating():
+            text += "\n„დახურვის“ შემდეგ წინა ვერსია გაიხსნება."
         self.status.configure(text=text)
         self._button("თავიდან ცდა", self._start, primary=True)
         self._button("დახურვა", self._close)
         if os.path.exists(LOG):
             self._button("ჟურნალი", lambda: ud.open_path(LOG))
+        # გრძელი შეცდომის ტექსტი ფიქსირებულ სიმაღლეში ღილაკებს აღარ უნდა ჭრიდეს
+        r = self.root
+        r.update_idletasks()
+        r.geometry(f"{self.W}x{max(250, r.winfo_reqheight())}")
