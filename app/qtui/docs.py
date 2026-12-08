@@ -21,7 +21,7 @@ from . import icons
 from . import palette as P
 from .pages import PageEditor
 from .widgets import Button, Card, Label, ScrollArea, elide, font, rrect, scrolling
-from .windows import PopMenu, Toast, ask_yes_no, show_error, show_info
+from .windows import PopMenu, Toast, show_error, show_info
 from .work import expand_paths, log_error, path_key
 
 KIND_COLOR = {"pending": "#A7B1BF", "contract": "#2E6BD9", "cover": "#7A4FD6", "letter": "#9B59B6",
@@ -58,6 +58,16 @@ def case_folder(files):
     if not found:
         return None
     return min(found.values(), key=lambda x: (-x[0], x[1]))[2]
+
+
+def ask_zip_path(win, folder):
+    """შენახვის ფანჯარა: დოკუმენტების საქაღალდე და სახელი „მასალები“ უკვე ჩაწერილი. "" — გაუქმდა.
+    არსებული ფაილის ჩანაცვლებაზე თავად Windows-ის ფანჯარა ეკითხება."""
+    path, _ = QFileDialog.getSaveFileName(win, "მასალების შენახვა", os.path.join(folder, ZIP_NAME), "ZIP (*.zip)")
+    if not path:
+        return ""
+    path = os.path.normpath(path)
+    return path if path.lower().endswith(".zip") else path + ".zip"
 
 
 def write_zip(paths, out):
@@ -268,7 +278,7 @@ class DocsFooter(QWidget):
         self.zip_btn = Button("ZIP-ად შენახვა", self.save_zip, "archive", bg=P.CARD, active="#E4ECFB", fg=color,
                               pt=9, padx=10, pady=5)
         self.zip_btn.tip = ("ეკრანზე ატვირთული ყველა დოკუმენტი ერთ ZIP ფაილში — „მასალები“,\n"
-                            "იმავე საქაღალდეში, სადაც დოკუმენტებია")
+                            "შენახვის ფანჯარა იხსნება იმ საქაღალდეში, სადაც დოკუმენტებია")
         row.addWidget(self.zip_btn, 1)
         v.addLayout(row)
         for b in (self.btn, self.zip_btn):
@@ -310,14 +320,10 @@ class DocsFooter(QWidget):
         if not paths:
             show_error(self.win, "ZIP", "დოკუმენტები ვეღარ მოიძებნა.")
             return
-        folder = case_folder(files)
-        if not folder:
-            show_error(self.win, "ZIP", "დოკუმენტების საქაღალდე ვეღარ მოიძებნა.")
+        out = ask_zip_path(self.win, case_folder(files) or os.path.expanduser("~"))
+        if not out:
             return
-        out = os.path.join(folder, ZIP_NAME)
-        if os.path.exists(out) and not ask_yes_no(self.win, "ZIP", "ამ საქაღალდეში „" + ZIP_NAME + "“ უკვე არის.\n\n"
-                                                  "ჩავანაცვლო ახლით?"):
-            return
+        folder, name = os.path.split(out)
         missing = len(files) - len(paths)
         self._zipping = True
         self.zip_btn.setEnabled(False)
@@ -327,10 +333,10 @@ class DocsFooter(QWidget):
             self.zip_btn.setEnabled(self._shown)
             if error is not None:
                 show_error(self.win, "ZIP", "ZIP ფაილი ვერ შეინახა" + (
-                    " — „" + ZIP_NAME + "“ სხვა პროგრამაშია გახსნილი." if isinstance(error, PermissionError)
+                    " — „" + name + "“ სხვა პროგრამაშია გახსნილი." if isinstance(error, PermissionError)
                     else ":\n" + str(error)))
                 return
-            Toast("✔  " + ZIP_NAME + " შენახულია", f"{len(paths)} დოკუმენტი → {folder}"
+            Toast("✔  " + name + " შენახულია", f"{len(paths)} დოკუმენტი → {folder}"
                   + (f"\n{missing} ფაილი ვეღარ მოიძებნა" if missing else ""), P.GREEN,
                   "საქაღალდის გახსნა", lambda: ud.open_path(folder), auto_close=7)
 
@@ -472,7 +478,7 @@ class _FileRow(QWidget):
         self.badge = _KindBadge()
         self.badge.clicked.connect(lambda _=False: panel.kind_menu(rec))
         h.addWidget(self.badge)
-        self.pages = Button("", lambda: panel.open_pages(rec), "pages", bg=P.CARD, active="#EEF3FB", fg=P.MUTED,
+        self.pages = Button("", lambda: panel.open_pages(rec), "doc_edit", bg=P.CARD, active="#EEF3FB", fg=P.MUTED,
                             pt=8, padx=5, pady=3)
         self.pages.tip = "დოკუმენტის ცვლილება (წაშლა, გადაადგილება, ამოტრიალება, გაერთიანება, DjVu → PDF)"
         h.addWidget(self.pages)
