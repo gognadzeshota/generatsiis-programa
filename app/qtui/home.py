@@ -415,7 +415,7 @@ class HomeScreen(Surface):
         self.theme_btn.tip = "დღის რეჟიმი" if dark else "ღამის რეჟიმი"
         h.addWidget(self.theme_btn)
         h.addSpacing(10)
-        self.edit_btn = Button("დოკუმენტის ცვლილება", win.open_editor, "pages", bg=P.HEAD_BTN, active=P.HEAD_BTN_H,
+        self.edit_btn = Button("დოკუმენტის ცვლილება", win.open_editor, "doc_edit", bg=P.HEAD_BTN, active=P.HEAD_BTN_H,
                                padx=14, pady=9, outside=P.NAVY)
         self.edit_btn.setFixedHeight(38)
         self.edit_btn.tip = "PDF / DjVu: წაშლა, გადაადგილება, ამოტრიალება, გაერთიანება, DjVu → PDF"

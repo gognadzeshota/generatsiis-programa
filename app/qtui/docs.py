@@ -275,7 +275,7 @@ class DocsFooter(QWidget):
                           padx=10, pady=5)
         self.btn.tip = "ყველა ჩაგდებული დოკუმენტის გახსნა"
         row.addWidget(self.btn, 1)
-        self.zip_btn = Button("ZIP-ად შენახვა", self.save_zip, "archive", bg=P.CARD, active="#E4ECFB", fg=color,
+        self.zip_btn = Button("ZIP", self.save_zip, "archive", bg=P.CARD, active="#E4ECFB", fg=color,
                               pt=9, padx=10, pady=5)
         self.zip_btn.tip = ("ეკრანზე ატვირთული ყველა დოკუმენტი ერთ ZIP ფაილში — „მასალები“,\n"
                             "შენახვის ფანჯარა იხსნება იმ საქაღალდეში, სადაც დოკუმენტებია")

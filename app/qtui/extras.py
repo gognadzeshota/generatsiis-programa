@@ -25,25 +25,45 @@ class _BannerHead(QWidget):
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
             self._d = e.globalPosition().toPoint() - self.banner.pos()
+            self._start = e.globalPosition().toPoint()
         e.accept()
 
     def mouseMoveEvent(self, e):
-        if self._d is not None:
+        if self._d is not None and not self.banner.collapsed:
             self.banner.drag_to(e.globalPosition().toPoint() - self._d)
         e.accept()
 
     def mouseReleaseEvent(self, e):
-        self._d = None
+        d, self._d = self._d, None
         e.accept()
+        if d is not None and self.banner.collapsed \
+                and (e.globalPosition().toPoint() - self._start).manhattanLength() < 8:
+            self.banner.expand()
+
+
+class _FoldButton(CloseButton):
+    """„ჩაკეცვა“ (ქვემოთ ისარი) — იგივე ქცევა, რაც ✕-ს."""
+
+    def __init__(self, cmd, parent=None):
+        super().__init__(cmd, parent)
+        self.tip = "ჩაკეცვა"
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        icons.draw(p, "down", 4, 4, 16, P.fg("#7A4B00" if self.hover else "#B0905A", "#FFF4D6"))
+        p.end()
 
 
 class BottomBanner(QWidget):
     """გაფრთხილებების ცალკე ფანჯარა: სამუშაო არის ქვედა მარჯვენა ნაწილში ნელა ამოცურდება (~0.65 წმ) და ისევე
     ჩადის. ბარათებს ზემოდან ედება და მათ ზომას/მოყვანილობას არ ცვლის (ადრე გამოჩენისას ფორმა პატარავდებოდა).
-    სათაურით გადაიწევა, ✕ ხურავს; ბევრი გაფრთხილება შიგნით გადაიხვევა."""
+    სათაურით გადაიწევა, ✕ ხურავს; ბევრი გაფრთხილება შიგნით გადაიხვევა.
+    HOLD წამში თავად იკეცება პატარა ზოლად „გაფრთხილება · N“ — დაწკაპუნებით ისევ იშლება (და ღია რჩება,
+    სანამ „ჩაკეცვას“ ან ✕-ს არ დააჭერენ)."""
     BG, FG, EDGE = "#FFF4D6", "#7A4B00", "#E8C36A"
     WIDTH, MAX_BODY, MS = 640, 170, 650
     PAD, MARGIN = 8, 4                  # PAD — ჩრდილის ადგილი
+    HOLD = 6000                         # მწმ — ამდენ ხანს ჩანს გაშლილი ახალი გაფრთხილება
 
     def __init__(self, host, host_layout=None):
         super().__init__(host)
@@ -56,6 +76,10 @@ class BottomBanner(QWidget):
         self.done = None
         self.drag_off = QPoint(0, 0)    # მომხმარებლის მიერ გადაწევა საწყისი ადგილიდან
         self.items = []
+        self.collapsed = False
+        self.hold = QTimer(self)
+        self.hold.setSingleShot(True)
+        self.hold.timeout.connect(self._auto_collapse)
         v = QVBoxLayout(self)
         v.setContentsMargins(self.PAD + 12, self.PAD + 6, self.PAD + 6, self.PAD + 8)
         v.setSpacing(4)
@@ -67,7 +91,9 @@ class BottomBanner(QWidget):
         self.title = Label("", self.FG, self.BG, bold=True)
         h.addWidget(self.title)
         h.addStretch(1)
-        x = CloseButton(self.hide_banner)
+        self.fold = _FoldButton(self.collapse)
+        h.addWidget(self.fold)
+        self.x = x = CloseButton(self.hide_banner)
         x.tip = "დახურვა"
         x.setCursor(Qt.PointingHandCursor)
         h.addWidget(x)
@@ -104,6 +130,12 @@ class BottomBanner(QWidget):
         self.title.setText(f"გაფრთხილება  ·  {len(lines)}" if len(lines) > 1 else "გაფრთხილება")
 
     def _fit(self):
+        if self.collapsed:
+            lay = self.head.layout()
+            lay.invalidate()
+            self.setFixedSize(lay.sizeHint().width() + 2 * self.PAD + 30,
+                              self.head.sizeHint().height() + 2 * self.PAD + 14)
+            return
         w = max(260, min(self.WIDTH, self.host.width() - 2 * self.MARGIN))
         text_w = w - 2 * self.PAD - 18 - 18
         body = 0
@@ -150,10 +182,43 @@ class BottomBanner(QWidget):
             if cb:
                 cb()
 
+    def _set_collapsed(self, on):
+        self.collapsed = on
+        self.area.setVisible(not on)
+        self.fold.setVisible(not on)
+        self.x.setVisible(not on)
+        self.head.setCursor(Qt.PointingHandCursor if on else Qt.SizeAllCursor)
+        self._fit()
+        self._place()
+
+    def _switch(self, on):
+        """ჩადის ქვემოთ და ამოდის მეორე სახით (გაშლილი ↔ ჩაკეცილი)."""
+        def swap():
+            if self.shown:
+                self._set_collapsed(on)
+                self._go(1.0)
+        self._go(0.0, swap)
+
+    def collapse(self):
+        self.hold.stop()
+        if self.shown and not self.collapsed:
+            self._switch(True)
+
+    def _auto_collapse(self):
+        if self.underMouse():             # კითხულობენ — ცოტა ხნით კიდევ ღია
+            self.hold.start(2000)
+        else:
+            self.collapse()
+
+    def expand(self):
+        if self.shown and self.collapsed:
+            self._switch(False)
+
     def show_lines(self, lines):
         text = "\n".join(lines)
         if text == self.text and self.shown and not self.timer.isActive():
             return
+        fresh = text != self.text or not self.shown       # ახალი გაფრთხილება — გაშლილად ჩანს
         self.shown = True
         if text != self.text:
             self.text = text
@@ -162,7 +227,11 @@ class BottomBanner(QWidget):
             self.vis = 0.0
         self.show()
         self.raise_()
-        self._fit()
+        if fresh:
+            self._set_collapsed(False)
+            self.hold.start(self.HOLD)
+        else:
+            self._fit()
         self.area.to_top()
         self._place()
         self._go(1.0)
@@ -171,6 +240,7 @@ class BottomBanner(QWidget):
         if not self.shown:
             return
         self.shown = False
+        self.hold.stop()
 
         def gone():
             if not self.shown:

@@ -456,7 +456,7 @@ class _EditorDrop(QWidget):
         self.setFixedHeight(220)
         v = QVBoxLayout(self)
         v.addStretch(1)
-        v.addWidget(IconView("pages", 40, P.BLUE, ctx="#EAF1FD"), 0, Qt.AlignHCenter)
+        v.addWidget(IconView("doc_edit", 40, P.BLUE, ctx="#EAF1FD"), 0, Qt.AlignHCenter)
         v.addSpacing(10)
         self.label = Label("ჩააგდე დოკუმენტები აქ\n(PDF, DjVu — ან დააწკაპუნე ასარჩევად)", P.BLUE, "#EAF1FD", pt=11)
         self.label.setAlignment(Qt.AlignCenter)
@@ -491,7 +491,7 @@ class PageEditor(ModernWindow):
     def __init__(self, win, path=None, on_done=None, case_files=(), in_case=None):
         cw = _Grid.CW + _Grid.GAP
         cols = max(4, min(6, (min(win.width() - 160, 1040) - 60) // cw))
-        super().__init__(win, "დოკუმენტის ცვლილება", "pages", P.BLUE, width=cols * cw + 60,
+        super().__init__(win, "დოკუმენტის ცვლილება", "doc_edit", P.BLUE, width=cols * cw + 60,
                          subtitle="წაშლა · გადაადგილება · ამოტრიალება · გაერთიანება · DjVu → PDF")
         self.on_done = on_done
         self.in_case = bool(path) if in_case is None else in_case
