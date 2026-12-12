@@ -381,23 +381,32 @@ class F:
     """ამოღებული ველი: მნიშვნელობა + წყაროები + შენიშვნა."""
     def __init__(self):
         self.cands = []          # (value, source)
+        self.quiet = []          # ტექსტები: სკანიდან წაკითხული განსხვავებული მნიშვნელობა — უხმო შენიშვნა
+        self.forced = None       # თუ დაყენებულია — ჩასაწერი მნიშვნელობა (მისამართი: ამონაწერი)
 
     def add(self, value, source):
         if value:
             self.cands.append((str(value).strip(), source))
 
     def add_if_same(self, value, source):
-        """წყარო მხოლოდ ადასტურებს (მაგ. ურბანულის წერილი, სადაც სხვა საკითხებიც წერია):
-        ემატება მხოლოდ მაშინ, თუ ემთხვევა უკვე ნაპოვნ მნიშვნელობას."""
+        """წყარო მხოლოდ ადასტურებს (მაგ. ურბანულის წერილი, სადაც სხვა საკითხებიც წერია, ან სკანის OCR):
+        ემატება მხოლოდ მაშინ, თუ ემთხვევა უკვე ნაპოვნ მნიშვნელობას. განსხვავებული მნიშვნელობა
+        ადრე უჩუმრად იკარგებოდა — ახლა ინახება უხმო შენიშვნად (ველზე ✔-ს არ აფუჭებს, მინიშნებაში ჩანს)."""
         if value and self.cands and str(value).strip() == self.best():
             self.cands.append((str(value).strip(), source))
             return True
         if value and not self.cands:
             self.cands.append((str(value).strip(), source))
             return True
+        if value:
+            v = str(value).strip()
+            self.quiet.append(f"{source}: სკანიდან წაიკითხა „{v}“" if "სკანი" in source
+                              else f"{source}: „{v}“ — განსხვავდება")
         return False
 
     def best(self):
+        if self.forced:
+            return self.forced
         if not self.cands:
             return None
         pool = [c for c in self.cands if c[1] in PRIORITY] or self.cands
@@ -417,6 +426,12 @@ class F:
 
     def info(self):
         return "; ".join(f"{s}: {v}" for v, s in self.cands)
+
+    def tip(self):
+        """მინიშნება ველის სტატუსზე: წყაროები + (თუ არის) სკანიდან წაკითხული განსხვავებული მნიშვნელობა."""
+        lines = [f"{s}:  {v}" for v, s in self.cands] or ["ვერცერთ დოკუმენტში ვერ მოიძებნა"]
+        lines += [f"ℹ {q}" for q in self.quiet]
+        return "\n".join(lines)
 
 
 def area_key(x):
@@ -985,6 +1000,14 @@ def parse_contract(doc: Doc, log=print):
         r["cert_area"] = m.group(1) if m else None
         m = re.search(r"(%s)" % CAD, re.sub(r"N%s" % CAD, "", seg))
         r["cert_code"] = m.group(1) if m else None
+    # მისამართი საკუთრების მოწმობიდან: „(მესაკუთრე და მისი მისამრთი)“-ის შემდეგ, „(შეზღუდვა…“-მდე.
+    # ეძებს მთელ ტექსტში (მოწმობა ყოველთვის ბოლო გვერდზე არ არის), ამიტომ გვერდის ადგილზე არ არის დამოკიდებული.
+    r["cert_address"] = None
+    m = re.search(r"მესაკუთრე\s*და\s*მისი\s*მისამ\S*\)\s*(.+?)\s*\(\s*შეზღუდვა", norm(txt), re.S)
+    if m:
+        ca = re.sub(r"\s+", " ", m.group(1)).strip(" ,.")
+        if ca:
+            r["cert_address"] = ca
     r["contract_text"] = s
     # --- სკანირებული გვერდები: რომელია ოქმი, რომელი მოწმობა, რომელი ხელშეკრულების პირველი გვერდი
     r["page_types"] = {}
@@ -1216,6 +1239,11 @@ def crop_pn(doc, pn):
 
 
 # ---------------------------------------------------------------- whole case
+_CONFLICT_LABELS = {"contract_date": "ხელშეკრულების თარიღი", "contract_num": "ხელშეკრულების ნომერი",
+                    "protocol_date": "ოქმის თარიღი", "protocol_num": "ოქმის ნომერი", "area": "ფართობი",
+                    "old_code": "თავდაპირველი საკადასტრო კოდი", "new_code": "ახალი საკადასტრო კოდი"}
+
+
 def process(paths, kinds=None, log=print):
     """paths: ფაილები; kinds: {path: kind} (ხელით შესწორებული). აბრუნებს (fields, extra)."""
     docs = []
@@ -1304,12 +1332,14 @@ def process(paths, kinds=None, log=print):
             extra["cert_no"] = c["cert_no"]
         if c.get("protocol_address") and not extra.get("protocol_address"):
             extra["protocol_address"] = c["protocol_address"]
+        if c.get("cert_address") and not extra.get("cert_address"):
+            extra["cert_address"] = c["cert_address"]
         contract_texts.append(c.get("contract_text") or "")
         fld["old_code"].add(c.get("cert_code"), "საკუთრების მოწმობა")
-        fld["old_code"].add(c.get("scan_cert_code"), "საკუთრების მოწმობა (სკანი)")
-        fld["protocol_date"].add(dkey(c.get("scan_protocol_date")), "საკუთრების მოწმობა (სკანი)")
-        fld["contract_date"].add(dkey(c.get("scan_contract_date")), "საკუთრების მოწმობა (სკანი)")
-        fld["area"].add(area_key(c.get("scan_cert_area")), "საკუთრების მოწმობა (სკანი)")
+        fld["old_code"].add_if_same(c.get("scan_cert_code"), "საკუთრების მოწმობა (სკანი)")
+        fld["protocol_date"].add_if_same(dkey(c.get("scan_protocol_date")), "საკუთრების მოწმობა (სკანი)")
+        fld["contract_date"].add_if_same(dkey(c.get("scan_contract_date")), "საკუთრების მოწმობა (სკანი)")
+        fld["area"].add_if_same(area_key(c.get("scan_cert_area")), "საკუთრების მოწმობა (სკანი)")
         fld["area"].add(area_key(c.get("cert_area")), "საკუთრების მოწმობა")
         if c.get("cond"):
             extra["cond"] = True
@@ -1355,7 +1385,7 @@ def process(paths, kinds=None, log=print):
         if nc and nc in l["codes"]:
             fld["new_code"].add_if_same(nc, "წერილი")
         # შესაბამისი მისამართი: ის ფრაზა, რომლის ფართობი/კოდი ჩვენსას ემთხვევა
-        key = _addr_key(extra.get("protocol_address") or extra.get("extract_address") or "")
+        key = _addr_key(extra.get("extract_address") or extra.get("protocol_address") or extra.get("cert_address") or "")
         for pl in l["places"]:
             area_ok = ar and _same_area(pl["area"], ar)
             code_ok = oc and oc in pl["codes"]
@@ -1366,13 +1396,13 @@ def process(paths, kinds=None, log=print):
                     fld["area"].add_if_same(ar, "წერილი")
                 break
 
-    # --- მისამართი (ბრძანებაში ჩასაწერი ფორმით): წყარო — ოქმი/მოწმობა, ფორმულირება — წერილიდან
-    pa = extra.get("protocol_address")
-    if pa and _addr_incomplete(pa) and extra.get("extract_address"):
-        # ოქმის PDF-ში ნომერი ზოგჯერ არ იკითხება („…ქუჩა   ის მიმდებარედ“) — ვიღებთ ამონაწერის მისამართს
-        extra["protocol_address"] = None
-        extra.setdefault("notes", []).append(f"ოქმის მისამართს ნომერი აკლია („{pa}“) — აღებულია ამონაწერიდან.")
-    base_addr = extra.get("protocol_address") or extra.get("extract_address")
+    # --- მისამართი (წ-1): წყაროები რიგით — ძველი ამონაწერი, ოქმი, საკუთრების მოწმობა. ჩასაწერი ტექსტი პირველიდანაა
+    # (ამონაწერი), დანარჩენები მას ადარდება მნიშვნელობით. ერთი წყარო მისამართისთვის არასაკმარისია („⚠ 1 წყარო“).
+    srcs = [(lb, raw) for lb, raw in (("ამონაწერი", extra.get("extract_address")),
+                                      ("ოქმი", extra.get("protocol_address")),
+                                      ("საკუთრების მოწმობა", extra.get("cert_address"))) if raw]
+    base = next(((lb, raw) for lb, raw in srcs if not _addr_incomplete(raw)), None)
+    base_addr = base[1] if base else None
     # v40: ძველ ამონაწერში მისამართს „მიმდებარედ“ ახლავს → წერილშიც „…-ის მიმდებარედ“ (და არა „…-ში“), მაშინაც კი,
     # თუ ოქმში/წერილის ფორმულირებაში ეს სიტყვა არ წერია. ადრე ოქმის ფორმა იმარჯვებდა: „მოსკოვის გამზირის №38-ში“
     near_old = bool(re.search(r"მიმდებარედ\s*\.?\s*$", extra.get("extract_address") or ""))
@@ -1381,19 +1411,39 @@ def process(paths, kinds=None, log=print):
         if letter_addr and "მიმდებარედ" not in letter_addr:
             letter_addr = None                      # წერილის ფორმულირებას „მიმდებარედ“ აკლია — ვაგებთ თავად
         extra.setdefault("notes", []).append("ძველ ამონაწერში მისამართს „მიმდებარედ“ ახლავს — წერილშიც ასე ჩაიწერა.")
-    if letter_addr:
-        if extra.get("protocol_address"):
-            fld["address"].add(letter_addr, "ოქმი")
-        fld["address"].add(letter_addr, "წერილი (ფორმულირება)")
-    elif base_addr:
-        fld["address"].add(address_to_locative(base_addr),
-                           ("ოქმი" if extra.get("protocol_address") else "ამონაწერი") + " — გადაამოწმეთ ბრუნვა")
+    if base_addr:
+        addr_val = letter_addr or address_to_locative(base_addr)
+        fa = fld["address"]
+        for lb, raw in srcs:
+            if base and raw == base[1] and lb == base[0]:
+                fa.add(addr_val, lb)
+                continue
+            r = _addr_cmp(base[1], raw)
+            if r == "same":
+                fa.add(addr_val, lb)
+            elif r == "partial" or _addr_incomplete(raw):
+                fa.quiet.append(f"{lb}: მისამართი სრულად არ იკითხება („{raw}“) — შედარებაში არ მონაწილეობს")
+            else:
+                fa.add(address_to_locative(raw), lb)
+                extra["warnings"].append(f"მისამართი განსხვავდება: {base[0]} — „{base[1]}“, {lb} — „{raw}“.")
+        if fa.status() == "conflict":
+            fa.forced = addr_val
+    elif srcs:
+        extra["warnings"].append("მისამართი ვერც ერთ დოკუმენტში სრულად ვერ წაიკითხა — შეავსეთ ხელით.")
 
     # OCR-ით წაკითხულ ნომერს ვიყენებთ მხოლოდ მაშინ, თუ სხვა წყარო არ გვაქვს
     # (სკანზე „N-885“ ხშირად „719“-ად იკითხება), ან თუ ემთხვევა.
+    # წ-3: ერთი ციფრის განსხვავება (ზედმეტი/დაკარგული/შეცვლილი) OCR-ის შეცდომაა და დადასტურებად ითვლება;
+    # უფრო დიდი განსხვავება — მხოლოდ უხმო შენიშვნა.
     if c_ocr:
-        if not fld["contract_num"].cands or c_ocr == fld["contract_num"].best():
+        cb = fld["contract_num"].best()
+        if not cb or c_ocr == cb:
             fld["contract_num"].add(c_ocr, "ხელშეკრულება (სკანი)")
+        elif _near_num(c_ocr, cb):
+            fld["contract_num"].add(cb, "ხელშეკრულება (სკანი)")
+            fld["contract_num"].quiet.append(f"ხელშეკრულება (სკანი): სკანიდან წაიკითხა „{c_ocr}“ — ერთი ციფრით განსხვავდება, OCR-ის უზუსტობად ჩაითვალა")
+        else:
+            fld["contract_num"].quiet.append(f"ხელშეკრულება (სკანი): სკანიდან წაიკითხა „{c_ocr}“")
 
     # --- ვალდებულების ნომერი: ძველი ამონაწერიდან; სწორია ის, სადაც ხელშეკრულების/ოქმის
     #     ნომერი ან საკუთრების მოწმობის ნომერი წერია. ახალ ამონაწერშიც უნდა იძებნებოდეს.
@@ -1452,13 +1502,6 @@ def process(paths, kinds=None, log=print):
                        + f". შეთავაზებულია {best} (მხოლოდ შეზღუდვის ტექსტით) — გადაამოწმეთ ამონაწერში.")
             extra["warnings"].append(msg)
 
-    # --- ხელშეკრულების მონაცემების შედარება ძველ ამონაწერთან (მისამართი)
-    if old and old.get("address") and extra.get("contract_text"):
-        core = squash(re.sub(r"^ქალაქი\s+\S+\s*,?", "", old["address"]))
-        core = re.sub(r"\(.*?\)", "", core)
-        if core and core[:20] not in extra["contract_text"]:
-            extra["warnings"].append(f"ძველი ამონაწერის მისამართი („{old['address']}“) ხელშეკრულებაში ზუსტად ვერ მოიძებნა — გადაამოწმეთ.")
-
     # --- თავფურცელი
     for d in by.get("cover", []):
         c = parse_cover(d)
@@ -1508,6 +1551,13 @@ def process(paths, kinds=None, log=print):
     for d in docs:
         if d.kind == "other":
             extra["warnings"].append(f"ფაილის ტიპი ვერ განისაზღვრა: {d.name}")
+    # წ-2: ორი ტექსტური დოკუმენტი ერთმანეთს არ ემთხვევა → გაფრთხილება (მისამართს თავისი ტექსტი აქვს, ზემოთ)
+    for k, label in _CONFLICT_LABELS.items():
+        f = fld.get(k)
+        if f and k != "address" and f.status() == "conflict":
+            extra["warnings"].append(f"{label}: დოკუმენტები ერთმანეთს არ ემთხვევა — "
+                                     + "; ".join(f"{sv} — {v}" for v, sv in f.cands)
+                                     + f". ჩაიწერა: {f.best()}.")
     return fld, extra
 
 
@@ -1552,6 +1602,46 @@ def _addr_key(a: str) -> str:
     return k[:-2] if len(k) > 6 else k
 
 
+_ADDR_TYPES = {"ქალაქი", "ქ", "თბილისი", "თბილისში", "ქუჩა", "ქუჩის", "ქუჩაზე", "გამზირი", "გამზირის", "გამზ",
+               "ჩიხი", "ჩიხის", "მიმდებარედ", "მიმდებარე", "N", "No", "ის", "ში", "ზე"}
+
+
+def _aq_stem(w):
+    for suf in ("ისა", "ის", "ზე", "ში", "ს"):
+        if w.endswith(suf) and len(w) - len(suf) >= 3:
+            return w[:-len(suf)]
+    return w
+
+
+def _aq_norm(a):
+    """მისამართი შესადარებლად — მნიშვნელობით და არა ტექსტით: ქალაქი/ქუჩა/გამზირი/№/მიმდებარედ ქრება,
+    ნომერი ცალკე, ბრუნვის დაბოლოება იჭრება (წერეთლის ≈ წერეთელი-ს ფუძე)."""
+    a = re.sub(r"\(.*?\)", " ", a or "")
+    a = re.sub(r"[Nn№#]\s*o?\.?\s*(?=\d)", " ", a)
+    toks = re.findall(r"\d+|[ა-ჰ]+", a)
+    nums = {t for t in toks if t.isdigit()}
+    words = [_aq_stem(t) for t in toks if not t.isdigit() and t not in _ADDR_TYPES]
+    return nums, words
+
+
+def _addr_cmp(a, b):
+    """„same“ — ერთი და იგივე მისამართი (ჩაწერის ფორმა არ აქვს მნიშვნელობა; თავკიდური „კ.“ = „კოტე“);
+    „partial“ — ერთს ნომერი აკლია (ტექნიკურად არ იკითხება), დანარჩენი თავსდება; „diff“ — განსხვავებული."""
+    na, wa = _aq_norm(a)
+    nb, wb = _aq_norm(b)
+    small, big = (wa, wb) if len(wa) <= len(wb) else (wb, wa)
+
+    def hit(w):
+        return any(w == x or (len(w) == 1 and x.startswith(w)) or (len(x) == 1 and w.startswith(x)) for x in big)
+    if not small or not all(hit(w) for w in small):
+        return "diff"
+    if na == nb:
+        return "same"
+    if not na or not nb:
+        return "partial"
+    return "diff"
+
+
 def _addr_incomplete(a):
     """„თბილისი … ქუჩა ის მიმდებარედ“ — „-ის“ ცალკე დგას, ნომერი დაკარგულია."""
     return bool(re.search(r"(?:^|\s)-?ის\s+მიმდებარ", a or ""))
@@ -1561,6 +1651,19 @@ def _similar_num(a, b):
     """OCR-ის შეცდომის დაშვებით: იგივე სიგრძე და მაქსიმუმ 1 განსხვავებული ციფრი."""
     a, b = re.sub(r"\D", "", a or ""), re.sub(r"\D", "", b or "")
     return len(a) == len(b) and a and sum(x != y for x, y in zip(a, b)) <= 1
+
+
+def _near_num(a, b):
+    """OCR-ის შეცდომა: რიცხვებს შორის მაქსიმუმ ერთი ციფრის განსხვავება — შეცვლილი, ზედმეტი ან დაკარგული
+    (885-719-32447 ↔ 885-19-32447). ადრე _similar_num მხოლოდ ერთი ციფრის ჩანაცვლებას ხედავდა."""
+    a, b = re.sub(r"\D", "", a or ""), re.sub(r"\D", "", b or "")
+    if not a or not b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) <= 1
+    if len(a) > len(b):
+        a, b = b, a
+    return any(b[:i] + b[i + 1:] == a for i in range(len(b)))
 
 
 def _same_area(a, b):

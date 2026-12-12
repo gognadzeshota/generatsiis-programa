@@ -278,7 +278,7 @@ class SwapScreen(CaseScreen):
             if k == "address":
                 self.auto_addr = val                   # (ლექსიკონი: ხელით შესწორების ამოცნობა)
             e.set_value(val)
-            tip = "\n".join(f"{s}:  {v}" for v, s in f.cands) or "ვერცერთ დოკუმენტში ვერ მოიძებნა"
+            tip = f.tip()
             self._status(k, f.status(), tip, len(f.cands))
         self._set_more("\n".join(f"{d} ; {q}" for d, q in extra.get("apps", [])[1:]))
         self.more_manual = False

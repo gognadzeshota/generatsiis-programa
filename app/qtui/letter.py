@@ -215,7 +215,7 @@ class Slot(FormCard):
             if k == "address":
                 self.auto_addr = value
             e.set_value(value)
-            tip = "\n".join(f"{s}:  {v}" for v, s in f.cands) or "ვერცერთ დოკუმენტში ვერ მოიძებნა"
+            tip = f.tip()
             self._status(k, f.status(), tip, len(f.cands))
         crop = extra.get("date_crop")
         if crop is not None:

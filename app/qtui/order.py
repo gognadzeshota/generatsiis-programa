@@ -352,7 +352,7 @@ class OrderScreen(CaseScreen):
                 self.auto_addr = value               # (ლექსიკონი: ხელით შესწორების ამოცნობა)
             self.fields[k].set_value(value)
             self.sources[k] = f.cands
-            tip = "\n".join(f"{s}:  {v}" for v, s in f.cands) or "ვერცერთ დოკუმენტში ვერ მოიძებნა"
+            tip = f.tip()
             self._set_status(k, f.status(), tip)
         self.fields["oblig_num"].set_values(extra.get("oblig_cands") or [])
         if self.fields["oblig_num"].text() and not extra.get("oblig_verified"):

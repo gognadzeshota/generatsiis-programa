@@ -446,7 +446,7 @@ class SendScreen(CaseScreen):
         for k, e in self.fields.items():
             f = fld[k]
             e.set_value(fix_symbols(f.best() or ""))
-            tip = "\n".join(f"{s}:  {v}" for v, s in f.cands) or "ვერცერთ დოკუმენტში ვერ მოიძებნა"
+            tip = f.tip()
             self._status(k, f.status(), tip, len(f.cands))
         self._set_more("\n".join(f"{d} ; {q}" for d, q in extra.get("apps", [])[1:]))
         self.more_manual = False
