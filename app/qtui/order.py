@@ -56,6 +56,8 @@ class OrderScreen(CaseScreen):
         self.jobs = 0
         self.auto_addr = ""
         self.restore_manual = None
+        self.engine_warnings = []     # engine-ის გაფრთხილებები (ზოლში მათ დინამიკური ხაზები ემატება)
+        self.fee_warned = False
         super().__init__(win, key)
         self.proc_timer = QTimer(self)
         self.proc_timer.setSingleShot(True)
@@ -251,6 +253,32 @@ class OrderScreen(CaseScreen):
     def _fee_clicked(self, value):
         self.set_fee(value)
         self.fee_warn.setText("")
+        if self.fee_warned:                      # ზოლში ეწერა „საფასური არჩეული არ არის“ — ახლა უნდა გაქრეს
+            self.fee_warned = False
+            lines = self._warn_lines()
+            if lines:
+                self.banner.show_lines(lines)
+            else:
+                self.banner.hide_banner()
+
+    def _warn_lines(self):
+        """ზოლის ხაზები: engine-ის გაფრთხილებები + ის, რაც ფორმიდან ჩანს (აკლია დოკუმენტი, საფასური, პირადი ნომერი).
+        ადრე ეს უკანასკნელნი მხოლოდ „შექმნის“ დაჭერისას ჩანდა."""
+        lines = list(self.engine_warnings)
+        kinds = {f["kind"] for f in self.docs.files}
+        miss = [n for k, n in (("contract", "ხელშეკრულება"), ("extract", "ამონაწერი")) if k not in kinds]
+        if miss:
+            lines.insert(0, "აკლია: " + ", ".join(miss))
+        for name, pn in self.get_persons():
+            if pn and len(pn) not in (9, 11):
+                lines.append(f"{name}: პირადი ნომერი {len(pn)}-ნიშნაა.")
+        rep = self._rep_value()
+        if rep and rep[0] and len(rep[1]) != 11:
+            lines.append(f"წარმომადგენლის პირადი ნომერი {len(rep[1])}-ნიშნაა (უნდა იყოს 11).")
+        if not self.fee():
+            lines.append("საფასური არჩეული არ არის.")
+            self.fee_warned = True
+        return lines
 
     def _cond_toggle(self):
         self.cond_code.setEnabled(self.cond_check.isChecked())
@@ -341,6 +369,8 @@ class OrderScreen(CaseScreen):
         self._cond_toggle()
         self.crop_side.clear()
         self.banner.hide_banner()
+        self.engine_warnings = []
+        self.fee_warned = False
         self.extra = {}
         self.auto_addr = ""
         self.filling = False
@@ -403,7 +433,9 @@ class OrderScreen(CaseScreen):
                 self.rep_crop.pm = None
         self.filling = False
         self._rep_toggle()
-        warnings = extra.get("warnings") or []
+        self.engine_warnings = extra.get("warnings") or []
+        self.fee_warned = False
+        warnings = self._warn_lines()
         if warnings:
             self.banner.show_lines(warnings)
         for k, val in manual.items():

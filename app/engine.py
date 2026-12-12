@@ -653,7 +653,7 @@ def process_send(paths, kinds=None, log=print):
         if len(nums) > 1:
             extra["warnings"].append("ჩაგდებულია რამდენიმე სხვადასხვა ბრძანება — წერილში ერთი ბრძანება იწერება; დატოვეთ საჭირო.")
     if not orders:
-        extra["warnings"].append("ხელმოწერილი ბრძანება ვერ მოიძებნა — ჩააგდეთ ბრძანების PDF (ან შეცვალეთ ფაილის ტიპი ფერად ნიშანზე).")
+        extra["warnings"].append("ხელმოწერილი ბრძანება ვერ მოიძებნა — ჩააგდეთ ბრძანების PDF (ან შეცვალეთ დოკუმენტის ტიპი ფერად ნიშანზე).")
     if len(extra["apps"]) > 1:
         extra["warnings"].append(f"ბრძანება {len(extra['apps'])} განცხადებაზეა — წერილში ყველა ჩაიწერება.")
     return fld, extra
@@ -1295,7 +1295,8 @@ def process(paths, kinds=None, log=print):
     old = new = None
     if len(ex) == 1:
         old = new = ex[0]
-        extra["warnings"].append("მხოლოდ ერთი ამონაწერია — ძველიც და ახალიც მისგან აიღება.")
+        extra["warnings"].append("ჩაგდებულია მხოლოდ ერთი ამონაწერი — ძველი და ახალი საკადასტრო კოდი, ფართობი და მესაკუთრეები "
+                                 "ერთსა და იმავე ამონაწერიდანაა აღებული. თუ ნაკვეთი გაერთიანებულია, ჩააგდეთ მეორე ამონაწერიც.")
     elif len(ex) >= 2:
         old, new = _pick_extracts(ex, ccodes, extra["warnings"])
     if old:
@@ -1455,12 +1456,10 @@ def process(paths, kinds=None, log=print):
             elif "სკანი" in lb:            # OCR-ის განსხვავება — უხმო შენიშვნა (წ-2)
                 fa.quiet.append(f"{lb}: სკანიდან წაიკითხა „{raw}“")
             else:
+                # განსხვავება ველის ჩიპზე („⚠ განსხვავება“ + წყაროები მინიშნებაში) ჩანს — ზოლში აღარ იწერება
                 fa.add(raw if lb == "ურბანულის წერილი" else address_to_locative(raw), lb)
-                extra["warnings"].append(f"მისამართი განსხვავდება: {base[0]} — „{base[1]}“, {lb} — „{raw}“.")
         if fa.status() == "conflict":
             fa.forced = addr_val
-    elif srcs:
-        extra["warnings"].append("მისამართი ვერც ერთ დოკუმენტში სრულად ვერ წაიკითხა — შეავსეთ ხელით.")
 
     # OCR-ით წაკითხულ ნომერს ვიყენებთ მხოლოდ მაშინ, თუ სხვა წყარო არ გვაქვს
     # (სკანზე „N-885“ ხშირად „719“-ად იკითხება), ან თუ ემთხვევა.
@@ -1578,17 +1577,20 @@ def process(paths, kinds=None, log=print):
     reps = {p for _, p, _ in extra["poa_cands"]}
     for name, pn in extra["applicants"]:
         if ow and pn not in ow and pn not in reps:
-            extra["warnings"].append(f"განმცხადებელი {name} ({pn}) ახალ ამონაწერში მესაკუთრედ არ ფიგურირებს.")
+            msg = f"განმცხადებელი {name} ({pn}) ახალ ამონაწერში მესაკუთრედ არ ფიგურირებს."
+            if not extra.get("has_poa"):
+                msg += " მინდობილობა ჩაგდებული არ არის — თუ ის წარმომადგენელია, ჩააგდეთ მინდობილობა."
+            extra["warnings"].append(msg)
     for d in docs:
         if d.kind == "other":
-            extra["warnings"].append(f"ფაილის ტიპი ვერ განისაზღვრა: {d.name}")
+            extra["warnings"].append(f"დოკუმენტის ტიპი ვერ განისაზღვრა: {d.name}")
     # წ-2: ორი ტექსტური დოკუმენტი ერთმანეთს არ ემთხვევა → გაფრთხილება (მისამართს თავისი ტექსტი აქვს, ზემოთ)
-    for k, label in _CONFLICT_LABELS.items():
+    # განსხვავება ველის ჩიპზე ჩანს (⚠ განსხვავება), ამიტომ ზოლში აღარ იწერება.
+    # მხოლოდ სკანიდან (OCR) წაკითხული მნიშვნელობა ჩიპზე ჩვეულებრივ „⚠ 1 წყარო“-ს ჰგავს — ზოლში ცალკე ვაფრთხილებთ
+    for k, label in {**_CONFLICT_LABELS, "address": "მისამართი"}.items():
         f = fld.get(k)
-        if f and k != "address" and f.status() == "conflict":
-            extra["warnings"].append(f"{label}: დოკუმენტები ერთმანეთს არ ემთხვევა — "
-                                     + "; ".join(f"{sv} — {v}" for v, sv in f.cands)
-                                     + f". ჩაიწერა: {f.best()}.")
+        if f and f.cands and all("სკანი" in sv for _, sv in f.cands):
+            extra["warnings"].append(f"{label}: მხოლოდ სკანიდან (OCR) წაიკითხა — გადაამოწმეთ დოკუმენტში.")
     return fld, extra
 
 
