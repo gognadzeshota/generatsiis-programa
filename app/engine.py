@@ -918,6 +918,12 @@ def parse_letter(doc: Doc):
         tail = n[m.end():m.end() + 250]
         r["places"].append({"address": norm(m.group(1)), "area": m.group(2).rstrip(".").replace(",", "."),
                             "codes": CAD_RE.findall(tail)})
+    # ფართო ფორმა (მხოლოდ შესადარებლად): „… არსებულ 34.00 კვ.მ.“, „… მდებარე 66.00 კვ.მ.“ (ჩაწერის ფორმა სხვადასხვაა)
+    r["places_all"] = []
+    for m in re.finditer(r"(ქ\.\s*თბილისში\s*,.*?)\s+(?:არსებულ\w*|მდებარე)\s+([\d.,]+)\s*კვ", n):
+        tail = n[m.end():m.end() + 250]
+        r["places_all"].append({"address": norm(m.group(1)), "area": m.group(2).rstrip(".").replace(",", "."),
+                                "codes": CAD_RE.findall(tail)})
     r["codes"] = CAD_RE.findall(n)
     r["text"] = squash(n)
     return r
@@ -947,14 +953,27 @@ def parse_contract(doc: Doc, log=print):
     m = re.search(r"ფართიკვმ(\d+(?:\.\d+)?)", s)
     r["protocol_area"] = m.group(1) if m else None
     r["protocol_address"] = None
-    for pg in doc.pages[:2]:
+    r["protocol_address_ocr"] = None
+    for pi, pg in enumerate(doc.pages[:2]):
         i = pg.find("აუქციონის №")
         if i < 0:
             i = pg.find("ქონების მონაცემები")
         if i >= 0:
             m = re.search(r"მისამართი[ \t:]+([^\n]+)", pg[i:])
             if m:
-                r["protocol_address"] = norm(m.group(1)); break
+                r["protocol_address"] = norm(m.group(1))
+                # ზოგ ოქმში ტექსტურ ფენას ნომერი („46-“) საერთოდ არ აქვს (ეკრანზე ჩანს, ტექსტად — არა): ვკითხულობთ OCR-ით
+                if _addr_incomplete(r["protocol_address"]) and not doc.page_is_scan(pi):
+                    try:
+                        raw = doc.ocr_page(pi)
+                        ms = re.findall(r"მისამართ\w*\s*[:：]?\s*([^\n]+)", raw)
+                        for cand in reversed(ms):          # პირველი „მისამართი“ განმცხადებლისაა, ქონების — ბოლო
+                            if re.search(r"\d", cand) and re.search(r"[ა-ჰ]{4,}", cand):
+                                r["protocol_address_ocr"] = norm(cand).strip(" ,.")
+                                break
+                    except Exception:
+                        pass
+                break
     m = re.search(r"საკადასტროკოდი(%s)" % CAD, s)
     r["protocol_code"] = m.group(1) if m else None
     # საკუთრების მოწმობა (ოქმისა და ხელშეკრულების ნომერი/თარიღები)
@@ -1332,6 +1351,8 @@ def process(paths, kinds=None, log=print):
             extra["cert_no"] = c["cert_no"]
         if c.get("protocol_address") and not extra.get("protocol_address"):
             extra["protocol_address"] = c["protocol_address"]
+        if c.get("protocol_address_ocr") and not extra.get("protocol_address_ocr"):
+            extra["protocol_address_ocr"] = c["protocol_address_ocr"]
         if c.get("cert_address") and not extra.get("cert_address"):
             extra["cert_address"] = c["cert_address"]
         contract_texts.append(c.get("contract_text") or "")
@@ -1369,6 +1390,7 @@ def process(paths, kinds=None, log=print):
 
     # --- წერილი: მხოლოდ ადასტურებს ოქმის/მოწმობის/ამონაწერის მონაცემებს
     letter_addr = None
+    letter_place = None
     for d in by.get("letter", []):
         l = parse_letter(d)
         fld["letter_num"].add(l["num"], "წერილი")
@@ -1386,6 +1408,9 @@ def process(paths, kinds=None, log=print):
             fld["new_code"].add_if_same(nc, "წერილი")
         # შესაბამისი მისამართი: ის ფრაზა, რომლის ფართობი/კოდი ჩვენსას ემთხვევა
         key = _addr_key(extra.get("extract_address") or extra.get("protocol_address") or extra.get("cert_address") or "")
+        for pl in l.get("places_all", []):          # შედარებისთვის (წ-1): ფართობით/კოდით შესაბამისი ადგილი
+            if not letter_place and ((ar and _same_area(pl["area"], ar)) or (oc and oc in pl["codes"])):
+                letter_place = pl["address"]
         for pl in l["places"]:
             area_ok = ar and _same_area(pl["area"], ar)
             code_ok = oc and oc in pl["codes"]
@@ -1400,7 +1425,9 @@ def process(paths, kinds=None, log=print):
     # (ამონაწერი), დანარჩენები მას ადარდება მნიშვნელობით. ერთი წყარო მისამართისთვის არასაკმარისია („⚠ 1 წყარო“).
     srcs = [(lb, raw) for lb, raw in (("ამონაწერი", extra.get("extract_address")),
                                       ("ოქმი", extra.get("protocol_address")),
-                                      ("საკუთრების მოწმობა", extra.get("cert_address"))) if raw]
+                                      ("ოქმი (სკანიდან)", extra.get("protocol_address_ocr")),
+                                      ("საკუთრების მოწმობა", extra.get("cert_address")),
+                                      ("ურბანულის წერილი", letter_place)) if raw]
     base = next(((lb, raw) for lb, raw in srcs if not _addr_incomplete(raw)), None)
     base_addr = base[1] if base else None
     # v40: ძველ ამონაწერში მისამართს „მიმდებარედ“ ახლავს → წერილშიც „…-ის მიმდებარედ“ (და არა „…-ში“), მაშინაც კი,
@@ -1422,9 +1449,13 @@ def process(paths, kinds=None, log=print):
             if r == "same":
                 fa.add(addr_val, lb)
             elif r == "partial" or _addr_incomplete(raw):
+                if lb == "ოქმი" and extra.get("protocol_address_ocr"):
+                    continue                       # ნომერი OCR-ით წაიკითხა — ცალკე წყაროა
                 fa.quiet.append(f"{lb}: მისამართი სრულად არ იკითხება („{raw}“) — შედარებაში არ მონაწილეობს")
+            elif "სკანი" in lb:            # OCR-ის განსხვავება — უხმო შენიშვნა (წ-2)
+                fa.quiet.append(f"{lb}: სკანიდან წაიკითხა „{raw}“")
             else:
-                fa.add(address_to_locative(raw), lb)
+                fa.add(raw if lb == "ურბანულის წერილი" else address_to_locative(raw), lb)
                 extra["warnings"].append(f"მისამართი განსხვავდება: {base[0]} — „{base[1]}“, {lb} — „{raw}“.")
         if fa.status() == "conflict":
             fa.forced = addr_val
@@ -1632,8 +1663,13 @@ def _addr_cmp(a, b):
     small, big = (wa, wb) if len(wa) <= len(wb) else (wb, wa)
 
     def hit(w):
-        return any(w == x or (len(w) == 1 and x.startswith(w)) or (len(x) == 1 and w.startswith(x)) for x in big)
-    if not small or not all(hit(w) for w in small):
+        # ბრუნვის დაბოლოებით განსხვავებული ფორმა („ტერიტორია“ ≈ „ტერიტორიის“) — საერთო საწყისით
+        return any(w == x or (len(w) == 1 and x.startswith(w)) or (len(x) == 1 and w.startswith(x))
+                   or (min(len(w), len(x)) >= 4 and (w.startswith(x) or x.startswith(w))) for x in big)
+    # წერილში დეფისი ზოგჯერ იკარგება („თუმანიშვილიწერეთლის“) — ასოების გაერთიანებული სტრიქონიც ვადაროთ
+    ja, jb = "".join(wa), "".join(wb)
+    joined_ok = min(len(ja), len(jb)) >= 6 and (ja.startswith(jb) or jb.startswith(ja))
+    if not small or not (joined_ok or all(hit(w) for w in small)):
         return "diff"
     if na == nb:
         return "same"
