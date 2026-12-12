@@ -96,7 +96,7 @@ class Slot(FormCard):
                 h.addWidget(self.lex.btn)
             else:
                 h.addStretch(1)
-            e.edited.connect(lambda kk=k: self._status(kk, "manual", "შეცვლილია ხელით"))
+            e.edited.connect(lambda kk=k: self._edited(kk))
             rl.addWidget(holder)
             self.fields[k], self.chips[k] = e, chip
             if k == "contract_date":                # ხელნაწერი თარიღის სურათი — ველის გვერდით
@@ -169,7 +169,7 @@ class Slot(FormCard):
                 win.after(0, view.job_finished)
                 return
             try:
-                fld, extra = engine.process(paths, kinds, log=lambda m: None)
+                fld, extra = engine.process(paths, kinds, log=lambda m: None, purpose="letter")
             except Exception:
                 tb = traceback.format_exc()
                 log_error(tb)
@@ -223,7 +223,7 @@ class Slot(FormCard):
         self.apply_manual(manual)
         kinds = {f["kind"] for f in self.docs.files}
         miss = [n for k, n in (("contract", "ხელშეკრულება"), ("extract", "ამონაწერი")) if k not in kinds]
-        w = [x for x in extra.get("warnings", []) if "სარეგისტრაციო ნომერი" not in x and "ვალდებულ" not in x]
+        w = list(extra.get("warnings", []))            # engine (purpose="letter") წერილისთვის უადგილოს არ აბრუნებს
         if miss:
             w.insert(0, "აკლია: " + ", ".join(miss))
         self.warn_list = w
@@ -234,6 +234,10 @@ class Slot(FormCard):
             self.fields[k].set_value(val)
             self._status(k, "manual", "შეცვლილია ხელით (ხელახალი დამუშავებისას შენარჩუნდა)")
 
+    def _edited(self, k):
+        self._status(k, "manual", "შეცვლილია ხელით")
+        self.view.warn_soon()                          # ძველი/ახალი კოდის შედარება ხელით შესწორებას უნდა მისდევდეს
+
 
 class LetterScreen(CaseScreen):
     def __init__(self, win, key="letter"):
@@ -241,6 +245,9 @@ class LetterScreen(CaseScreen):
         self.jobs = 0
         self._dl_manual = False
         super().__init__(win, key)
+        self._wtimer = QTimer(self)
+        self._wtimer.setSingleShot(True)
+        self._wtimer.timeout.connect(self._update_banner)
         self.add_slot()
 
     # ================================================================ აგება
@@ -366,6 +373,11 @@ class LetterScreen(CaseScreen):
     def _fee_clicked(self, value):
         self.set_fee(value)
         self.recalc()
+        self._update_banner()
+
+    def warn_soon(self):
+        """ხელით შესწორების შემდეგ ზოლი ~0.5 წმ-ში ახლდება (ყოველ ასოზე არა)."""
+        self._wtimer.start(500)
 
     # ================================================================ კონფიგურაციები
     def add_slot(self):
@@ -480,7 +492,7 @@ class LetterScreen(CaseScreen):
     def refresh_shared(self):
         """განცხადება და ახალი ს.კ. — ყველა კონფიგურაციის შედეგებიდან."""
         self._update_mode()
-        covers, qns, codes, warns = [], [], [], []
+        covers, qns, codes = [], [], []
         for s in self.slots:
             if not s.result:
                 continue
@@ -509,22 +521,43 @@ class LetterScreen(CaseScreen):
             self.sfields["new_code"].set_value(fix_symbols(codes[0][0]))
             self._s_status("new_code", "conflict" if len(vals) > 1 else ("ok" if len(codes) > 1 else "single"),
                            "\n".join(f"{s}: {v}" for v, s in codes))
-            if len(vals) > 1:
-                warns.append("კონფიგურაციების ახალ ამონაწერებში სხვადასხვა საკადასტრო კოდია: "
-                             + ", ".join(sorted(vals)))
-        for s in self.slots:
-            if s.result:
-                old, new = s.fields["old_code"].text().strip(), self.sfields["new_code"].text().strip()
-                if old and new and old == new:
-                    warns.append(f"კონფ. №{s.idx}: ძველი და ახალი საკადასტრო კოდი ერთნაირია — წერილში წერია "
-                                 "„გაერთიანების შედეგად მოექცა …“; გადაამოწმეთ.")
-        many = len(self.slots) > 1
-        warns = [(f"კონფ. №{s.idx}: " if many else "") + x for s in self.slots for x in s.warn_list] + warns
+        self._update_banner()
+        self.recalc()
+
+    def _update_banner(self):
+        """გაფრთხილებების ზოლი: კონფიგურაციების გაფრთხილებები + ის, რაც საერთო ბარათიდან ჩანს.
+        ხელახლა გამოითვლება ყოველი დამუშავების, ხელით შესწორების და საფასურის არჩევის შემდეგ — გასწორებული
+        გაფრთხილება ზოლიდან თავად ქრება (ადრე ზოლი მხოლოდ დამუშავებისას ახლდებოდა)."""
+        done = [s for s in self.slots if s.result]
+        if not done:
+            self.banner.hide_banner()
+            return
+        many = len(done) > 1
+        warns = [(f"კონფ. №{s.idx}: " if many else "") + x for s in done for x in s.warn_list]
+        # თავფურცლის გარეშე განცხადების თარიღი/ნომერი და პასუხის ვადა ვერ დგინდება (ერთი თავფურცელი საკმარისია)
+        by_hand = self.schips["cover_date"].text == MANUAL and self.schips["qn"].text == MANUAL
+        if not by_hand and not any(f["kind"] == "cover" for s in done for f in s.docs.files):
+            warns.insert(0, "აკლია: განცხადების თავფურცელი — განცხადების თარიღი და ნომერი შეავსეთ ხელით.")
+        vals = {v for s in done for v, src in s.result[0]["new_code"].cands if src == "ახალი ამონაწერი"}
+        if len(vals) > 1:
+            warns.append("კონფიგურაციების ახალ ამონაწერებში სხვადასხვა საკადასტრო კოდია: " + ", ".join(sorted(vals))
+                         + ". წერილში ერთი ამჟამინდელი კოდი იწერება — გადაამოწმეთ.")
+        new = self.sfields["new_code"].text().strip()
+        for s in done:
+            # ერთი ამონაწერისას ამას engine-ის გაფრთხილება ფარავს (extract_count == 1)
+            if (s.result[1].get("extract_count") or 0) < 2:
+                continue
+            old = s.fields["old_code"].text().strip()
+            if old and new and old == new:
+                warns.append((f"კონფ. №{s.idx}: " if many else "")
+                             + "ძველი და ახალი საკადასტრო კოდი ერთნაირია, წერილში კი წერია, რომ ნაკვეთი გაერთიანების "
+                               "შედეგად მოექცა ახალ საკადასტრო ერთეულში — გადაამოწმეთ ამონაწერები.")
+        if not self.fee() and not parse_date(self.deadline.text()):
+            warns.append("საფასური არჩეული არ არის — პასუხის ვადა ვერ დაითვლება.")
         if warns:
             self.banner.show_lines(warns)
         else:
             self.banner.hide_banner()
-        self.recalc()
 
     def _s_status(self, k, st, tip):
         set_status(self.sfields[k], self.schips[k], st, SHARED_STATUS[st])
@@ -534,6 +567,7 @@ class LetterScreen(CaseScreen):
         self._s_status(k, "manual", "შეცვლილია ხელით")
         if k == "cover_date":
             self.recalc()
+        self.warn_soon()
 
     # ================================================================ ვადა
     def _dl_edited(self):

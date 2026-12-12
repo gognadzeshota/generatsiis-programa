@@ -57,11 +57,13 @@ class OrderScreen(CaseScreen):
         self.auto_addr = ""
         self.restore_manual = None
         self.engine_warnings = []     # engine-ის გაფრთხილებები (ზოლში მათ დინამიკური ხაზები ემატება)
-        self.fee_warned = False
         super().__init__(win, key)
         self.proc_timer = QTimer(self)
         self.proc_timer.setSingleShot(True)
         self.proc_timer.timeout.connect(self.process)
+        self.warn_timer = QTimer(self)               # ხელით შესწორების შემდეგ ზოლის განახლება (ყოველ ასოზე არა)
+        self.warn_timer.setSingleShot(True)
+        self.warn_timer.timeout.connect(self._refresh_banner)
         self.reset_form()
 
     # ================================================================ აგება
@@ -175,13 +177,14 @@ class OrderScreen(CaseScreen):
         card.v.addStretch(1)                        # შიგთავსი ბარათში ვერტიკალურად შუაშია (იხ. _group)
         card.v.addSpacing(8)
         self.cond_check = Check("ხელშეკრულებაში არის მისასვლელის პირობა")
-        self.cond_check.toggled.connect(lambda _on: self._cond_toggle())
+        self.cond_check.toggled.connect(lambda _on: (self._cond_toggle(), self._warn_soon()))
         card.v.addWidget(self.cond_check)
         card.v.addSpacing(4)
         row = QHBoxLayout()
         row.setSpacing(6)
         row.addWidget(Label("მისასვლელი ნაკვეთის ს.კ.:", P.MUTED, pt=9))
         self.cond_code = LineField()
+        self.cond_code.edited.connect(self._warn_soon)
         row.addWidget(self.cond_code)
         row.addStretch(1)
         card.v.addLayout(row)
@@ -208,7 +211,7 @@ class OrderScreen(CaseScreen):
         card.v.addWidget(self.persons)
         card.v.addSpacing(8)
         self.rep_check = Check("საქმეს ჰყავს წარმომადგენელი (მინდობილი პირი)")
-        self.rep_check.clicked.connect(lambda _=False: self._rep_toggle())
+        self.rep_check.clicked.connect(lambda _=False: (self._rep_toggle(), self._warn_soon()))
         card.v.addWidget(self.rep_check)
 
         self.rep_row = QWidget()
@@ -253,32 +256,71 @@ class OrderScreen(CaseScreen):
     def _fee_clicked(self, value):
         self.set_fee(value)
         self.fee_warn.setText("")
-        if self.fee_warned:                      # ზოლში ეწერა „საფასური არჩეული არ არის“ — ახლა უნდა გაქრეს
-            self.fee_warned = False
-            lines = self._warn_lines()
-            if lines:
-                self.banner.show_lines(lines)
-            else:
-                self.banner.hide_banner()
+        self._refresh_banner()                   # ზოლში ეწერა „საფასური არჩეული არ არის“ — ახლა უნდა გაქრეს
+
+    # რომელი დოკუმენტი რომელ ველებს ავსებს: დოკუმენტი „აკლია“ მხოლოდ მაშინ, თუ ამ ველებიდან რომელიმე ცარიელია
+    # (ხელით შევსებულზე ზოლი ტყუილად აღარ ამახსოვრებს)
+    NEEDED_DOCS = (("contract", "ხელშეკრულება", ("contract_date", "contract_num", "protocol_date", "protocol_num")),
+                   ("extract", "ამონაწერი", ("address", "area", "old_code", "new_code", "oblig_num")),
+                   ("cover", "თავფურცელი", ("cover_date", "qn")),
+                   ("letter", "ურბანულის წერილი", ("letter_date", "letter_num")))
 
     def _warn_lines(self):
-        """ზოლის ხაზები: engine-ის გაფრთხილებები + ის, რაც ფორმიდან ჩანს (აკლია დოკუმენტი, საფასური, პირადი ნომერი).
-        ადრე ეს უკანასკნელნი მხოლოდ „შექმნის“ დაჭერისას ჩანდა."""
+        """ზოლის ხაზები: engine-ის გაფრთხილებები + ის, რაც ფორმიდან ჩანს (აკლია დოკუმენტი, პირადი ნომერი,
+        წარმომადგენელი, მე-2 პუნქტი, საფასური). ეს ხაზები ფორმის ყოველი შესწორების შემდეგ თავიდან გამოითვლება."""
         lines = list(self.engine_warnings)
         kinds = {f["kind"] for f in self.docs.files}
-        miss = [n for k, n in (("contract", "ხელშეკრულება"), ("extract", "ამონაწერი")) if k not in kinds]
+        persons = self.get_persons()
+        miss = []
+        for kind, name, keys in self.NEEDED_DOCS:
+            if kind in kinds:
+                continue
+            filled = all(self.fields[k].text().strip() for k in keys)
+            if kind == "cover":
+                filled = filled and bool(persons)
+            if not filled:
+                miss.append(name)
         if miss:
             lines.insert(0, "აკლია: " + ", ".join(miss))
-        for name, pn in self.get_persons():
+        elif not persons and "cover" in kinds:
+            lines.append("განმცხადებელი თავფურცლიდან ვერ ამოიკითხა — პირების ველი შეავსეთ ხელით.")
+        for name, pn in persons:
             if pn and len(pn) not in (9, 11):
-                lines.append(f"{name}: პირადი ნომერი {len(pn)}-ნიშნაა.")
+                lines.append(f"{name}: პირადი ნომერი ან საიდენტიფიკაციო კოდი {len(pn)}-ნიშნაა (უნდა იყოს 11 ან 9 ციფრი).")
         rep = self._rep_value()
-        if rep and rep[0] and len(rep[1]) != 11:
-            lines.append(f"წარმომადგენლის პირადი ნომერი {len(rep[1])}-ნიშნაა (უნდა იყოს 11).")
+        if rep is not None:
+            rname, rpn = rep
+            if not rname and not rpn:
+                if not (self.extra.get("has_poa") and not self.extra.get("poa_cands")):   # ამ შემთხვევას engine ფარავს
+                    lines.append("„წარმომადგენელი“ მონიშნულია, მაგრამ მისი სახელი და პირადი ნომერი არ არის შევსებული.")
+            elif not rname:
+                lines.append("წარმომადგენლის სახელი ცარიელია.")
+            elif len(rpn) != 11:
+                lines.append(f"წარმომადგენლის პირადი ნომერი {len(rpn)}-ნიშნაა (უნდა იყოს 11)." if rpn
+                             else "წარმომადგენლის პირადი ნომერი ცარიელია (უნდა იყოს 11 ციფრი).")
+        elif self.extra.get("has_poa"):
+            lines.append("ჩაგდებულია მინდობილობა, მაგრამ „წარმომადგენელი“ მონიშნული არ არის — ბრძანებაში "
+                         "წარმომადგენელი არ ჩაიწერება.")
+        if self.cond_check.isChecked() and not engine.CAD_RE.fullmatch(render.num(self.cond_code.text())):
+            lines.append("მე-2 პუნქტის (მისასვლელი) საკადასტრო კოდი ცარიელია ან არასწორი ფორმატისაა.")
         if not self.fee():
-            lines.append("საფასური არჩეული არ არის.")
-            self.fee_warned = True
+            lines.append("საფასური არჩეული არ არის — ბრძანებაში საფასურის პუნქტი ვერ ჩაიწერება.")
         return lines
+
+    def _warn_soon(self, *_):
+        t = getattr(self, "warn_timer", None)    # ფორმის აგებისას ტაიმერი ჯერ არ არსებობს
+        if t is not None:
+            t.start(500)
+
+    def _refresh_banner(self):
+        """ზოლის თავიდან გამოთვლა: გასწორებული გაფრთხილება თავად ქრება, ახალი — ჩნდება."""
+        if self.filling or not self.extra:       # დოკუმენტები ჯერ არ დამუშავებულა — ზოლი ცარიელი ფორმაზე არ ჩანს
+            return
+        lines = self._warn_lines()
+        if lines:
+            self.banner.show_lines(lines)
+        else:
+            self.banner.hide_banner()
 
     def _cond_toggle(self):
         self.cond_code.setEnabled(self.cond_check.isChecked())
@@ -370,7 +412,7 @@ class OrderScreen(CaseScreen):
         self.crop_side.clear()
         self.banner.hide_banner()
         self.engine_warnings = []
-        self.fee_warned = False
+        self.warn_timer.stop()
         self.extra = {}
         self.auto_addr = ""
         self.filling = False
@@ -434,13 +476,10 @@ class OrderScreen(CaseScreen):
         self.filling = False
         self._rep_toggle()
         self.engine_warnings = extra.get("warnings") or []
-        self.fee_warned = False
-        warnings = self._warn_lines()
-        if warnings:
-            self.banner.show_lines(warnings)
         for k, val in manual.items():
             self.fields[k].set_value(val)
             self._set_status(k, "manual", "შეცვლილია ხელით (ხელახალი დამუშავებისას შენარჩუნდა)")
+        self._refresh_banner()                   # ხელით შენარჩუნებული ველების შემდეგ — რომ „აკლია“ მათ ითვალისწინებდეს
         self.scroll.to_top()
 
     def _edited(self, key):
@@ -490,6 +529,7 @@ class OrderScreen(CaseScreen):
         return (self.rep_name.text().strip(), re.sub(r"\D", "", self.rep_pn.text()))
 
     def preview_persons(self):
+        self._warn_soon()
         s = render.persons_phrase(self.get_persons(), self._rep_value())
         self.preview_box.label.setText(
             ("ბრძანებაში ჩაიწერება:  „…ასევე, " + s + " … განცხადებისა…“") if s else

@@ -218,7 +218,10 @@ class BottomBanner(QWidget):
         text = "\n".join(lines)
         if text == self.text and self.shown and not self.timer.isActive():
             return
-        fresh = text != self.text or not self.shown       # ახალი გაფრთხილება — გაშლილად ჩანს
+        # გაშლილად ჩანს მხოლოდ ნამდვილად ახალი გაფრთხილება. ხაზის გაქრობა (მომხმარებელმა გაასწორა) ზოლს თავიდან
+        # არ აშლის — ადრე ყოველი შესწორება ჩაკეცილ ზოლს ისევ ხსნიდა
+        old_lines = set(self.text.split("\n")) if self.text else set()
+        fresh = not self.shown or bool(set(lines) - old_lines)
         self.shown = True
         if text != self.text:
             self.text = text
