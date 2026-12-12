@@ -136,11 +136,40 @@ class Doc:
         with PDF_LOCK:
             raw = [p.get_text(sort=True) for p in self.pdf]
         self.pages = [fix_text(t) for t in raw]
+        # სკანი უცხო (გაფუჭებული) უხილავი ტექსტური ფენით: ტექსტს ვუგულებელვყოფთ და გვერდს OCR წაიკითხავს
+        self.junk = set()
+        for i, t in enumerate(self.pages):
+            if self._junk_layer(i, t):
+                self.pages[i] = ""
+                self.junk.add(i)
         self.ocr = {}            # page index -> text
         self.boxes = {}          # page index -> (words, image)
         self.angle = {}          # page index -> მობრუნების კუთხე, რომლითაც OCR წაიკითხა
         self.ocr_hi = {}         # page index -> მაღალი გარჩევადობის OCR (მხოლოდ საჭიროებისას)
         self.kind = None
+
+    def _junk_layer(self, i, t):
+        """სკანირებულ გვერდს (მთელ გვერდზე სურათი) ზოგჯერ სკანერი უხილავ „ტექსტურ ფენას“ ამატებს, რომელშიც
+        ქართული ასოების ნაცვლად უაზრო სიმბოლოებია (ნოტარიუსის მინდობილობა „დანართი.pdf“: 3 გვერდზე ქართული
+        ასო 0 ცალი, ლათინური/სასვენი ნიშნები — ათასობით). ადრე ასეთ ფაილს პროგრამა ტექსტურად თვლიდა,
+        OCR-ს არ უშვებდა და ტიპად „სხვა“ რჩებოდა. ახლა: ტექსტი ≥ 80 ნიშანია, ასოებს შორის ქართული 20%-ზე
+        ნაკლებია და გვერდს სურათი ფარავს (≥ 50%) → ფენა უვარგისია. ჩვეულებრივი ტექსტური PDF (სურათის გარეშე)
+        და კარგი ქართული ფენის მქონე სკანი (ქართული ≈ 95–100%) ამას არ ეხება."""
+        t = t or ""
+        if len(t.strip()) < 80:
+            return False
+        alpha = sum(1 for c in t if c.isalpha())
+        if alpha < 30 or _geo(t) / alpha >= 0.2:
+            return False
+        try:
+            with PDF_LOCK:
+                pg = self.pdf[i]
+                area = max(1.0, pg.rect.width * pg.rect.height)
+                cover = max([max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1]) / area
+                             for b in (im["bbox"] for im in pg.get_image_info())] or [0.0])
+        except Exception:
+            return False
+        return cover >= 0.5
 
     @property
     def text(self):
