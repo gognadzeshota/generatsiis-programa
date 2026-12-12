@@ -6,9 +6,9 @@ Ctrl+C/V/X/A/Z/Y ქართულ განლაგებაზეც მუ�
 import sys
 import time
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPalette, QPen, QTextCursor, QTextOption
-from PySide6.QtWidgets import (QAbstractButton, QFrame, QLineEdit, QPlainTextEdit,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QFrame, QLineEdit, QPlainTextEdit,
                                QSizePolicy, QWidget)
 
 from . import icons
@@ -510,13 +510,19 @@ class ChoiceButton(QAbstractButton):
 
 
 class Chip(QWidget):
-    """სტატუსის ნიშანი: „✔ 2 წყარო“ — პირველი სიმბოლო ხატულად იხატება; text ორიგინალს ინახავს."""
+    """სტატუსის ნიშანი: „✔ 2 წყარო“ — პირველი სიმბოლო ხატულად იხატება; text ორიგინალს ინახავს.
+    source — ველი, რომლის მნიშვნელობასაც ნიშანი ეკუთვნის (set_status სვამს): ნიშანზე დაწკაპუნება ამ მნიშვნელობას
+    ბუფერში აკოპირებს (Ctrl+F-ით ხელშეკრულებაში სწრაფად შესამოწმებლად); მინიშნება წყაროებს აჩვენებს."""
     PADX = 7
+    COPY_HINT = "დაწკაპუნება — ველის მნიშვნელობის კოპირება"
+    COPIED_MS = 900
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.text = ""
-        self.tip = ""
+        self._tip = ""
+        self.source = None
+        self.copied = False
         self.color = P.MUTED
         self.fill = P.CARD
         self.alpha = 1.0
@@ -525,6 +531,51 @@ class Chip(QWidget):
         fm = QFontMetrics(self.f)
         self.setFixedHeight(fm.height() + 6)
         self._resize()
+
+    @property
+    def tip(self):
+        """მინიშნება = წყაროები (გარედან იწერება) + მოქმედების შეხსენება, თუ ველის კოპირება შესაძლებელია."""
+        if self.source is None or not self.text:
+            return self._tip
+        return (self._tip + "\n\n" if self._tip else "") + "⧉ " + self.COPY_HINT
+
+    @tip.setter
+    def tip(self, value):
+        self._tip = value
+
+    def _value(self):
+        try:
+            return (self.source.text() or "").strip() if self.source is not None else ""
+        except RuntimeError:                     # ველი უკვე წაშლილია
+            return ""
+
+    def _update_cursor(self):
+        self.setCursor(Qt.PointingHandCursor if self.source is not None and self.text else Qt.ArrowCursor)
+
+    def mousePressEvent(self, e):
+        if self.source is not None and self.text:
+            e.accept()
+        else:
+            super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() != Qt.LeftButton or self.source is None or not self.text:
+            return super().mouseReleaseEvent(e)
+        e.accept()
+        value = self._value()
+        if not value or not self.rect().contains(e.position().toPoint()):
+            return                               # ცარიელი ველი ან დაჭერა ნიშნის გარეთ აშვებული — არაფერი
+        QApplication.clipboard().setText(value)
+        self.copied = True
+        self.update()
+        QTimer.singleShot(self.COPIED_MS, self._copied_off)
+
+    def _copied_off(self):
+        try:
+            self.copied = False
+            self.update()
+        except RuntimeError:                     # ნიშანი ამასობაში წაიშალა (ახალი ქეისი)
+            pass
 
     def _parts(self):
         t = self.text
@@ -542,6 +593,7 @@ class Chip(QWidget):
         old, self.text, self.color, self.alpha = self.text, text, color, 1.0
         if old != text:
             self._resize()
+        self._update_cursor()
         self.update()
         return old
 
@@ -561,6 +613,12 @@ class Chip(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setOpacity(self.alpha)
+        if self.copied:                           # კოპირების დადასტურება: ზომა იგივეა, განლაგება არ იძვრის
+            p.fillPath(rrect(self.rect(), 8), QColor(P.bg("#1E7A45")))
+            s = QFontMetrics(self.f).height() - 1
+            icons.draw(p, "check", (self.width() - s) / 2, (self.height() - s) / 2, s, "#FFFFFF")
+            p.end()
+            return
         p.fillPath(rrect(self.rect(), 8), QColor(P.bg(self.fill)))
         icon, rest = self._parts()
         color = P.fg(self.color, self.fill)
@@ -583,6 +641,7 @@ def set_status(field, chip, st, txt):
     """ველი „აინთება“ სტატუსის ფერით და თანდათან ღიავდება; რამდენიმე ველი ერთად — მცირე ტალღით."""
     import time
     fbg, cbg, cfg = ST[st]
+    chip.source = field                          # ნიშანზე დაწკაპუნება ველის მნიშვნელობას აკოპირებს
     now = time.perf_counter()
     _wave[1] = _wave[1] + 1 if now - _wave[0] < 0.06 else 0
     _wave[0] = now
@@ -596,6 +655,7 @@ def set_status(field, chip, st, txt):
     else:
         field.animate_fill([cbg, fbg], 950, delay)
     if chip.text == txt:
+        chip._update_cursor()
         chip.color = cfg
         chip.animate_fill(chip_bg, 300)
         return

@@ -13,7 +13,7 @@ sys.path.insert(0, APP_DIR)
 
 import userdata as ud  # noqa: E402
 
-VERSION = "68"
+VERSION = "69"
 
 
 def test_copy():

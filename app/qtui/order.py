@@ -94,9 +94,10 @@ class OrderScreen(CaseScreen):
         cl = QVBoxLayout(column)
         cl.setContentsMargins(0, 0, 0, 0)
         cl.setSpacing(10)
-        cl.addWidget(self._group("registry"))
-        cl.addWidget(self._build_point2())
-        cl.addStretch(1)
+        # ორივე ბარათი თანაბრად იზიდავს თავისუფალ ადგილს: ზედა კიდე „განცხადების“ ბარათის კიდეს ემთხვევა,
+        # ქვედა — მის ქვედა კიდეს (ადრე ქვემოთ ცარიელი ადგილი რჩებოდა); შიგთავსი ბარათში შუაშია
+        cl.addWidget(self._group("registry", center=True), 1)
+        cl.addWidget(self._build_point2(), 1)
         grid.addWidget(column, 2, 1)
         grid.addWidget(self._build_persons(), 3, 0, 1, 2)
         grid.setRowStretch(4, 1)
@@ -131,9 +132,11 @@ class OrderScreen(CaseScreen):
         card.v.addLayout(row)
         return card
 
-    def _group(self, key):
+    def _group(self, key, center=False):
         title, color, fields = GROUPS[key]
         card = FormCard(title, color)
+        if center:
+            card.v.addStretch(1)                    # შიგთავსი სათაურის ქვეშ ვერტიკალურად შუაშია
         for k, label in fields:
             card.v.addSpacing(8)
             card.v.addWidget(Label(label, P.MUTED, pt=9))
@@ -160,11 +163,14 @@ class OrderScreen(CaseScreen):
             if k == "contract_date":                # ხელნაწერი თარიღის სურათი — ველის გვერდით
                 self.crop_side = SideCrop(card, holder,
                                           lambda ee=e, cc=chip: ee.width() + 8 + max(cc.width(), 90))
+        if center:
+            card.v.addSpacing(8)                    # ქვედა დაშორება = ზედას (სათაურსა და პირველ წარწერას შორის 8)
         card.v.addStretch(1)
         return card
 
     def _build_point2(self):
         card = FormCard("მე-2 პუნქტი  —  მისასვლელის პირობა", "#C2417A")
+        card.v.addStretch(1)                        # შიგთავსი ბარათში ვერტიკალურად შუაშია (იხ. _group)
         card.v.addSpacing(8)
         self.cond_check = Check("ხელშეკრულებაში არის მისასვლელის პირობა")
         self.cond_check.toggled.connect(lambda _on: self._cond_toggle())
@@ -177,10 +183,18 @@ class OrderScreen(CaseScreen):
         row.addWidget(self.cond_code)
         row.addStretch(1)
         card.v.addLayout(row)
-        card.v.addSpacing(4)
         self.cond_info = Label("", P.MUTED, pt=9, wrap=True)
+        self.cond_info.setContentsMargins(0, 4, 0, 0)
+        self.cond_info.hide()                       # ტექსტი მხოლოდ „პირობა ვერ მოიძებნა“-ზე ჩანს (_cond_note)
         card.v.addWidget(self.cond_info)
+        card.v.addSpacing(8)
+        card.v.addStretch(1)
         return card
+
+    def _cond_note(self, text):
+        """„პირობა ნაპოვნია“ წარწერა აღარ გვჭირდება (ჩამრთველი ისედაც მონიშნულია) — ცარიელი წარწერა არ იკავებს ადგილს."""
+        self.cond_info.setText(text)
+        self.cond_info.setVisible(bool(text))
 
     def _build_persons(self):
         card = FormCard("განმცხადებელი / მესაკუთრეები / წარმომადგენელი", "#D9822B")
@@ -323,7 +337,7 @@ class OrderScreen(CaseScreen):
             e.set_fill("#FFFFFF")
         self.cond_check.setChecked(False)
         self.cond_code.set_value("")
-        self.cond_info.setText("")
+        self._cond_note("")
         self._cond_toggle()
         self.crop_side.clear()
         self.banner.hide_banner()
@@ -365,8 +379,7 @@ class OrderScreen(CaseScreen):
             self.crop_side.show_crop(crop)
         self.cond_check.setChecked(bool(extra.get("cond")))
         self.cond_code.set_value(fld["cond_code"].best() or "")
-        self.cond_info.setText("✓ პირობა ნაპოვნია" if extra.get("cond")
-                               else "პირობა ვერ მოიძებნა — მე-2 პუნქტი ამოიშლება")
+        self._cond_note("" if extra.get("cond") else "პირობა ვერ მოიძებნა — მე-2 პუნქტი ამოიშლება")
         self._cond_toggle()
         pc = extra.get("poa_cands") or []
         has_poa = bool(extra.get("has_poa"))
