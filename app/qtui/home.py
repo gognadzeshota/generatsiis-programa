@@ -111,10 +111,6 @@ class Overview(Card):
         top.setSpacing(14)
         self.cal = Calendar()
         top.addWidget(self.cal)
-        top.addStretch(1)
-        grip = IconView("grip", 18, "#A3ADBA")
-        grip.tip = "გადაათრიეთ — ბარათი კონფიგურაციისგან განცალკევდება (და ისევ მის წინ დადგება)"
-        top.addWidget(grip, 0, Qt.AlignTop)
         tx = QVBoxLayout()
         tx.setContentsMargins(0, 6, 0, 0)
         tx.setSpacing(0)
@@ -124,6 +120,10 @@ class Overview(Card):
         tx.addWidget(self.date)
         tx.addStretch(1)
         top.addLayout(tx, 1)
+        # გადასათრევი სახელური — მარჯვენა კუთხეში (როგორც სხვა განყოფილებებს)
+        grip = IconView("grip", 18, "#A3ADBA")
+        grip.tip = "გადაათრიეთ — ბარათი კონფიგურაციისგან განცალკევდება (და ისევ მის წინ დადგება)"
+        top.addWidget(grip, 0, Qt.AlignTop)
         v.addLayout(top)
         v.addSpacing(12)
         v.addWidget(Line())

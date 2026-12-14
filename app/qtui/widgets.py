@@ -671,15 +671,20 @@ class _Tip(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._watch)
 
-    def popup(self, owner, text, pos):
+    def popup(self, owner, text, pos, below=False):
+        """pos — წერტილი ეკრანზე. below=True: ღილაკის ქვეშ, ცენტრში (მაუსს არ მისდევს)."""
         self.text, self.owner = text, owner
         fm = QFontMetrics(self.f)
         br = fm.boundingRect(0, 0, 420, 2000, Qt.TextWordWrap, text)
         self.resize(br.width() + 20, br.height() + 12)
         scr = QApplication.screenAt(pos) or QApplication.primaryScreen()
         g = scr.availableGeometry()
-        x = max(g.left(), min(pos.x() + 10, g.right() - self.width()))
-        y = pos.y() + 18
+        if below:
+            x = max(g.left(), min(pos.x() - self.width() // 2, g.right() - self.width()))
+            y = pos.y() + 6
+        else:
+            x = max(g.left(), min(pos.x() + 10, g.right() - self.width()))
+            y = pos.y() + 18
         if y + self.height() > g.bottom():
             y = pos.y() - self.height() - 8
         self.move(x, y)
@@ -724,7 +729,14 @@ class _TipFilter(QObject):
             if text:
                 if _TipFilter.box is None:
                     _TipFilter.box = _Tip()
-                _TipFilter.box.popup(obj, text, e.globalPos())
+                box = _TipFilter.box
+                if at is None:
+                    # ერთი ღილაკის მინიშნება — ღილაკის ქვეშ, ერთხელ; მოძრავი მაუსი მას არ ეხება (არ „ჭედავს“)
+                    if box.isVisible() and box.owner is obj:
+                        return True
+                    box.popup(obj, text, obj.mapToGlobal(QPoint(obj.width() // 2, obj.height())), below=True)
+                else:
+                    box.popup(obj, text, e.globalPos())
                 return True
         elif t in (QEvent.MouseButtonPress, QEvent.Wheel, QEvent.WindowDeactivate):
             if _TipFilter.box is not None and _TipFilter.box.isVisible():

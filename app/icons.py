@@ -68,6 +68,36 @@ def _arc(cx, cy, r, a0, a1, n=26):
     import math
     return [(cx + r * math.cos(math.radians(a0 + (a1 - a0) * i / n)),
              cy - r * math.sin(math.radians(a0 + (a1 - a0) * i / n))) for i in range(n + 1)]
+def _crescent(c1=(12.0, 12.0), r1=8.5, c2=(17.6, 6.4), r2=7.0, n=40):
+    """ნამგლის კონტური: გარე წრის რკალი (შიდა წრის საპირისპირო მხარეს) + შიდა წრის რკალი (გარე წრის შიგნით).
+    წერტილები — ბადე 24×24 (y ქვემოთ), როგორც დანარჩენი ხატულები."""
+    x1, y1 = c1
+    x2, y2 = c2
+    dx, dy = x2 - x1, y2 - y1
+    d = math.hypot(dx, dy)
+    a = (r1 * r1 - r2 * r2 + d * d) / (2 * d)
+    h = math.sqrt(r1 * r1 - a * a)
+    mx, my = x1 + a * dx / d, y1 + a * dy / d
+    ia = (mx + h * dy / d, my - h * dx / d)           # გადაკვეთის ორი წერტილი
+    ib = (mx - h * dy / d, my + h * dx / d)
+
+    def ang(c, p):
+        return math.atan2(p[1] - c[1], p[0] - c[0])
+
+    def arc(c, r, t0, t1, mid):
+        """t0 → t1 რკალი (რომელიმე მიმართულებით), რომელიც `mid` კუთხეზე გადის."""
+        span = (t1 - t0) % (2 * math.pi)
+        if (mid - t0) % (2 * math.pi) > span:          # საპირისპირო მხარე
+            span = span - 2 * math.pi
+        return [(c[0] + r * math.cos(t0 + span * k / n), c[1] + r * math.sin(t0 + span * k / n))
+                for k in range(n + 1)]
+
+    away = math.atan2(dy, dx) + math.pi                # გარე რკალი — შიდა წრის საპირისპიროდ
+    outer = arc(c1, r1, ang(c1, ia), ang(c1, ib), away)
+    inner = arc(c2, r2, ang(c2, ib), ang(c2, ia), math.atan2(-dy, -dx))
+    return outer + inner[1:-1]
+
+
 SHAPES = {
     "mail": [
         ("path", [(3, 5.5), (21, 5.5), (21, 18.5), (3, 18.5)], R, True),
@@ -225,7 +255,7 @@ SHAPES = {
     "undo": [("path", [(9, 5), (4.5, 9.5), (9, 14)], 1.4, False),
              ("path", [(4.5, 9.5), (14.5, 9.5), (19.5, 12.5), (19.5, 15.5), (14.5, 19)], [0, 4, 4, 4, 0], False)],
     # დღის/ღამის რეჟიმის ღილაკი: მთვარე (ნამგალი) და მზე (წრე + 8 სხივი)
-    "moon": [("path", _arc(12, 12, 8.5, 50, 310, n=44) + _arc(22, 12, 7.94, 235.1, 124.9, n=26), 0, True)],
+    "moon": [("path", _crescent(), 0, True)],
     "sun": [("circle", (12, 12), 3.9)] + [
         ("path", [(12 + 7.0 * math.cos(math.radians(a)), 12 - 7.0 * math.sin(math.radians(a))),
                   (12 + 9.4 * math.cos(math.radians(a)), 12 - 9.4 * math.sin(math.radians(a)))], 0, False)

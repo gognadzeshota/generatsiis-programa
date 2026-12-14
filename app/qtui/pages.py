@@ -10,6 +10,7 @@ DjVu → PDF. ერთი ფანჯარა ორი ადგილიდ
 ცალკეული ფაილების ნაცვლად (ძველების ასლი %APPDATA%\\Brdzaneba\\backup_pages-ში რჩება). მოუნიშნავი: საქაღალდეში
 ძველი ფაილები უცვლელია — მთავარი ეკრანიდან შედეგი ახალ ფაილად იწერება, ქეისიდან — მხოლოდ პროგრამაში.
 ყველაფერი ადგილობრივად (PDF — PyMuPDF, DjVu — djvuedit.py და djvu_rs)."""
+import math
 import os
 import re
 import threading
@@ -18,21 +19,23 @@ import traceback
 
 from PySide6.QtCore import QFile, QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPen, QPixmap, QTransform
-from PySide6.QtWidgets import QFileDialog, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QAbstractButton, QFileDialog, QGridLayout, QHBoxLayout, QSizePolicy, QVBoxLayout,
+                               QWidget)
 
 import engine
 import userdata as ud
 
 from . import icons
 from . import palette as P
-from .extras import RCheck
-from .fields import LineField, ctrl_action
-from .widgets import Button, IconView, Label, ScrollArea, elide, font, light_btn, rrect, scrolling
+from .fields import Check, LineField, ctrl_action
+from .widgets import Button, IconView, Label, Line, ScrollArea, elide, font, light_btn, rrect, scrolling
 from .windows import CloseButton, ModernWindow, PopMenu, Toast, ask_yes_no, show_error
 from .work import expand_paths, log_error, path_key
 
 DEL_RED = "#E5484D"
 SRC_COLORS = ("#2E6BD9", "#D9822B", "#0E9F8E", "#7A4FD6", "#C2417A", "#3C6E8F", "#8A9A2B", "#B4533C")
+COMPRESS_LEVELS = {"high": (200, 85), "mid": (150, 70), "low": (100, 50)}     # DPI, JPEG ხარისხი
+COMPRESS_NAMES = {"high": "მაღალი ხარისხი", "mid": "საშუალო", "low": "მინიმალური ზომა"}
 DJVU_JPEG = 85          # DjVu → PDF: შავ-თეთრი გვერდი უდანაკარგოდ რჩება, ფერადი — JPEG (ფაილი 3-ჯერ პატარაა)
 
 
@@ -70,10 +73,11 @@ def _write(out_path, data):
         raise
 
 
-def edit_file(path, pages, rotate=None, order=None, out_path=None):
+def edit_file(path, pages, rotate=None, order=None, out_path=None, compress=None):
     """გვერდების წაშლა, მობრუნება და გადალაგება. rotate — {გვერდი: გრადუსი საათის ისრით}, order — ახალი რიგი;
     ნომრები ყველგან ძველი ფაილისაა. out_path — სად ჩაიწეროს (ნაგულისხმევად path-ის ადგილას).
-    ბრუნავს (წაშლილი, მობრუნებული) გვერდების რაოდენობას."""
+    compress — შეკუმშვის დონე (COMPRESS_LEVELS) ან None. ბრუნავს (წაშლილი, მობრუნებული, (უშეკუმშავი, საბოლოო)
+    ზომა ბაიტებში)."""
     pages = sorted(set(pages))
     rotate = {i: d % 360 for i, d in (rotate or {}).items() if d % 360 and i not in pages}
     out_path = out_path or path
@@ -99,11 +103,14 @@ def edit_file(path, pages, rotate=None, order=None, out_path=None):
                 d.delete_pages(list(pages))
             out = d.tobytes(garbage=3, deflate=True) if (pages or rotate or order) else data
             d.close()
+    plain = len(out)
+    if compress and not _is_djvu(path):
+        out = compress_bytes(out, compress)
     engine.forget(path)                       # ძველი ასლი ქეშიდან (Windows-ზე ფაილს აღარ „ეჭიდება“)
     engine.forget(out_path)
     _write(out_path, out)
     engine.forget(out_path)                   # შუალედში (წაკითხვისას) ქეშში მოხვედრილი ძველი ასლიც
-    return len(pages), len(rotate)
+    return len(pages), len(rotate), (plain, len(out))
 
 
 def _is_djvu(path):
@@ -143,6 +150,40 @@ def build_pdf(sources, plan):
         for d in docs.values():
             d.close()
     return data
+
+
+def compress_bytes(data, level):
+    """PDF-ის შეკუმშვა: სურათები მითითებულ DPI-მდე ჩამოდის (ტექსტი და ვექტორი უცვლელია), ფაილი იფუთება.
+    თუ შედეგი ორიგინალზე პატარა არ არის — ორიგინალი რჩება."""
+    import pymupdf as fitz
+    dpi, quality = COMPRESS_LEVELS[level]
+    with engine.PDF_LOCK:
+        d = fitz.open(stream=data, filetype="pdf")
+        try:
+            try:
+                d.rewrite_images(dpi_threshold=dpi, dpi_target=dpi, quality=quality)
+            except (AttributeError, TypeError):   # PyMuPDF-ის ამ ვერსიაში სურათების ფუნქცია სხვაგვარადაა
+                pass
+            out = d.tobytes(garbage=4, deflate=True, clean=True)
+        finally:
+            d.close()
+    return out if len(out) < len(data) else data
+
+
+def split_pdf(data, cut):
+    """ერთი PDF ორად: პირველი `cut` გვერდი და დანარჩენი. ბრუნავს ორ შიგთავსს."""
+    import pymupdf as fitz
+    with engine.PDF_LOCK:
+        d = fitz.open(stream=data, filetype="pdf")
+        a, b = fitz.open(), fitz.open()
+        try:
+            a.insert_pdf(d, from_page=0, to_page=cut - 1)
+            b.insert_pdf(d, from_page=cut, to_page=d.page_count - 1)
+            return a.tobytes(garbage=3, deflate=True), b.tobytes(garbage=3, deflate=True)
+        finally:
+            a.close()
+            b.close()
+            d.close()
 
 
 def free_path(path, taken=()):
@@ -204,7 +245,8 @@ class _Grid(QWidget):
         return self.minimumSizeHint()
 
     def _left(self):
-        return max(0, (self.width() - self.cols * (self.CW + self.GAP)) // 2)
+        shown = min(self.cols, max(1, self.ed.n))           # იმდენი უჯრა, რამდენი გვერდიცაა — ცენტრში
+        return max(0, (self.width() - shown * (self.CW + self.GAP)) // 2)
 
     def cell_rect(self, pos):
         return QRectF(self._left() + (pos % self.cols) * (self.CW + self.GAP) + self.GAP / 2,
@@ -446,6 +488,61 @@ class _SourceChip(QWidget):
         p.end()
 
 
+class _RoundBtn(QAbstractButton):
+    """მრგვალი ლურჯი ღილაკი მსხვილი თეთრი ნახატით (ზომა და სტილი ერთნაირი ყველასთვის)."""
+    D = 40          # ღილაკის დიამეტრი
+    G = 18          # ნახატის ზომა (24-იანი ბადიდან)
+
+    def __init__(self, cmd, tip):
+        super().__init__()
+        self.tip = tip
+        self.setFixedSize(self.D, self.D)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.clicked.connect(lambda _=False: cmd())
+
+    def glyph(self, p, c):
+        raise NotImplementedError
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if not self.isEnabled():
+            col = "#A9C2EE"
+        elif self.isDown() or self.underMouse():
+            col = P.BLUE_D
+        else:
+            col = P.BLUE
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(P.bg(col)))
+        p.drawEllipse(QRectF(1, 1, self.D - 2, self.D - 2))
+        self.glyph(p, self.D / 2)
+        p.end()
+
+    def pen(self):
+        return QPen(QColor("#FFFFFF"), 2.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+
+
+class _AddBtn(_RoundBtn):
+    """პლუსი — ფაილის დამატება: ორი სიმეტრიული ხაზი ცენტრში."""
+
+    def glyph(self, p, c):
+        h = self.G / 2
+        p.setPen(self.pen())
+        p.drawLine(QPointF(c - h, c), QPointF(c + h, c))
+        p.drawLine(QPointF(c, c - h), QPointF(c, c + h))
+
+
+class _ResetBtn(_RoundBtn):
+    """X — ფანჯრის დარესეტება (სიმეტრიული, იგივე სისქის თეთრი ხაზებით, როგორც პლუსი)."""
+
+    def glyph(self, p, c):
+        h = self.G / 2 * 0.85
+        p.setPen(self.pen())
+        p.drawLine(QPointF(c - h, c - h), QPointF(c + h, c + h))
+        p.drawLine(QPointF(c + h, c - h), QPointF(c - h, c + h))
+
+
 class _EditorDrop(QWidget):
     """ცარიელი რედაქტორი (მთავარი ეკრანიდან): ჩასაგდები/დასაწკაპუნებელი ველი."""
 
@@ -453,7 +550,8 @@ class _EditorDrop(QWidget):
         super().__init__()
         self.cmd, self.down = cmd, False
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedHeight(220)
+        self.setMinimumHeight(380)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         v = QVBoxLayout(self)
         v.addStretch(1)
         v.addWidget(IconView("doc_edit", 40, P.BLUE, ctx="#EAF1FD"), 0, Qt.AlignHCenter)
@@ -490,9 +588,9 @@ class PageEditor(ModernWindow):
 
     def __init__(self, win, path=None, on_done=None, case_files=(), in_case=None):
         cw = _Grid.CW + _Grid.GAP
-        cols = max(4, min(6, (min(win.width() - 160, 1040) - 60) // cw))
-        super().__init__(win, "დოკუმენტის ცვლილება", "doc_edit", P.BLUE, width=cols * cw + 60,
-                         subtitle="წაშლა · გადაადგილება · ამოტრიალება · გაერთიანება · DjVu → PDF")
+        side = 220                  # მარჯვენა პანელი: ყველა მოქმედება ერთ სივრცეში
+        cols = max(4, min(6, (min(win.width() - 160, 1040) - 60 - side - 12) // cw))
+        super().__init__(win, "დოკუმენტის ცვლილება", "doc_edit", P.BLUE, width=cols * cw + 60 + side + 12)
         self.on_done = on_done
         self.in_case = bool(path) if in_case is None else in_case
         self.case_files = list(case_files)
@@ -506,6 +604,8 @@ class PageEditor(ModernWindow):
         self.n = 0
         self.to_folder = True
         self.to_pdf = False
+        self.compress = None        # შეკუმშვის დონე (COMPRESS_LEVELS) ან None
+        self.split_after = None     # გვერდი, რომლის შემდეგაც ორად იყოფა
         self.saving = False
         self.loading = 0
         self._name_manual = False
@@ -516,10 +616,14 @@ class PageEditor(ModernWindow):
         self.setAcceptDrops(True)
 
         B = self.body_layout
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(0)
         self.drop = _EditorDrop(self.add_dialog)
-        B.addWidget(self.drop)
+        ll.addWidget(self.drop)
 
-        # ფაილების სია + მიმატება (გაერთიანება)
+        # ფაილების ჩიპები და გვერდების სია (მარცხენა არე)
         self.work = QWidget()
         wl = QVBoxLayout(self.work)
         wl.setContentsMargins(0, 0, 0, 0)
@@ -532,33 +636,14 @@ class PageEditor(ModernWindow):
         self.chips = []
         top.addLayout(self.chips_box)
         top.addStretch(1)
-        self.add_btn = light_btn("ფაილის მიმატება", self.add_menu, icon="plus", fg=P.BLUE, padx=12, pady=6)
-        self.add_btn.tip = "გასაერთიანებლად — სხვა PDF/DjVu ფაილის მიმატება (ჩაგდებაც შეიძლება)"
-        top.addWidget(self.add_btn, 0, Qt.AlignTop)
         wl.addLayout(top)
 
-        # მოქმედებები მონიშნულ გვერდებზე
         bar = QHBoxLayout()
         bar.setContentsMargins(0, 0, 0, 8)
         bar.setSpacing(8)
-        self.all_btn = light_btn("ყველას მონიშვნა", self.pick_all, fg=P.NAVY, padx=12, pady=6)
-        self.all_btn.setFixedWidth(160)
-        bar.addWidget(self.all_btn)
-        self.act = []
-        for text, icon, cmd, fg, tip in (
-                ("მარცხნივ", "rot_ccw", lambda: self.rotate_picked(270), P.NAVY,
-                 "მონიშნული გვერდების მობრუნება მარცხნივ (90°)"),
-                ("მარჯვნივ", "rot_cw", lambda: self.rotate_picked(90), P.NAVY,
-                 "მონიშნული გვერდების მობრუნება მარჯვნივ (90°)"),
-                ("წაშლა", "trash", self.delete_picked, "#B42318",
-                 "მონიშნული გვერდების წაშლა (შენახვამდე — ხელახლა დაწკაპუნებით ბრუნდება)")):
-            b = light_btn(text, cmd, icon=icon, fg=fg, padx=12, pady=6)
-            b.tip = tip
-            bar.addWidget(b)
-            self.act.append(b)
-        bar.addStretch(1)
         self.info = Label("", P.MUTED, pt=9)
         bar.addWidget(self.info)
+        bar.addStretch(1)
         wl.addLayout(bar)
 
         self.grid = _Grid(self, cols)
@@ -574,10 +659,10 @@ class PageEditor(ModernWindow):
         fr = QHBoxLayout(self.fmt_row)
         fr.setContentsMargins(0, 8, 0, 0)
         fr.setSpacing(8)
-        self.pdf_chk = RCheck(False, self._set_pdf)
+        self.pdf_chk = Check("PDF-ად ქცევა (DjVu → PDF)")
+        self.pdf_chk.setFont(font(9))
+        self.pdf_chk.toggled.connect(self._set_pdf)
         fr.addWidget(self.pdf_chk)
-        self.pdf_text = self._check_label("PDF-ად ქცევა (DjVu → PDF)", self.pdf_chk)
-        fr.addWidget(self.pdf_text)
         self.merge_text = Label("გაერთიანებული ფაილი:", P.TEXT, pt=9, bold=True)
         fr.addWidget(self.merge_text)
         fr.addSpacing(6)
@@ -590,27 +675,80 @@ class PageEditor(ModernWindow):
         fr.addWidget(self.ext_label)
         fr.addStretch(1)
         wl.addWidget(self.fmt_row)
+        wl.addStretch(1)                       # დარჩენილი სივრცე ქვემოთ — ფაილები და გვერდები ზევით
+        ll.addWidget(self.work)
 
-        opt = QHBoxLayout()
-        opt.setContentsMargins(0, 8, 0, 2)
-        opt.setSpacing(8)
-        self.folder_chk = RCheck(True, self._set_folder)
-        opt.addWidget(self.folder_chk)
-        self.folder_text = self._check_label("", self.folder_chk)
-        opt.addWidget(self.folder_text)
-        opt.addStretch(1)
-        wl.addLayout(opt)
-        B.addWidget(self.work)
+        # მარჯვენა პანელი — ფაილები, გვერდები, შენახვა; ყველა ღილაკი ერთ ადგილას
+        panel = QWidget()
+        panel.setFixedWidth(side)
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(0, 2, 0, 0)
+        pl.setSpacing(6)
 
-        foot = self.footer()
-        self.changes = Label("", P.TEXT, pt=9)
-        foot.addWidget(self.changes)
-        foot.addStretch(1)
+        def group(_title=None):
+            pl.addSpacing(10)
+            pl.addWidget(Line())
+            pl.addSpacing(10)
+
+        # ფაილის მიმატება — მხოლოდ დიდი ლურჯი პლუსი, კუთხეში (Gmail-ის „ახალი წერილის“ სტილში)
+        plus_row = QHBoxLayout()
+        plus_row.setContentsMargins(0, 2, 0, 0)
+        self.add_btn = _AddBtn(self.add_menu, "ფაილის დამატება — გასაერთიანებლად (PDF, DjVu; ჩაგდებაც შეიძლება)")
+        plus_row.addWidget(self.add_btn)
+        plus_row.addSpacing(8)
+        self.reset_btn = _ResetBtn(self.reset_window,
+                                   "დარესეტება — ფანჯარა თავიდან იხსნება (დისკზე ფაილები არ იცვლება)")
+        plus_row.addWidget(self.reset_btn)
+        plus_row.addStretch(1)
+        pl.addLayout(plus_row)
+
+        group("გვერდები")
+        self.all_btn = light_btn("ყველას მონიშვნა", self.pick_all, fg=P.NAVY, padx=12, pady=6)
+        pl.addWidget(self.all_btn)
+        # ხუთი ხატულა ერთ რიგში, შუაში — მარცხნივ/მარჯვნივ, წაშლა, შეკუმშვა, გაყოფა
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addStretch(1)
+        self.act = []
+        for icon, cmd, fg, tip in (
+                ("rot_ccw", lambda: self.rotate_picked(270), P.NAVY, "მონიშნული გვერდების მობრუნება მარცხნივ (90°)"),
+                ("rot_cw", lambda: self.rotate_picked(90), P.NAVY, "მონიშნული გვერდების მობრუნება მარჯვნივ (90°)"),
+                ("trash", self.delete_picked, "#B42318",
+                 "მონიშნული გვერდების წაშლა (შენახვამდე — ხელახლა დაწკაპუნებით ბრუნდება)")):
+            b = light_btn("", cmd, icon=icon, fg=fg, padx=9, pady=7)
+            b.tip = tip
+            row.addWidget(b)
+            self.act.append(b)
+        self.compress_btn = light_btn("", self.compress_menu, icon="compress", fg=P.NAVY, padx=9, pady=7)
+        self.compress_btn.tip = "PDF-ის შეკუმშვა — მეხსიერების ზომის შემცირება (სურათების გაჭრით)"
+        row.addWidget(self.compress_btn)
+        self.split_btn = light_btn("", self.split_pick, icon="split", fg=P.NAVY, padx=9, pady=7)
+        self.split_btn.tip = "გაყოფა ორად — მონიშნული გვერდის შემდეგ ორი ახალი PDF (ორიგინალი რჩება)"
+        row.addWidget(self.split_btn)
+        row.addStretch(1)
+        pl.addLayout(row)
+
+        group("შენახვა")
+        self.folder_chk = Check("შენახვა ძველი დოკუმენტის ნაცვლად")
+        self.folder_chk.setFont(font(8))
+        self.folder_chk.setChecked(True)
+        self.folder_chk.toggled.connect(self._set_folder)
+        pl.addWidget(self.folder_chk)
+        self.changes = Label("", P.TEXT, pt=9, wrap=True)
+        pl.addWidget(self.changes)
+        pl.addStretch(1)
         self.clear_btn = light_btn("ცვლილებების მოხსნა", self.clear_changes, fg=P.NAVY, padx=12, pady=7)
-        foot.addWidget(self.clear_btn)
-        foot.addWidget(light_btn("გაუქმება", self.close_window, fg=P.NAVY, padx=14, pady=7))
+        pl.addWidget(self.clear_btn)
         self.save_btn = Button("შენახვა", self.save, "check", padx=14, pady=7)
-        foot.addWidget(self.save_btn)
+        pl.addWidget(self.save_btn)
+
+        split = QWidget()
+        sl = QHBoxLayout(split)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(12)
+        sl.addWidget(left, 1)
+        sl.addWidget(panel)
+        B.addWidget(split)
 
         self.work.setVisible(bool(path))
         self.drop.setVisible(not path)
@@ -899,7 +1037,58 @@ class PageEditor(ModernWindow):
         self.pick = set()
         self._changed()
 
+    def reset_window(self):
+        """ფანჯრის დარესეტება — ყველაფერი თავიდან, როგორც ახლად გახსნისას."""
+        if self.saving:
+            return
+        if self._active() and not ask_yes_no(self.win, "დარესეტება",
+                                             "ფანჯარაში ჩაგდებული დოკუმენტები და ჯერ შეუნახავი ცვლილებები "
+                                             "წაიშლება. გავაგრძელო?"):
+            return
+        self._stop_render = True
+        args = dict(on_done=self.on_done, case_files=self.case_files, in_case=self.in_case)
+        self.close_window(instant=True)
+        PageEditor(self.win, **args)
+
+    def compress_menu(self):
+        if self.saving or not self._active():
+            return
+        pm = PopMenu(self.win)
+        for key in ("high", "mid", "low"):
+            label = COMPRESS_NAMES[key] + f" (≈{COMPRESS_LEVELS[key][0]} DPI)"
+            pm.add_command(label, lambda k=key: self._set_compress(k), icon="compress")
+        pm.add_separator()
+        pm.add_command("შეკუმშვის გარეშე", lambda: self._set_compress(None), icon="x")
+        pm.popup_under(self.compress_btn)
+
+    def _set_compress(self, level):
+        if self.saving:
+            return
+        self.compress = level
+        self._changed()
+
+    def split_pick(self):
+        """გაყოფა: მონიშნული გვერდის შემდეგ ორ ფაილად. ერთი გვერდი უნდა იყოს მონიშნული."""
+        if self.saving:
+            return
+        if self.split_after is not None:
+            self.split_after = None
+            return self._changed()
+        if len(self._active()) > 1:
+            self._error = "გაყოფა მხოლოდ ერთ ფაილზე — ჯერ გაერთიანება ან ცალკე ფაილის გახსნა"
+        elif len(self.pick) != 1:
+            self._error = "გასაყოფად მონიშნეთ ერთი გვერდი — ორად გაიყოფა მის შემდეგ"
+        else:
+            self.split_after = next(iter(self.pick))
+            self.pick = set()
+        self._set_info()
+
+    def _split_pos(self):
+        live = [i for i in self.order if i not in self.sel]
+        return live.index(self.split_after) + 1
+
     def clear_changes(self):
+        self.compress, self.split_after = None, None
         self.sel, self.rot, self.pick = set(), {}, set()
         self.order = sorted(self.order)
         self._changed()
@@ -940,6 +1129,8 @@ class PageEditor(ModernWindow):
         a = self._active()
         if len(a) > 1:
             return "merge"
+        if a and self.split_after is not None:
+            return "split"
         return "convert" if a and a[0]["djvu"] and self.to_pdf else "edit"
 
     def _default_name(self):
@@ -958,10 +1149,13 @@ class PageEditor(ModernWindow):
         mode = self._mode()
         if mode != "edit":
             return True
-        return bool(self.sel or self._rotations() or self._reordered() or self._pending_copy())
+        return bool(self.sel or self._rotations() or self._reordered() or self._pending_copy() or self.compress)
 
     def _set_info(self):
         a = self._active()
+        if self.split_after is not None and (len(a) > 1 or self.split_after in self.sel
+                                             or self.split_after not in self.order):
+            self.split_after = None          # გაყოფის წერტილი აღარ ვარგა (წაიშალა / ფაილები შეიცვალა)
         k, r, m = len(self.sel), len(self._rotations()), len(self.pick)
         moved = self._reordered()
         mode = self._mode()
@@ -976,11 +1170,9 @@ class PageEditor(ModernWindow):
             self.info.setText(f"მონიშნულია {m} გვერდი {self.n}-დან")
         else:
             self.info.set_color(P.MUTED)
-            self.info.setText(f"{self.n} გვერდი · დაწკაპუნება — მონიშვნა, გადათრევა — რიგი")
+            self.info.setText("")
         parts = []
-        if mode == "merge":
-            parts.append(f"გაერთიანდება {len(a)} ფაილი")
-        elif mode == "convert":
+        if mode == "convert":
             parts.append("გადავა PDF-ად")
         if k:
             parts.append(f"წაიშლება {k}")
@@ -988,27 +1180,28 @@ class PageEditor(ModernWindow):
             parts.append(f"მობრუნდება {r}")
         if moved:
             parts.append("რიგი შეცვლილია")
+        if self.compress:
+            parts.append(f"შეიკუმშება ({COMPRESS_NAMES[self.compress]})")
+        if self.split_after is not None:
+            parts.append(f"გაიყოფა გვერდის {self._split_pos()} შემდეგ")
         self.changes.setText(("ცვლილებები: " + " · ".join(parts)) if parts else "")
 
         single_djvu = len(a) == 1 and a[0]["djvu"]
         self.fmt_row.setVisible(single_djvu or mode == "merge")
         self.pdf_chk.setVisible(single_djvu)
-        self.pdf_text.setVisible(single_djvu)
         self.merge_text.setVisible(mode == "merge")
         for w in (self.name_caption, self.name_edit, self.ext_label):
             w.setVisible(mode != "edit")
         if not self._name_manual:
             self.name_edit.set_value(self._default_name())
 
+        # მოკლე ტექსტი — პანელში ჯდება, გაერთიანებისასაც
         if mode == "merge":
-            t = ("საქაღალდეში შევინახო — გაერთიანებული ფაილი ცალკეული ფაილების ნაცვლად" if self.to_folder else
-                 "საქაღალდეში შევინახო (ახლა: ცალკეული ფაილები უცვლელი რჩება"
-                 + (", შედეგი — მხოლოდ პროგრამაში)" if self.in_case else ", შედეგი — ახალ ფაილად)"))
+            t = "შენახვა ძველების ნაცვლად" if self.to_folder else "ძველები უცვლელი რჩება"
         else:
-            t = ("საქაღალდეში შევინახო (ძველი ფაილის ნაცვლად)" if self.to_folder else
-                 "საქაღალდეში შევინახო (ახლა: ძველი ფაილი უცვლელი რჩება"
-                 + (", შედეგი — მხოლოდ პროგრამაში)" if self.in_case else ", შედეგი — ახალ ფაილად)"))
-        self.folder_text.setText(t)
+            t = "შენახვა ძველი დოკუმენტის ნაცვლად" if self.to_folder else "ძველი დოკუმენტი უცვლელი რჩება"
+        self.folder_chk.setText(t)
+        self.folder_chk.setVisible(mode != "split")       # გაყოფისას შედეგი ყოველთვის გვერდით ფაილებად იწერება
 
         signed = [s for s in a if s["signed"]]
         if signed:
@@ -1022,9 +1215,14 @@ class PageEditor(ModernWindow):
         live = [i for i in self.order if i not in self.sel]
         self.all_btn.setText("მონიშვნის მოხსნა" if live and all(i in self.pick for i in live) else "ყველას მონიშვნა")
         self.all_btn.setEnabled(bool(self.n) and not busy)
+        djvu_only = mode == "edit" and bool(a) and a[0]["djvu"]     # DjVu უკვე შეკუმშულია — ეს ღილაკი არ ვრცელდება
+        self.compress_btn.setEnabled(bool(self.n) and not busy and not djvu_only)
+        self.split_btn.setEnabled(bool(self.n) and not busy and len(a) == 1)
         self.add_btn.setEnabled(not busy)
+        self.reset_btn.setEnabled(bool(a) and not busy)
         self.save_btn.setEnabled(bool(a) and self._has_work() and not busy and not self.loading)
-        self.clear_btn.setEnabled(bool(k or r or m or moved) and not busy)
+        self.clear_btn.setEnabled(bool(k or r or m or moved or self.compress or self.split_after is not None)
+                                  and not busy)
 
     # ------------------------------------------------ შენახვა
     def save(self):
@@ -1034,15 +1232,32 @@ class PageEditor(ModernWindow):
         mode = self._mode()
         rot = self._rotations()
         moved = self._reordered()
-        if self.to_folder and any(s["signed"] for s in a) and not ask_yes_no(
+        cut = None
+        if mode == "split":
+            live = [i for i in self.order if i not in self.sel]
+            cut = live.index(self.split_after) + 1
+            if cut >= len(live):
+                self._error = "ეს ბოლო გვერდია — გაყოფა ცარიელ ფაილს შექმნიდა"
+                self._set_info()
+                return
+        if mode != "split" and self.to_folder and any(s["signed"] for s in a) and not ask_yes_no(
                 self.win, "ციფრული ხელმოწერა", "ფაილი ციფრულად ხელმოწერილია. ცვლილების შემდეგ ხელმოწერა ნამდვილად "
                 "აღარ ჩაითვლება.\n\nმაინც შევცვალო საქაღალდეში?"):
             return
+        dest = None
+        if mode == "merge" and not self.in_case:
+            # დაკომბინებული ფაილი — სად შეინახოს; ნაგულისხმევად პირველი დოკუმენტის საქაღალდეა
+            dest = QFileDialog.getExistingDirectory(self.win, "დაკომბინებული ფაილის შესანახი საქაღალდე",
+                                                    os.path.dirname(a[0]["orig"]))
+            if not dest:
+                return
+            dest = os.path.normpath(dest)
         self.saving = True
         self.save_btn.setText("ინახება…")
         self._set_info()
         to_folder, in_case = self.to_folder, self.in_case
         name = self._name()
+        level = self.compress
         src0 = self.sources.index(a[0])
         sources = [(s["data"], s["djvu"]) for s in self.sources]
         origs = [s["orig"] for s in a]
@@ -1053,6 +1268,7 @@ class PageEditor(ModernWindow):
         order = [self.pages_map[i][1] for i in self.order] if moved else None
         path = self.sources[src0]["path"]
         counts = (len(self.sel), len(rot), moved)
+        stats = {"sizes": None, "outs": []}
 
         def job():
             try:
@@ -1067,23 +1283,42 @@ class PageEditor(ModernWindow):
                     else:
                         out = free_path(os.path.join(folder, os.path.splitext(os.path.basename(orig))[0]
                                                      + " (შეცვლილი)" + ext))
-                    edit_file(path, pages, edit_rot, order, out)
+                    stats["sizes"] = edit_file(path, pages, edit_rot, order, out, level)[2]
+                elif mode == "split":
+                    # ორი ახალი ფაილი, გვერდით — ორიგინალი უცვლელი რჩება (ასლი არ სჭირდება)
+                    data = build_pdf(sources, plan)
+                    pa, pb = split_pdf(data, cut)
+                    stats["sizes"] = (len(pa) + len(pb), 0)
+                    if level:
+                        pa, pb = compress_bytes(pa, level), compress_bytes(pb, level)
+                        stats["sizes"] = (stats["sizes"][0], len(pa) + len(pb))
+                    for k, body in enumerate((pa, pb), 1):
+                        dst = free_path(os.path.join(folder, f"{name} ({k}).pdf"))
+                        engine.forget(dst)
+                        _write(dst, body)
+                        stats["outs"].append(dst)
+                    out = stats["outs"][0]
                 else:
                     data = build_pdf(sources, plan)
+                    if level:
+                        plain = len(data)
+                        data = compress_bytes(data, level)
+                        stats["sizes"] = (plain, len(data))
+                    target = dest or folder          # გაერთიანებისას — არჩეული საქაღალდე
                     if to_folder:
-                        out = free_path(os.path.join(folder, name + ".pdf"), origs)
+                        out = free_path(os.path.join(target, name + ".pdf"), origs)
                         for p in origs:
                             _backup(p)                  # ყველა ასლი ჯერ — მერე ვწერთ და ვშლით
                     else:
                         want = name
-                        if path_key(os.path.join(folder, name + ".pdf")) in {path_key(p) for p in origs}:
+                        if path_key(os.path.join(target, name + ".pdf")) in {path_key(p) for p in origs}:
                             want += " (გაერთიანებული)" if mode == "merge" else " (შეცვლილი)"
                         if in_case:
                             # სავარაუდო სახელი სხვა არსებულ ფაილს არ უნდა დაემთხვეს (მერე „საქაღალდეში“
                             # შენახვისას ის გადაიწერებოდა)
-                            out = ud.new_edited_path(free_path(os.path.join(folder, name + ".pdf"), origs))
+                            out = ud.new_edited_path(free_path(os.path.join(target, name + ".pdf"), origs))
                         else:
-                            out = free_path(os.path.join(folder, want + ".pdf"))
+                            out = free_path(os.path.join(target, want + ".pdf"))
                     for p in origs + [path, out]:
                         engine.forget(p)                # Windows-ზე გახსნილი ფაილი არ „ეჭიდებოდეს“
                     _write(out, data)
@@ -1091,7 +1326,7 @@ class PageEditor(ModernWindow):
                 log_error(traceback.format_exc())
                 self.win.after(0, lambda e=e: self._failed(e))
                 return
-            self.win.after(0, lambda: self._saved(mode, out, origs, counts, to_folder))
+            self.win.after(0, lambda: self._saved(mode, out, origs, counts, to_folder, stats, level))
         # დამუშავების ფონური ნაკადის რიგში (პირველად): ამ დროს დოკუმენტს სხვა არავინ კითხულობს
         self.win.worker.submit(job, priority=-1)
 
@@ -1106,9 +1341,16 @@ class PageEditor(ModernWindow):
             msg = "ცვლილება ვერ შეინახა:\n" + str(e)
         show_error(self.win, "დოკუმენტის ცვლილება", msg)
 
-    def _saved(self, mode, out, origs, counts, folder):
+    def _saved(self, mode, out, origs, counts, folder, stats=None, level=None):
         k, r, moved = counts
         self.saving = False
+        stats = stats or {"sizes": None, "outs": []}
+        if mode == "split":
+            self.close_window()
+            names = "  ·  ".join(os.path.basename(p) for p in stats["outs"])
+            tail = "  — ორიგინალი უცვლელია" + (". ქეისში ფაილი ხელახლა გახსენით." if self.in_case else ".")
+            Toast("✔  გაიყო ორად — შენახულია საქაღალდეში", names + tail, P.GREEN, auto_close=8)
+            return
         stuck = []
         if folder and mode != "edit":           # ცალკეული/ძველი ფაილები — ახლის ნაცვლად
             for p in origs:
@@ -1128,6 +1370,12 @@ class PageEditor(ModernWindow):
             parts.append(f"მობრუნდა {r} გვერდი")
         if moved:
             parts.append("გადალაგდა")
+        if level and stats.get("sizes"):
+            before, after = stats["sizes"]
+            if after < before:
+                parts.append(f"შეკუმშულია: {before / 1048576:.1f} მბ → {after / 1048576:.1f} მბ")
+            else:
+                parts.append("შეკუმშვამ ზომა ვერ შეამცირა — ფაილი უცვლელია")
         in_program = not folder and self.in_case
         where = "შენახულია მხოლოდ პროგრამაში" if in_program else "შენახულია საქაღალდეში"
         name = os.path.basename(ud.original_of(out))
