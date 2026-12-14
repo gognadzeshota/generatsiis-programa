@@ -4,7 +4,7 @@ import datetime as _dt
 import math
 import time
 
-from PySide6.QtCore import QEvent, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 
@@ -13,10 +13,12 @@ import userdata as ud
 
 from . import icons
 from . import palette as P
-from .stages import HOME_SECTIONS
-from .tiles import GhostTile, HomeTile
+from .fields import LineField
+from .stages import HOME_SECTIONS, LEGACY_SECTION_IDS
+from .tiles import HomeTile
 from .widgets import (Button, Card, IconView, Label, Line, Pill, ScrollArea, Surface, dwm_flush, elide, font,
-                      paint_card, rrect)
+                      light_btn, paint_card, rrect)
+from .windows import ModernWindow
 
 WEEKDAYS = ("ორშაბათი", "სამშაბათი", "ოთხშაბათი", "ხუთშაბათი", "პარასკევი", "შაბათი", "კვირა")
 MONTHS = ("იანვარი", "თებერვალი", "მარტი", "აპრილი", "მაისი", "ივნისი", "ივლისი", "აგვისტო", "სექტემბერი",
@@ -95,6 +97,7 @@ class Overview(Card):
     def __init__(self, win, parent=None):
         super().__init__(parent, stripe=P.BLUE)
         self.win = win
+        self.board = parent
         self._sig = None
         outer = QVBoxLayout(self)
         # ზარის ღილაკს მარჯვნივ რიცხვის ადგილი (7px) აქვს დაჯავშნული — დანარჩენს იმდენივე ეთმობა (სიმეტრია)
@@ -108,6 +111,10 @@ class Overview(Card):
         top.setSpacing(14)
         self.cal = Calendar()
         top.addWidget(self.cal)
+        top.addStretch(1)
+        grip = IconView("grip", 18, "#A3ADBA")
+        grip.tip = "გადაათრიეთ — ბარათი კონფიგურაციისგან განცალკევდება (და ისევ მის წინ დადგება)"
+        top.addWidget(grip, 0, Qt.AlignTop)
         tx = QVBoxLayout()
         tx.setContentsMargins(0, 6, 0, 0)
         tx.setSpacing(0)
@@ -143,6 +150,20 @@ class Overview(Card):
         self.bell = Button("შეხსენებები", win.open_reminders, "bell", bg=P.LIGHT_BTN[0], active=P.LIGHT_BTN[1],
                            fg=P.NAVY, padx=12, pady=8, badge=True)
         outer.addWidget(self.bell)
+
+    def mousePressEvent(self, e):
+        """ზედა ნაწილით გადაითრევა (ბარათი დამოუკიდებლად გადაიტანება)."""
+        if e.button() == Qt.LeftButton and e.position().y() <= 100:
+            p = e.globalPosition()
+            self.board.press(Board.TODAY, p.x(), p.y())
+        e.accept()
+
+    def mouseMoveEvent(self, e):
+        p = e.globalPosition()
+        self.board.motion(p.x(), p.y())
+
+    def mouseReleaseEvent(self, e):
+        self.board.release()
 
     def refresh(self, items):
         d = _dt.date.today()
@@ -196,26 +217,90 @@ class Overview(Card):
         self.list_layout.addStretch(1)
 
 
+class _EditBtn(_Clickable):
+    """ხატულა განყოფილების სათაურის შესაცვლელად. მაუსის მიტანისას ფონი ჩნდება."""
+
+    def __init__(self, cmd, parent=None):
+        super().__init__(cmd, parent)
+        self.setFixedSize(26, 26)
+        self.hv = False
+
+    def enterEvent(self, e):
+        self.hv = True
+        self.update()
+
+    def leaveEvent(self, e):
+        self.hv = False
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self.hv:
+            p.fillPath(rrect(QRectF(self.rect()), 7), QColor(P.bg(P.LIGHT_BTN[1])))
+        icons.draw(p, "edit", 4, 4, 18, P.fg(P.BLUE if self.hv else P.MUTED, P.LIGHT_BTN[1] if self.hv else P.CARD))
+        p.end()
+
+
 class _DragHeader(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setCursor(Qt.SizeAllCursor)
 
 
-class Section(Card):
-    """განყოფილება: ბარათი ფერადი ზოლით, სათაური, 3 ადგილი. სათაურით (⠿) გადაითრევა."""
+class TitleDialog(ModernWindow):
+    """განყოფილების სათაურის შეცვლა. ცარიელი სათაურიც დასაშვებია — განყოფილება უსათაუროდ გამოჩნდება."""
 
-    def __init__(self, board, title, keys, parent=None):
+    def __init__(self, win, board, sid, current, default):
+        super().__init__(win, "განყოფილების სათაური", "edit", P.BLUE, width=460)
+        self.board, self.sid = board, sid
+        foot = self.footer()
+        foot.addWidget(light_btn("ნაგულისხმევი", self.reset, padx=14, pady=7))
+        foot.addStretch(1)
+        foot.addWidget(light_btn("გაუქმება", self.close_window, padx=16, pady=7))
+        foot.addWidget(Button("შენახვა", self.save, "check", pt=12, bold=True, padx=24, pady=7))
+        b = self.body_layout
+        b.addSpacing(2)
+        b.addWidget(Label(f"ნაგულისხმევი: {default}" if default else "ნაგულისხმევი: უსათაურო", P.MUTED, pt=9))
+        b.addSpacing(6)
+        self.field = LineField(40, pt=11, expand=True)
+        self.field.setText(current)
+        self.field.returnPressed.connect(self.save)
+        b.addWidget(self.field)
+        b.addSpacing(4)
+        self.show_window()
+        QTimer.singleShot(80, lambda: None if self.closing else self.field.setFocus())
+
+    def reset(self):
+        self.board.set_title(self.sid, None)
+        self.close_window()
+
+    def save(self):
+        self.board.set_title(self.sid, self.field.text().strip()[:80])
+        self.close_window()
+
+
+class Section(Card):
+    """განყოფილება: ბარათი ფერადი ზოლით, სათაური (შესაცვლელი) და ფილები. სათაურის ზოლით (⠿) გადაითრევა."""
+    TITLE_PX = 420               # გრძელი სათაური ამ სიგანემდე ჩანს, დანარჩენი — „…“
+
+    def __init__(self, board, sid, keys, parent=None):
         super().__init__(parent, stripe=P.NAVY)
-        self.board, self.title = board, title
+        self.board, self.sid = board, sid
         v = QVBoxLayout(self)
         v.setContentsMargins(1, 1, 1, 1)
         v.setSpacing(0)
         hdr = _DragHeader()
         h = QHBoxLayout(hdr)
         h.setContentsMargins(16, 16, 16, 8)
-        h.addWidget(Label(title, P.NAVY, pt=12, bold=True))
+        self.lbl = Label("", P.NAVY, pt=12, bold=True)
+        h.addWidget(self.lbl)
+        h.addSpacing(8)
         h.addStretch(1)
+        edit = _EditBtn(lambda: board.edit_title(sid))
+        edit.tip = "სათაურის შეცვლა"
+        h.addWidget(edit)
+        h.addSpacing(4)
         grip = IconView("grip", 18, "#A3ADBA")
         grip.tip = "გადაათრიეთ განყოფილების ადგილის შესაცვლელად"
         h.addWidget(grip)
@@ -227,119 +312,257 @@ class Section(Card):
         win = board.screen_.win
         for key in keys:
             row.addWidget(HomeTile(key, lambda k=key: win.show_screen(k)))
-        for _ in range(max(0, 3 - len(keys))):
-            row.addWidget(GhostTile())
         v.addLayout(row)
+        self.set_title(board.title_of(sid))
+
+    def set_title(self, text):
+        self.lbl.setText(elide(text, font(12, True), self.TITLE_PX))
+        self.lbl.tip = text or ""
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton and e.position().y() <= self.header.geometry().bottom():
-            self.board.press(self.title, e.globalPosition().y())
+            p = e.globalPosition()
+            self.board.press(self.sid, p.x(), p.y())
 
     def mouseMoveEvent(self, e):
-        self.board.motion(e.globalPosition().y())
+        p = e.globalPosition()
+        self.board.motion(p.x(), p.y())
 
     def mouseReleaseEvent(self, e):
         self.board.release()
 
 
 class Board(QWidget):
-    """განყოფილებები აბსოლუტური მდებარეობით — გადათრევისას სხვები უწყვეტად მიჰყვება, აშვებისას რბილად „ჯდება“."""
+    """დაფა ორი ზოლით. მარცხენა ზოლში — „დღეს“ ბარათი; მარჯვენა ზოლში — განყოფილებები, სიგანით სამ ფილამდე.
+
+    ბარათი ნაგულისხმევად კონფიგურაციის განყოფილების სიმაღლეზეა და მასთან ერთად მოძრაობს. მის გადატანას
+    მხოლოდ ვერტიკალურად შეიძლება მარცხენა ზოლში; კონფიგურაციის სიმაღლესთან ახლოს აშვებისას ისევ მიმაგრდება.
+    განყოფილებები მხოლოდ მარჯვენა ზოლში იწყობა რიგებად და ერთმანეთს ანაცვლებენ, მაუსს რბილად მისდევენ."""
     GAP = 18
     PAD = 12                 # ზედა/ქვედა სათადარიგო ადგილი — გადათრეული კიდეზე არ იჭრება
-    FOLLOW = 0.045           # გადაწეული განყოფილება გადათრეულს მიჰყვება (წმ, რბილი „მიწევა“)
+    FOLLOW = 0.045           # გადაწეული ელემენტი მაუსს მისდევს (წმ, რბილი „მიწევა“)
+    SETTLE_MS = 230
+    SNAP = 40                # ბარათი კონფიგურაციის სიმაღლიდან ამ ზღვარში მიმაგრდება
+    TODAY = "today"
+    CONFIG = HOME_SECTIONS[0][0]
 
     def __init__(self, screen):
         super().__init__()
         self.screen_ = screen
         self.settings = screen.win.settings
         self.overview = Overview(screen.win, self)
-        self.secs = {t: Section(self, t, keys, self) for t, keys in HOME_SECTIONS}
-        saved = [t for t in (self.settings.get("home_order") or []) if t in self.secs]
-        self.order = saved + [t for t, _ in HOME_SECTIONS if t not in saved]
-        self.y, self.tw, self.drag = {}, {}, None
+        self.default_title = {sid: title for sid, title, _keys in HOME_SECTIONS}
+        self.secs = {sid: Section(self, sid, keys, self) for sid, _title, keys in HOME_SECTIONS}
+        self.order = self._load_order()
+        self.card_y = self._load_card_y()        # None — ბარათი კონფიგურაციასთან არის მიმაგრებული
+        self.sz = {}             # sid → (სიგანე, სიმაღლე)
+        self.pos = {}            # sid → (x, y) ზოლის კოორდინატებში (მარჯვენა ზოლისთვის x0-ის გარეშე)
+        self.tw = {}             # sid → (ax, ay, bx, by, t0, ms): აშვებისას „დაჯდომის“ ანიმაცია
+        self.drag = None
+        self.sizes()
+        self.lane = max(w for s, (w, _h) in self.sz.items() if s != self.TODAY)   # მარჯვენა ზოლი: სამი ფილა
+        self.x0 = OV_W + self.GAP                 # მარჯვენა ზოლის დასაწყისი (ბარათის ზოლის შემდეგ)
+        self.show_card = True
+        self._bottom = 0                          # განყოფილებების ქვედა კიდე
         self._last_tick = 0.0
-        self.show_overview = True
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self._tick)
         self.relayout()
 
-    def sec_size(self):
-        w = max(s.sizeHint().width() for s in self.secs.values())
-        return w, {t: s.sizeHint().height() for t, s in self.secs.items()}
+    # ------------------------------------------------ თანმიმდევრობა, სათაურები, პარამეტრები
+    def _load_order(self):
+        ids = []
+        for x in self.settings.get("home_order") or []:
+            sid = LEGACY_SECTION_IDS.get(x, x)
+            if sid in self.secs and sid not in ids:       # ძველი „დღეს“ ჩანაწერი აქ აღარ ინახება
+                ids.append(sid)
+        ids += [sid for sid in self.secs if sid not in ids]
+        return ids
 
-    def slots(self, order):
-        _w, hs = self.sec_size()
-        out, y = {}, 0
-        for t in order:
-            out[t] = (y, hs[t])
-            y += hs[t] + self.GAP
-        return out, max(0, y - self.GAP)
+    def _load_card_y(self):
+        v = self.settings.get("home_card_y")
+        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    def title_of(self, sid):
+        t = (self.settings.get("section_titles") or {}).get(sid)
+        return t if isinstance(t, str) else self.default_title[sid]
+
+    def edit_title(self, sid):
+        TitleDialog(self.screen_.win, self, sid, self.title_of(sid), self.default_title[sid])
+
+    def set_title(self, sid, text):
+        """text=None — ნაგულისხმევი სათაური; სტრიქონი (შეიძლება ცარიელი) — ახალი სათაური."""
+        titles = dict(self.settings.get("section_titles") or {})
+        if text is None:
+            titles.pop(sid, None)
+        else:
+            titles[sid] = text
+        self.settings["section_titles"] = titles
+        ud.save_settings(self.settings)
+        self.secs[sid].set_title(self.title_of(sid))
+        self.relayout()
+
+    # ------------------------------------------------ ზომები და განლაგება
+    def sizes(self):
+        self.sz = {}
+        for sid, s in self.secs.items():
+            hint = s.sizeHint()
+            self.sz[sid] = (hint.width(), hint.height())
+        self.sz[self.TODAY] = (OV_W, self.sz[self.CONFIG][1])      # „დღეს“ — კონფიგურაციის სიმაღლის
+        return self.sz
+
+    def _units(self, order):
+        """განყოფილებები ერთეულებად: თითო ერთეული — თითო განყოფილება (ბარათი ამ დაფაზე ცალკე ზოლშია)."""
+        return [[sid] for sid in order]
+
+    def _unit_size(self, unit):
+        w = sum(self.sz[m][0] for m in unit) + self.GAP * (len(unit) - 1)
+        return w, max(self.sz[m][1] for m in unit)
+
+    def layout_units(self, units, avail):
+        """ერთეულები რიგებად (ზოლის კოორდინატებში) → ({sid: (x, y)}, სიგანე, სიმაღლე)."""
+        pos, width = {}, 0
+        x = y = rowh = 0
+        for unit in units:
+            uw, uh = self._unit_size(unit)
+            if x and x + uw > avail:
+                y += rowh + self.GAP
+                x, rowh = 0, 0
+            cx = x
+            for m in unit:
+                pos[m] = (cx, y)
+                cx += self.sz[m][0] + self.GAP
+            x += uw + self.GAP
+            rowh = max(rowh, uh)
+            width = max(width, x - self.GAP)
+        return pos, width, y + rowh
+
+    def layout(self, order, avail):
+        return self.layout_units(self._units(order), avail)
+
+    def set_viewport(self, vw):
+        """ფანჯრის სიგანისგან: „დღეს“ ზოლი მხოლოდ მაშინ ჩანს, თუ მისთვის და სამი ფილისთვის ადგილი ეყოფა."""
+        self.sizes()
+        lane = max(w for s, (w, _h) in self.sz.items() if s != self.TODAY)
+        show = vw >= OV_W + self.GAP + lane + 56
+        x0 = OV_W + self.GAP if show else 0
+        if show != self.show_card or lane != self.lane or x0 != self.x0:
+            self.show_card, self.lane, self.x0 = show, lane, x0
+            self.relayout()
 
     def relayout(self):
-        W, hs = self.sec_size()
-        self.x0 = (OV_W + 18) if self.show_overview else 0
-        self.W = W
-        slots, total = self.slots(self.order)
-        self.setFixedSize(self.x0 + W, total + 2 * self.PAD)
-        self.overview.setVisible(self.show_overview)
-        for t, (y, _h) in slots.items():
-            if not (self.drag and self.drag.get("on") and self.drag["sid"] == t):
-                self.put(t, y)
+        """ყველა ადგილი თავიდან, ანიმაციის გარეშე (ფანჯრის ან სათაურის შეცვლისას)."""
+        self.tw.clear()
+        self.sizes()
+        pos, _width, bottom = self.layout(self.order, self.lane)
+        keep = set(self.drag["members"]) if self.drag and self.drag.get("on") and self.drag["kind"] == "sec" else set()
+        for sid, (x, y) in pos.items():
+            if sid not in keep:
+                self._put_sec(sid, x, y)
+        self._bottom = bottom
+        self._place_card()
+        self.overview.setVisible(self.show_card)
+        self._size()
 
-    def put(self, t, y):
-        self.y[t] = y
-        s = self.secs[t]
-        h = s.sizeHint().height()
-        s.setGeometry(self.x0, self.PAD + round(y), self.W, h)
-        # „დღეს“ — მხოლოდ „კონფიგურაციის მოხსნის“ გვერდით, მასთან ერთად მოძრაობს
-        if t == HOME_SECTIONS[0][0] and self.show_overview:
-            self.overview.setGeometry(0, self.PAD + round(y), OV_W, h)
+    def _size(self):
+        bottom = self._bottom
+        if self.show_card:
+            bottom = max(bottom, self.pos.get(self.TODAY, (0, 0))[1] + self.sz[self.TODAY][1])
+        self.setFixedSize(max(1, self.x0 + self.lane), max(1, round(bottom) + 2 * self.PAD))
+
+    def _card_max(self):
+        """ბარათის ყველაზე დაბალი შესაძლო ადგილი მარცხენა ზოლში."""
+        return max(0, self._bottom - self.sz[self.TODAY][1])
+
+    def _card_target_y(self):
+        cfg_y = self.pos.get(self.CONFIG, (0, 0))[1]
+        if self.card_y is None:
+            return cfg_y
+        return min(max(0, self.card_y), self._card_max())
+
+    def _put_sec(self, sid, x, y):
+        self.pos[sid] = (x, y)
+        w, h = self.sz[sid]
+        self.secs[sid].setGeometry(round(self.x0 + x), round(self.PAD + y), w, h)
+
+    def _set_card_y(self, y):
+        self.pos[self.TODAY] = (0, y)
+        if self.show_card:
+            self.overview.setGeometry(0, round(self.PAD + y), OV_W, self.sz[self.TODAY][1])
+
+    def _place_card(self):
+        if self.drag and self.drag.get("kind") == "card" and self.drag.get("on"):
+            return                                # გადატანისას ბარათს თავად მართავს დრაივერი
+        self._set_card_y(self._card_target_y())
+
+    def _apply(self, sid, x, y):
+        if sid == self.TODAY:
+            self._set_card_y(y)
+        else:
+            self._put_sec(sid, x, y)
 
     # ------------------------------------------------ გადათრევა
-    def press(self, t, gy):
-        self.drag = {"sid": t, "y0": gy, "on": False}
+    def press(self, sid, gx, gy):
+        """sid — ბარათი (TODAY) ან განყოფილება. ბარათი მხოლოდ ვერტიკალურად გადაიტანება."""
+        local = self.mapFromGlobal(QPoint(round(gx), round(gy)))
+        ox, oy = self.pos.get(sid, (0, 0))
+        if sid == self.TODAY:
+            self.drag = {"kind": "card", "sid": sid, "members": [sid], "gx": gx, "gy": gy, "on": False,
+                         "grab_y": local.y() - (self.PAD + oy)}
+        else:
+            self.drag = {"kind": "sec", "sid": sid, "members": [sid], "gx": gx, "gy": gy, "on": False,
+                         "grab": (local.x() - self.x0 - ox, local.y() - (self.PAD + oy)), "rel": {sid: 0}}
 
-    def motion(self, gy):
+    def motion(self, gx, gy):
         d = self.drag
         if not d:
             return
-        t = d["sid"]
         if not d["on"]:
-            if abs(gy - d["y0"]) < 5:
+            if abs(gx - d["gx"]) + abs(gy - d["gy"]) < 6:           # მცირე ძვრა — ჯერ არ ითვლება გადათრევად
                 return
             d["on"] = True
+            d["tt"] = time.perf_counter()
             self.tw.clear()
-            d["grab"] = d["y0"] - self.mapToGlobal(self.rect().topLeft()).y() - self.PAD - self.y.get(t, 0)
-            d["order0"] = list(self.order)
-            d["f"], d["tt"] = {}, time.perf_counter()
-            self.secs[t].raise_()
-            if t == HOME_SECTIONS[0][0]:
+            if d["kind"] == "sec":
+                d["base"] = self._units([s for s in self.order if s not in d["members"]])
+                self.secs[d["sid"]].raise_()
+            else:
                 self.overview.raise_()
-        d["py"] = gy - self.mapToGlobal(self.rect().topLeft()).y() - self.PAD
-        # მხოლოდ გაჩერებული ტაიმერი ირთვება: ყოველ მოძრაობაზე start() ათვლას თავიდან იწყებდა და სანამ მაუსი
-        # მოძრაობდა (მოვლენა ~8 მწმ-ში), კადრი საერთოდ არ სრულდებოდა — განყოფილებები მხოლოდ პაუზაზე ინაცვლებდა
+        local = self.mapFromGlobal(QPoint(round(gx), round(gy)))
+        if d["kind"] == "card":
+            room = self._card_max()
+            d["fy"] = min(max(local.y() - d["grab_y"] - self.PAD, -24), room + 24)   # მხოლოდ ვერტიკალურად
+        else:
+            w, h = self._unit_size(d["members"])
+            room_x = max(0, self.lane - w)
+            room_y = max(0, self.height() - 2 * self.PAD - h)
+            gx_, gy_ = d["grab"]
+            d["fx"] = min(max(local.x() - self.x0 - gx_, -24), room_x + 24)
+            d["fy"] = min(max(local.y() - gy_ - self.PAD, -24), room_y + 24)
         self._kick()
 
-    def _targets(self):
-        """გადათრეული — მაუსთან; სხვები — უწყვეტად, მისი მდებარეობის პროპორციულად."""
-        d = self.drag
-        t = d["sid"]
-        _w, hs = self.sec_size()
-        hd, g = hs[t], self.GAP
-        _s, total = self.slots(self.order)
-        y = max(-10, min(total - hd + 10, d["py"] - d["grab"]))
-        cd = y + hd / 2
-        out, base = {t: y}, 0
-        for o in [x for x in d["order0"] if x != t]:
-            ho = hs[o]
-            pivot = base + ho / 2 + (hd + g) / 2
-            f = max(0.0, min(1.0, 0.5 + (pivot - cd) / (ho + g)))
-            out[o] = base + f * (hd + g)
-            d["f"][o] = f
-            base += ho + g
-        return out
+    def _targets(self, d):
+        """გადათრეული განყოფილება იმ ადგილზე ჩაჯდება, სადაც მისი ზედა-მარცხენა კუთხე ყველაზე ახლოსაა.
+        ყველა შესაძლო ჩასმისთვის ვითვლით განლაგებას და ვირჩევთ უახლოესს."""
+        members = d["members"]
+        first = members[0]
+        base = d["base"]
+        best = None
+        for k in range(len(base) + 1):
+            cand = base[:k] + [members] + base[k:]
+            pos, width, bottom = self.layout_units(cand, self.lane)
+            x, y = pos[first]
+            dist = (x - d["fx"]) ** 2 + (y - d["fy"]) ** 2
+            if best is None or dist < best[0]:
+                best = (dist, cand, pos, width, bottom)
+        _dist, cand, pos, width, bottom = best
+        d["cand"] = cand
+        out = dict(pos)
+        for m in members:                          # გადათრეული — მაუსთან, ადგილს არ ელოდება
+            out[m] = (d["fx"] + d["rel"][m], d["fy"])
+        return out, width, bottom
 
     def _kick(self):
         if not self.timer.isActive():
@@ -353,38 +576,68 @@ class Board(QWidget):
         busy = False
         if d and d.get("on"):
             busy = True
-            dt = max(0.001, now - d.get("tt", now))
+            dt = max(0.001, now - d["tt"])
             d["tt"] = now
             k = 1 - math.exp(-dt / self.FOLLOW)
-            for t, ty in self._targets().items():
-                if t == d["sid"]:
-                    self.put(t, ty)
-                else:
-                    cy = self.y.get(t, ty)
-                    self.put(t, ty if abs(ty - cy) < 0.5 else cy + (ty - cy) * k)
-        for t, (y0, y1, t0, ms) in list(self.tw.items()):
-            k = min(1.0, (now - t0) * 1000 / ms)
-            self.put(t, y0 + (y1 - y0) * (1 - (1 - k) ** 3))
-            if k >= 1:
-                self.tw.pop(t, None)
-        QApplication.sendPostedEvents(self.window(), QEvent.UpdateRequest)     # დახატვა ახლავე
+            if d["kind"] == "sec":
+                targets, _width, bottom = self._targets(d)
+                for sid, (tx, ty) in targets.items():
+                    if sid in d["members"]:
+                        self._put_sec(sid, tx, ty)
+                    else:
+                        cx, cy = self.pos.get(sid, (tx, ty))
+                        self._put_sec(sid, tx if abs(tx - cx) < 0.5 else cx + (tx - cx) * k,
+                                      ty if abs(ty - cy) < 0.5 else cy + (ty - cy) * k)
+                self._bottom = max(self._bottom, bottom)     # გადათრევისას დაფა იზრდება, აშვებისას ზომას ისევ დააყენებს
+                self._size()
+            else:
+                cur = self.pos.get(self.TODAY, (0, d["fy"]))[1]
+                fy = d["fy"]
+                self._set_card_y(fy if abs(fy - cur) < 0.5 else cur + (fy - cur) * k)
+        for sid, (ax, ay, bx, by, t0, ms) in list(self.tw.items()):
+            kk = min(1.0, (now - t0) * 1000 / ms)
+            e = 1 - (1 - kk) ** 3
+            self._apply(sid, ax + (bx - ax) * e, ay + (by - ay) * e)
+            if kk >= 1:
+                del self.tw[sid]
+        if self.card_y is None and self.TODAY not in self.tw and not (d and d.get("kind") == "card" and d.get("on")):
+            self._set_card_y(self.pos.get(self.CONFIG, (0, 0))[1])     # ბარათი კონფიგურაციას მისდევს
         if busy or self.tw:
-            # dwm_flush თავად ელოდება ეკრანს; დამატებითი პაუზა მხოლოდ მაშინ, თუ ის არ ელოდა (ცარიელი ბრუნვა არ იყოს).
-            # ადრე ხანგრძლივი დახატვის შემდეგ 12 მწმ ემატებოდა და კადრი ორ განახლებას იკავებდა
+            # dwm_flush თავად ელოდება ეკრანს; დამატებითი პაუზა მხოლოდ მაშინ, თუ ის არ ელოდა
             self.timer.start(0 if synced and gap > 0.006 else 12)
 
     def release(self):
         d, self.drag = self.drag, None
         if not d or not d.get("on"):
             return
-        t = d["sid"]
-        others = [x for x in d["order0"] if x != t]
-        before = [x for x in others if d["f"].get(x, 0) < 0.5]
-        after = [x for x in others if d["f"].get(x, 0) >= 0.5]
-        self.order = before + [t] + after
-        slots, _ = self.slots(self.order)
-        for x, (y, _h) in slots.items():
-            self.tw[x] = (self.y.get(x, y), y, time.perf_counter(), 230)
+        now = time.perf_counter()
+        if d["kind"] == "card":
+            cfg_y = self.pos.get(self.CONFIG, (0, 0))[1]
+            fy = d.get("fy", self.pos.get(self.TODAY, (0, cfg_y))[1])
+            if abs(fy - cfg_y) <= self.SNAP:
+                self.card_y = None                          # კონფიგურაციას მიუბრუნდა
+                target = cfg_y
+            else:
+                self.card_y = round(min(max(0, fy), self._card_max()))
+                target = self.card_y
+            cur = self.pos.get(self.TODAY, (0, target))
+            if cur[1] != target:
+                self.tw[self.TODAY] = (cur[0], cur[1], 0, target, now, self.SETTLE_MS)
+            self.settings["home_card_y"] = self.card_y
+            ud.save_settings(self.settings)
+            self._kick()
+            return
+        if "cand" not in d:                         # აშვება ჯერ კადრის გაანგარიშებამდე — ადგილს ახლავე ვიანგარიშებთ
+            self._targets(d)
+        cand = d["cand"]
+        self.order = [m for unit in cand for m in unit]
+        pos, _width, bottom = self.layout_units(cand, self.lane)
+        self._bottom = bottom
+        for sid, (x, y) in pos.items():
+            cur = self.pos.get(sid, (x, y))
+            if cur != (x, y):
+                self.tw[sid] = (cur[0], cur[1], x, y, now, self.SETTLE_MS)
+        self._size()
         self._kick()
         if self.settings.get("home_order") != self.order:
             self.settings["home_order"] = list(self.order)
@@ -449,12 +702,8 @@ class HomeScreen(Surface):
         self.theme_btn.tip = "დღის რეჟიმი" if dark else "ღამის რეჟიმი"
 
     def resizeEvent(self, e):
-        """„დღეს“ ბარათი ჩანს მხოლოდ მაშინ, თუ მის გვერდით ფილები ეტევა."""
-        need = self.board.sec_size()[0] + OV_W + 18 + 56
-        show = self.width() >= need
-        if show != self.board.show_overview:
-            self.board.show_overview = show
-            self.board.relayout()
+        """„დღეს“ ბარათი ჩანს მხოლოდ მაშინ, თუ მის გვერდით ფილები ეტევა; დარჩენილ სივრცეში განყოფილებები იშლება."""
+        self.board.set_viewport(self.width() - 46 - 14)      # მარცხენა/მარჯვენა ველი და გადახვევის ზოლი
 
     def refresh_reminders(self):
         self.board.overview.refresh(reminders.load())

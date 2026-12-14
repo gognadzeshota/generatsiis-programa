@@ -10,6 +10,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QStackedWidget, QVBoxLayout, QWidget
 
 import userdata as ud
+import workdays
 
 from . import palette as P
 from . import winutil, work
@@ -85,6 +86,7 @@ class MainWindow(QWidget):
         ud.ensure()
         self.settings = ud.load_settings()
         P.set_mode(self.settings.get("theme", "light"))
+        workdays.apply(self.settings)          # ამოშლილი/დამატებული მუდმივი უქმე დღეები — ვადის დათვლამდე
         self._dispatch = _Dispatcher(self)
         work.VERSION[0] = version
         self.worker = Worker()                # ერთადერთი ფონური ნაკადი (OCR) — ყველა ეკრანისთვის

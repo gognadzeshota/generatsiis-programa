@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ფილები: მთავარი ეკრანის დიდი ფილა, ეტაპების ზოლის პატარა ფილა, ცარიელი ადგილი.
+"""ფილები: მთავარი ეკრანის დიდი ფილა და ეტაპების ზოლის პატარა ფილა.
 
 თითო ფილა ერთი ვიჯეტია საკუთარი დახატვით (Tk-ში ~10 ცალკე ფანჯარა იყო). ჩრდილის გარეშე."""
 import math
@@ -241,37 +241,4 @@ class NavTile(LiftTile):
                 (self.topic, QRectF(44, y + a, w - 52, b), sf, flags)]
 
 
-class GhostTile(QWidget):
-    """ცარიელი ფილის ადგილი: წყვეტილი ჩარჩო ფილის ზომით, რბილ წრეში „+“ და წარწერა."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(TILE_W + 9, TILE_H + 6 + 8)
-
-    def mousePressEvent(self, e):
-        e.accept()                        # ცარიელი ადგილით განყოფილება არ გადაითრევა
-
-    def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        w, h = self.width(), self.height()
-        r = QRectF(2, 6, w - 9, h - 8)
-        path = rrect(r, 12)
-        p.fillPath(path, QColor(P.bg("#F7F9FC")))
-        pen = QPen(QColor(P.bg("#C3CEDD")), 1.4)
-        pen.setDashPattern([6, 4.5])
-        p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
-        p.drawPath(path)
-        cx, cy = r.center().x(), r.center().y() - 14
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(P.bg("#E6EEFB")))
-        p.drawEllipse(QRectF(cx - 17, cy - 17, 34, 34))
-        icons.draw(p, "plus", cx - 9, cy - 9, 18, P.fg(P.BLUE, "#E6EEFB"))
-        p.setFont(font(9))
-        p.setPen(QColor(P.fg("#8A97A8", "#F7F9FC")))
-        p.drawText(QRectF(r.x(), cy + 24, r.width(), 22), Qt.AlignCenter, "ახალი დოკუმენტი — მალე")
-        p.end()
-
-
-__all__ = ["HomeTile", "NavTile", "GhostTile", "LiftTile", "TILE_W", "TILE_H", "paint_card"]
+__all__ = ["HomeTile", "NavTile", "LiftTile", "TILE_W", "TILE_H", "paint_card"]
