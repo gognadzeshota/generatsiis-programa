@@ -227,6 +227,8 @@ class _Grid(QWidget):
         self.setAcceptDrops(False)
         self.hover = -1
         self.drag = None
+        self.lens_down = -1
+        self._mouse = QPointF(-100, -100)
         self.src = {}              # გვერდი → სურათი (QPixmap, ეკრანის პიქსელებში)
         self.cache = {}            # (გვერდი, კუთხე) → პატარა სურათი
         self.setMouseTracking(True)
@@ -343,21 +345,39 @@ class _Grid(QWidget):
                 p.drawRoundedRect(QRectF(r.x() + 18, r.y() + self.CH - 31, self.CW - 36, 4), 2, 2)
             elif pos != i:
                 text += f" (იყო {i + 1})"
-            if dead:
-                text += " · წაიშლება"
-            elif deg:
-                text += " · " + ({90: "90°↻", 180: "180°", 270: "90°↺"} if many else
-                                 {90: "90° მარჯვნივ", 180: "180°", 270: "90° მარცხნივ"})[deg]
-            color = DEL_RED if dead else (P.BLUE if deg or picked or (pos != i and not many) else P.MUTED)
+            # მობრუნების/წაშლის წარწერა აღარ იწერება — სურათი და ფერი თავად აჩვენებს
+            color = DEL_RED if dead else (P.BLUE if picked or (pos != i and not many) else P.MUTED)
             p.setFont(font(9, True))
             p.setPen(QColor(P.fg(color, P.CARD)))
             p.drawText(QRectF(r.x() - 7, r.y() + self.CH - 24, self.CW + 14, 24), Qt.AlignCenter, text)
+            if hover and not group:                      # გამადიდებელი — მხოლოდ მაუსის მიტანისას, ზედა მარცხენა კუთხეში
+                lens = self.lens_rect(pos)
+                on = lens.contains(self._mouse)
+                p.setPen(QPen(QColor(P.bg(P.BLUE)), 1.2))
+                p.setBrush(QColor(P.bg(P.BLUE if on else "#FFFFFF")))
+                p.drawEllipse(lens)
+                icons.draw(p, "search", lens.x() + 5, lens.y() + 5, lens.width() - 10,
+                           "#FFFFFF" if on else P.bg(P.BLUE), 2.4)
         p.end()
+
+    def lens_rect(self, pos):
+        r = self.cell_rect(pos)
+        return QRectF(r.x() + 5, r.y() + 5, 26, 26)
+
+    def _on_lens(self, pt):
+        """წერტილი გამადიდებელ ხატულაზეა? → გვერდის საწყისი ნომერი, თორემ -1."""
+        i = self.page_at(pt)
+        if i < 0:
+            return -1
+        return i if self.lens_rect(self.ed.order.index(i)).contains(pt) else -1
 
     # ------------------------------------------------ მაუსი
     def mousePressEvent(self, e):
         e.accept()
         if e.button() != Qt.LeftButton or self.ed.saving:
+            return
+        self.lens_down = self._on_lens(e.position())
+        if self.lens_down >= 0:                           # გამადიდებელზე — არც მონიშვნა, არც გადათრევა
             return
         i = self.page_at(e.position())
         if i >= 0:
@@ -366,8 +386,11 @@ class _Grid(QWidget):
     def mouseMoveEvent(self, e):
         d = self.drag
         if d is None:
+            on_lens = self._on_lens(e.position()) >= 0
+            was_on = self._on_lens(self._mouse) >= 0
+            self._mouse = e.position()
             i = self.page_at(e.position())
-            if i != self.hover:
+            if i != self.hover or on_lens != was_on:     # ხელახლა ხატვა მხოლოდ ცვლილებისას
                 self.hover = i
                 self.update()
             return
@@ -413,6 +436,11 @@ class _Grid(QWidget):
 
     def mouseReleaseEvent(self, e):
         e.accept()
+        lens, self.lens_down = self.lens_down, -1
+        if lens >= 0:
+            if self._on_lens(e.position()) == lens and not self.ed.saving:
+                self.ed.open_preview(lens)
+            return
         d, self.drag = self.drag, None
         self.edge.stop()
         if d is None or self.ed.saving:
@@ -534,13 +562,60 @@ class _AddBtn(_RoundBtn):
 
 
 class _ResetBtn(_RoundBtn):
-    """X — ფანჯრის დარესეტება (სიმეტრიული, იგივე სისქის თეთრი ხაზებით, როგორც პლუსი)."""
+    """X — ფანჯრის დარესეტება. დაჭერის შემდეგ UNDO_SECS წამი იმავე ადგილას „დაბრუნების“ ისარია უკუთვლის
+    რგოლით — მაუსის გადატანა არ სჭირდება (ადრე ფანჯრის შუაში „კი/არა“ ჩნდებოდა)."""
+    UNDO_SECS = 10
+
+    def __init__(self, cmd, tip):
+        super().__init__(cmd, tip)
+        self.base_tip = tip
+        self._t0 = None
+        self._on_expire = None
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+
+    def undoing(self):
+        return self._t0 is not None
+
+    def start_undo(self, on_expire):
+        self._t0, self._on_expire = time.perf_counter(), on_expire
+        self.tip = "დაბრუნება — გასუფთავებული ფაილები და ცვლილებები უკან ბრუნდება"
+        self._timer.start(30)
+        self.update()
+
+    def stop_undo(self):
+        self._timer.stop()
+        self._t0 = self._on_expire = None
+        self.tip = self.base_tip
+        self.update()
+
+    def _left(self):
+        return max(0.0, 1 - (time.perf_counter() - self._t0) / self.UNDO_SECS) if self._t0 else 0.0
+
+    def _tick(self):
+        if self._left() <= 0:
+            fn = self._on_expire
+            self.stop_undo()
+            if fn:
+                fn()
+        else:
+            self.update()
 
     def glyph(self, p, c):
-        h = self.G / 2 * 0.85
-        p.setPen(self.pen())
-        p.drawLine(QPointF(c - h, c - h), QPointF(c + h, c + h))
-        p.drawLine(QPointF(c + h, c - h), QPointF(c - h, c + h))
+        if self._t0 is None:
+            h = self.G / 2 * 0.85
+            p.setPen(self.pen())
+            p.drawLine(QPointF(c - h, c - h), QPointF(c + h, c + h))
+            p.drawLine(QPointF(c + h, c - h), QPointF(c - h, c + h))
+            return
+        g = 18
+        icons.draw(p, "undo", c - g / 2, c - g / 2, g, "#FFFFFF", 2.6)
+        r = QRectF(4, 4, self.D - 8, self.D - 8)        # უკუთვლის რგოლი
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 70), 2.2))
+        p.drawEllipse(r)
+        p.setPen(QPen(QColor("#FFFFFF"), 2.2, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(r, 90 * 16, round(360 * 16 * self._left()))
 
 
 class _EditorDrop(QWidget):
@@ -581,10 +656,221 @@ class _EditorDrop(QWidget):
         p.end()
 
 
+def page_image(data, djvu, page, box):
+    """ერთი გვერდის სურათი box×box კვადრატში (QImage) — გადიდებისთვის."""
+    from PIL import Image
+    if djvu:
+        import djvu_rs
+        pg = djvu_rs.Document.from_bytes(data).page(page)
+        dpi = max(4, int(pg.dpi * box / max(1, pg.width, pg.height) * 1.3))
+        im = pg.render(dpi=dpi).to_pil()
+    else:
+        import pymupdf as fitz
+        with engine.PDF_LOCK:
+            doc = fitz.open(stream=data, filetype="pdf")
+            pg = doc[page]
+            z = box / max(1, pg.rect.width, pg.rect.height) * 1.3
+            pix = pg.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
+            im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            doc.close()
+    im = im.convert("RGB")
+    im.thumbnail((box, box), Image.LANCZOS)
+    return QImage(im.tobytes("raw", "RGB"), im.width, im.height, 3 * im.width, QImage.Format_RGB888).copy()
+
+
+class _Preview(QWidget):
+    """გვერდის გადიდება — რედაქტორის ბარათის თავზე (ცალკე ფანჯარა არ იხსნება). ◀ ▶ / ისრები — მეზობელი გვერდი;
+    ✕ / Esc / დაწკაპუნება გვერდის გარეთ — დახურვა. ჯერ ჩანს პატარა სურათი, შემდეგ ფონურად — მკაფიო."""
+    PAD = 18
+    BTN = 40
+
+    def __init__(self, ed, page):
+        super().__init__(ed.box)
+        self.ed, self.page = ed, page
+        self.big = {}                      # გვერდი → მკაფიო სურათი
+        self._alive = True
+        self.setGeometry(ed.box.rect())
+        self.setCursor(Qt.ArrowCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setMouseTracking(True)
+        self._hot = None
+        self._down = None
+        self.show()
+        self.raise_()
+        self.setFocus()
+        self._fetch()
+
+    def stop(self):
+        self._alive = False
+
+    # ---- გეომეტრია
+    def _img_area(self):
+        r = QRectF(self.rect())
+        return r.adjusted(self.PAD + self.BTN + 16, self.PAD + 10, -(self.PAD + self.BTN + 16), -(self.PAD + 34))
+
+    def _buttons(self):
+        r = QRectF(self.rect())
+        cy = r.center().y() - 12
+        b = self.BTN
+        return {"prev": QRectF(self.PAD, cy - b / 2, b, b),
+                "next": QRectF(r.width() - self.PAD - b, cy - b / 2, b, b),
+                "close": QRectF(r.width() - self.PAD - 32, self.PAD, 32, 32)}
+
+    def _pos(self):
+        return self.ed.order.index(self.page) if self.page in self.ed.order else 0
+
+    def _step(self, d):
+        order = self.ed.order
+        if not order:
+            return self.ed.close_preview()
+        k = max(0, min(len(order) - 1, self._pos() + d))
+        if order[k] != self.page:
+            self.page = order[k]
+            self._fetch()
+            self.update()
+
+    # ---- სურათი
+    def _box_px(self):
+        a = self._img_area()
+        return round(max(a.width(), a.height()) * self.devicePixelRatioF())
+
+    def _fetch(self):
+        i = self.page
+        if i in self.big or i >= len(self.ed.pages_map):
+            return
+        src, pg = self.ed.pages_map[i]
+        info = self.ed.sources[src]
+        data, djvu, box = info["data"], info["djvu"], self._box_px()
+
+        def job():
+            try:
+                q = page_image(data, djvu, pg, box)
+            except Exception:
+                log_error(traceback.format_exc())
+                return
+            self.ed.win.after(0, lambda: self._got(i, q))
+        threading.Thread(target=job, daemon=True).start()
+
+    def _got(self, i, q):
+        if not self._alive:
+            return
+        pm = QPixmap.fromImage(q)
+        pm.setDevicePixelRatio(self.devicePixelRatioF())
+        self.big[i] = pm
+        if i == self.page:
+            self.update()
+
+    # ---- ხატვა
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.fillPath(rrect(QRectF(self.rect()), self.ed.radius), QColor(P.bg("#F3F5F9")))
+        a = self._img_area()
+        i = self.page
+        deg = self.ed.rot.get(i, 0) if i not in self.ed.sel else 0
+        pm = self.big.get(i) or self.ed.grid.src.get(i)
+        if pm is not None:
+            if deg:
+                pm = pm.transformed(QTransform().rotate(deg), Qt.SmoothTransformation)
+            dpr = pm.devicePixelRatio()
+            w, h = pm.width() / dpr, pm.height() / dpr
+            k = min(a.width() / w, a.height() / h)
+            w, h = w * k, h * k
+            target = QRectF(a.center().x() - w / 2, a.center().y() - h / 2, w, h)
+            p.setPen(QPen(QColor(P.bg(P.BORDER)), 1))
+            p.setBrush(QColor("#FFFFFF"))
+            p.drawRect(target.adjusted(-0.5, -0.5, 0.5, 0.5))
+            p.drawPixmap(target, pm, QRectF(pm.rect()))
+        else:
+            p.setFont(font(10))
+            p.setPen(QColor(P.fg(P.MUTED, "#F3F5F9")))
+            p.drawText(a, Qt.AlignCenter, "…")
+        p.setFont(font(10, True))
+        p.setPen(QColor(P.fg(P.NAVY, "#F3F5F9")))
+        p.drawText(QRectF(0, self.height() - self.PAD - 28, self.width(), 24), Qt.AlignCenter,
+                   f"{self._pos() + 1} / {len(self.ed.order)}")
+        btn = self._buttons()
+        pos, n = self._pos(), len(self.ed.order)
+        for key, r in btn.items():
+            if (key == "prev" and pos == 0) or (key == "next" and pos >= n - 1):
+                continue
+            hot = self._hot == key
+            if key == "close":
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(P.bg("#E4E9F1" if hot else "#F3F5F9")))
+                p.drawEllipse(r)
+                icons.draw(p, "x", r.x() + 8, r.y() + 8, 16, P.fg(P.NAVY, "#F3F5F9"), 2.4)
+                continue
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(P.bg(P.BLUE_D if hot else P.BLUE)))
+            p.drawEllipse(r)
+            c = r.center()
+            dx = -1 if key == "prev" else 1
+            p.setPen(QPen(QColor("#FFFFFF"), 2.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawLine(QPointF(c.x() - 3 * dx, c.y() - 8), QPointF(c.x() + 4 * dx, c.y()))
+            p.drawLine(QPointF(c.x() + 4 * dx, c.y()), QPointF(c.x() - 3 * dx, c.y() + 8))
+        p.end()
+
+    # ---- მაუსი და კლავიატურა
+    def _hit(self, pt):
+        pos, n = self._pos(), len(self.ed.order)
+        for key, r in self._buttons().items():
+            if (key == "prev" and pos == 0) or (key == "next" and pos >= n - 1):
+                continue
+            if r.contains(pt):
+                return key
+        return None
+
+    def mouseMoveEvent(self, e):
+        hot = self._hit(e.position())
+        self.setCursor(Qt.PointingHandCursor if hot else Qt.ArrowCursor)
+        if hot != self._hot:
+            self._hot = hot
+            self.update()
+
+    def mousePressEvent(self, e):
+        e.accept()
+        self._down = self._hit(e.position()) if e.button() == Qt.LeftButton else None
+        if self._down is None and e.button() == Qt.LeftButton:
+            self._down = "outside" if not self._img_area().contains(e.position()) else "img"
+
+    def mouseReleaseEvent(self, e):
+        e.accept()
+        down, self._down = self._down, None
+        hit = self._hit(e.position())
+        if down in ("prev", "next") and hit == down:
+            self._step(-1 if down == "prev" else 1)
+        elif down == "close" and hit == "close":
+            self.ed.close_preview()
+        elif down == "outside" and hit is None and not self._img_area().contains(e.position()):
+            self.ed.close_preview()
+
+    def wheelEvent(self, e):
+        e.accept()
+        d = e.angleDelta().y()
+        if d:
+            self._step(-1 if d > 0 else 1)
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        if k in (Qt.Key_Escape, Qt.Key_Space):
+            self.ed.close_preview()
+        elif k in (Qt.Key_Left, Qt.Key_Up, Qt.Key_PageUp):
+            self._step(-1)
+        elif k in (Qt.Key_Right, Qt.Key_Down, Qt.Key_PageDown):
+            self._step(1)
+        e.accept()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+
+
 class _Notes(QWidget):
     """კომენტარები გვერდების ქვეშ — თხელი ხაზით გამოყოფილი, ჩარჩოსა და ფონის გარეშე (ჩარჩოიანი ველი
     შეტყობინების დასაწერ ველს ჰგავდა). ორი მოკლე სტრიქონი: 1) მონიშვნა/შეცდომა + ცვლილებები, 2) ციფრული ხელმოწერა.
-    სიმაღლე მუდმივია — ტექსტის გამოჩენა/გაქრობა გვერდების სიას არ აძრავებს."""
+    ცარიელი ნაწილი მთლიანად იმალება — ტექსტი ყოველთვის ერთი კიდიდან იწყება (ადრე ცარიელი ადგილი რჩებოდა და
+    სტრიქონები ასიმეტრიული იყო). სიმაღლე მუდმივია — გვერდების სია არ ინძრევა."""
 
     def __init__(self):
         super().__init__()
@@ -597,28 +883,35 @@ class _Notes(QWidget):
         fm = QFontMetrics(font(9))
         line_h = max(fm.height(), 14)
         for n in (2, 1):                     # პირველ სტრიქონში ორი ნაწილი, მეორეში — ერთი
-            row = QHBoxLayout()
-            row.setContentsMargins(2, 0, 2, 0)
-            row.setSpacing(6)
+            holder = QWidget()
+            holder.setFixedHeight(line_h)
+            row = QHBoxLayout(holder)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(16)
             for k in range(n):
-                if k:
-                    row.addSpacing(14)
+                item = QWidget()
+                h = QHBoxLayout(item)
+                h.setContentsMargins(0, 0, 0, 0)
+                h.setSpacing(6)
                 ic = IconView("info", 12, P.MUTED)
                 lb = Label("", P.MUTED, pt=9)
-                # გრძელი ტექსტი ფანჯარას არ აგანიერებს; პირველი ნაწილი — ზუსტად ტექსტის სიგანით (set_notes)
-                lb.setSizePolicy(QSizePolicy.Ignored if k == n - 1 else QSizePolicy.Fixed, QSizePolicy.Preferred)
+                h.addWidget(ic)
+                h.addWidget(lb, 1)
+                last = k == n - 1
+                # ბოლო ნაწილი დარჩენილ ადგილს იკავებს (გრძელი ტექსტი ფანჯარას არ აგანიერებს), პირველი — ტექსტის სიგანით
+                lb.setSizePolicy(QSizePolicy.Ignored if last else QSizePolicy.Preferred, QSizePolicy.Preferred)
                 lb.setMinimumWidth(10)
-                lb.setFixedHeight(line_h)
-                row.addWidget(ic)
-                row.addWidget(lb, 1 if k == n - 1 else 0)
-                self.items.append((ic, lb))
-            v.addLayout(row)
+                item.setSizePolicy(QSizePolicy.Ignored if last else QSizePolicy.Maximum, QSizePolicy.Preferred)
+                row.addWidget(item, 1 if last else 0)
+                item.setVisible(False)
+                self.items.append((item, ic, lb))
+            v.addWidget(holder)
             v.addSpacing(3)
         self.setFixedHeight(1 + 6 + 2 * (line_h + 3))
 
     def set_notes(self, status=None, changes=None, warn=None):
         """თითო — (ხატულა, ფერი, ტექსტი) ან None."""
-        for (ic, lb), note in zip(self.items, (status, changes, warn)):
+        for (item, ic, lb), note in zip(self.items, (status, changes, warn)):
             if note:
                 icon, color, text = note
                 ic.set_icon(icon)
@@ -627,15 +920,7 @@ class _Notes(QWidget):
                 lb.set_color(color)
                 lb.setText(text)
                 lb.setToolTip(text)
-                if lb is self.items[0][1]:   # პირველი ნაწილი — ტექსტის სიგანით, მეორე იწყება მის შემდეგ
-                    lb.setFixedWidth(QFontMetrics(lb.font()).horizontalAdvance(text) + 4)
-            else:
-                lb.setText("")
-                lb.setToolTip("")
-                if lb is self.items[0][1]:
-                    lb.setFixedWidth(0)
-            ic.setVisible(bool(note))
-        self.layout().activate()
+            item.setVisible(bool(note))
 
 
 class PageEditor(ModernWindow):
@@ -670,6 +955,9 @@ class PageEditor(ModernWindow):
         self.loading = 0
         self._name_manual = False
         self._stop_render = False
+        self._epoch = 0             # დარესეტებისას იზრდება — ძველი ფონური ჩატვირთვის შედეგი აღარ ჩაიწერება
+        self._undo = None           # დარესეტებამდე მდგომარეობა (დაბრუნებისთვის)
+        self._preview = None
         self._error = ""
         self._load_lock = threading.Lock()
         self._queued = []
@@ -760,7 +1048,7 @@ class PageEditor(ModernWindow):
         pl.addLayout(row)
 
         group("შენახვა")
-        self.folder_chk = Check("შენახვა ძველი დოკუმენტის ნაცვლად")
+        self.folder_chk = Check("შენახვა ძველის ნაცვლად")
         self.folder_chk.setFont(font(8))
         self.folder_chk.setChecked(True)
         self.folder_chk.toggled.connect(self._set_folder)
@@ -848,6 +1136,7 @@ class PageEditor(ModernWindow):
                 new.append(p)
         if not new or self.saving:
             return
+        self._drop_undo()                   # ახალი ფაილი — წინა „დაბრუნება“ აღარ მოქმედებს
         self._error = ""
         self._queued += new
         self.loading += len(new)
@@ -855,13 +1144,16 @@ class PageEditor(ModernWindow):
         self.work.setVisible(True)
         self._set_info()
         self._refit()
-        threading.Thread(target=self._load, args=(new, self.devicePixelRatioF()), daemon=True).start()
+        threading.Thread(target=self._load, args=(new, self.devicePixelRatioF(), self._epoch), daemon=True).start()
 
-    def _load(self, paths, dpr):
+    def _gone(self, ep):
+        return self._stop_render or ep != self._epoch
+
+    def _load(self, paths, dpr, ep):
         """ფონური ნაკადი: ფაილის წაკითხვა (Google Drive-ზე შეიძლება გაგრძელდეს), მერე გვერდების სურათები."""
         with self._load_lock:                   # რიგი — როგორც დაემატა
             for path in paths:
-                if self._stop_render:
+                if self._gone(ep):
                     return
                 try:
                     with open(path, "rb") as fh:
@@ -886,7 +1178,7 @@ class PageEditor(ModernWindow):
                         raise ValueError("ფაილში გვერდი არ არის")
                 except Exception as e:
                     log_error(traceback.format_exc())
-                    self.win.after(0, lambda p=path, e=e: self._load_failed(p, e))
+                    self.win.after(0, lambda p=path, e=e: None if self._gone(ep) else self._load_failed(p, e))
                     continue
                 box = []
                 done = threading.Event()
@@ -894,15 +1186,15 @@ class PageEditor(ModernWindow):
                         "signed": signed, "removed": False}
 
                 def add(info=info, box=box, done=done):
-                    box.append(None if self.closing else self._add_source(info))
+                    box.append(None if self.closing or ep != self._epoch else self._add_source(info))
                     done.set()
                 self.win.after(0, add)
                 while not done.wait(0.2):
-                    if self._stop_render:
+                    if self._gone(ep):
                         return
                 if not box or box[0] is None:
                     return
-                self._render(box[0], data, djvu, n, dpr)
+                self._render(box[0], data, djvu, n, dpr, ep)
 
     def _load_failed(self, path, e):
         if self.closing:
@@ -928,7 +1220,7 @@ class PageEditor(ModernWindow):
         self._refit()
         return first_id
 
-    def _render(self, first_id, data, djvu, n, dpr):
+    def _render(self, first_id, data, djvu, n, dpr, ep):
         """გვერდების პატარა სურათები → მთავარ ნაკადში. სურათი TH×TH კვადრატში ეტევა — მობრუნებისას გვერდულ
         გვერდსაც სრული ზომა რჩება."""
         from PIL import Image
@@ -955,7 +1247,7 @@ class PageEditor(ModernWindow):
                         pix = pg.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
                         return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             for i in range(n):
-                if self._stop_render:
+                if self._gone(ep):
                     return
                 try:
                     im = get(i).convert("RGB")
@@ -963,7 +1255,7 @@ class PageEditor(ModernWindow):
                     qim = QImage(im.tobytes("raw", "RGB"), im.width, im.height, 3 * im.width,
                                  QImage.Format_RGB888).copy()
                     self.win.after(0, lambda i=first_id + i, q=qim:
-                                   None if self.closing else self.grid.set_image(i, q))
+                                   None if self.closing or ep != self._epoch else self.grid.set_image(i, q))
                 except Exception:
                     log_error(traceback.format_exc())
         except Exception:
@@ -1079,17 +1371,99 @@ class PageEditor(ModernWindow):
         self._changed()
 
     def reset_window(self):
-        """ფანჯრის დარესეტება — ყველაფერი თავიდან, როგორც ახლად გახსნისას."""
+        """ფანჯრის გასუფთავება ადგილზე (ფანჯარა აღარ იხურება და თავიდან არ იხსნება — ადრე წამიერად ქრებოდა).
+        დასტურის კითხვის ნაცვლად იმავე ღილაკზე 10 წამი „დაბრუნებაა“."""
         if self.saving:
             return
-        if self._active() and not ask_yes_no(self.win, "დარესეტება",
-                                             "ფანჯარაში ჩაგდებული დოკუმენტები და ჯერ შეუნახავი ცვლილებები "
-                                             "წაიშლება. გავაგრძელო?"):
+        if self.reset_btn.undoing():
+            self._restore()
             return
-        self._stop_render = True
-        args = dict(on_done=self.on_done, case_files=self.case_files, in_case=self.in_case)
-        self.close_window(instant=True)
-        PageEditor(self.win, **args)
+        if not self._active() and not self.loading:
+            return
+        self.close_preview()
+        self._undo = dict(
+            sources=list(self.sources), pages_map=list(self.pages_map), order=list(self.order), sel=set(self.sel),
+            pick=set(self.pick), rot=dict(self.rot), compress=self.compress, split_after=self.split_after,
+            name=self.name_edit.text(), name_manual=self._name_manual, to_pdf=self.to_pdf, to_folder=self.to_folder,
+            src=dict(self.grid.src))
+        self._clear()
+        self.reset_btn.start_undo(self._drop_undo)
+        self._set_info()
+
+    def _set_checks(self, to_folder, to_pdf):
+        for chk, val in ((self.folder_chk, to_folder), (self.pdf_chk, to_pdf)):
+            chk.blockSignals(True)
+            chk.setChecked(val)
+            chk.blockSignals(False)
+        self.to_folder, self.to_pdf = to_folder, to_pdf
+
+    def _clear(self):
+        self._epoch += 1                    # ჯერ კიდევ მიმდინარე ჩატვირთვა/ხატვა აღარ ჩაიწერება
+        self.sources, self.pages_map, self.order = [], [], []
+        self.sel, self.pick, self.rot = set(), set(), {}
+        self.n = 0
+        self.compress = self.split_after = None
+        self.loading, self._queued, self._error = 0, [], ""
+        self._name_manual = False
+        self.name_edit.set_value("")
+        self._set_checks(True, False)
+        g = self.grid
+        g.src, g.cache, g.hover, g.drag, g.lens_down = {}, {}, -1, None, -1
+        self.sa.scroll_to(0)
+        self.work.setVisible(False)
+        self.drop.setVisible(True)
+        self._rebuild_chips()
+        self._changed()
+        self._refit()
+
+    def _drop_undo(self):
+        had = self._undo is not None or self.reset_btn.undoing()
+        self._undo = None
+        if self.reset_btn.undoing():
+            self.reset_btn.stop_undo()
+        if had and not self.closing:
+            self._set_info()                # ღილაკი ისევ „X“-ია (ცარიელზე — გამორთული)
+
+    def _restore(self):
+        u, self._undo = self._undo, None
+        self.reset_btn.stop_undo()
+        if not u:
+            return self._set_info()
+        self._epoch += 1
+        self.sources, self.pages_map, self.order = u["sources"], u["pages_map"], u["order"]
+        self.sel, self.pick, self.rot = u["sel"], u["pick"], u["rot"]
+        self.n = len(self.order)
+        self.compress, self.split_after = u["compress"], u["split_after"]
+        self._set_checks(u["to_folder"], u["to_pdf"])
+        self._name_manual = u["name_manual"]
+        self.name_edit.set_value(u["name"])
+        self.grid.src, self.grid.cache = u["src"], {}
+        self.work.setVisible(True)
+        self.drop.setVisible(False)
+        self._rebuild_chips()
+        self._changed()
+        self._refit()
+        # დარესეტებამ სურათების ხატვა შუაში თუ შეწყვიტა — დანარჩენი თავიდან
+        dpr, ep = self.devicePixelRatioF(), self._epoch
+        for src, info in enumerate(self.sources):
+            ids = [i for i, (s_, _pg) in enumerate(self.pages_map) if s_ == src]
+            if info["removed"] or not ids or all(i in self.grid.src for i in ids):
+                continue
+            threading.Thread(target=self._render, args=(ids[0], info["data"], info["djvu"], info["n"], dpr, ep),
+                             daemon=True).start()
+
+    # ------------------------------------------------ გვერდის გადიდება
+    def open_preview(self, i):
+        self.close_preview()
+        self._preview = _Preview(self, i)
+
+    def close_preview(self):
+        pv, self._preview = self._preview, None
+        if pv is not None:
+            pv.stop()
+            pv.hide()
+            pv.deleteLater()
+            self.setFocus()
 
     def compress_menu(self):
         if self.saving or not self._active():
@@ -1233,8 +1607,10 @@ class PageEditor(ModernWindow):
         if mode == "merge":
             t = "შენახვა ძველების ნაცვლად" if self.to_folder else "ძველები უცვლელი რჩება"
         else:
-            t = "შენახვა ძველი დოკუმენტის ნაცვლად" if self.to_folder else "ძველი დოკუმენტი უცვლელი რჩება"
-        self.folder_chk.setText(t)
+            t = "შენახვა ძველის ნაცვლად" if self.to_folder else "ძველი უცვლელი რჩება"
+        if self.folder_chk.text() != t:
+            self.folder_chk.setText(t)
+            self.folder_chk.updateGeometry()      # თორემ ზომა წინა ტექსტისა რჩება და ბოლო სიტყვა იჭრება
         self.folder_chk.setVisible(mode != "split")       # გაყოფისას შედეგი ყოველთვის გვერდით ფაილებად იწერება
 
         signed = [s for s in a if s["signed"]]
@@ -1253,7 +1629,7 @@ class PageEditor(ModernWindow):
         self.compress_btn.setEnabled(bool(self.n) and not busy and not djvu_only)
         self.split_btn.setEnabled(bool(self.n) and not busy and len(a) == 1)
         self.add_btn.setEnabled(not busy)
-        self.reset_btn.setEnabled(bool(a) and not busy)
+        self.reset_btn.setEnabled((bool(a) or bool(self.loading) or self.reset_btn.undoing()) and not busy)
         self.save_btn.setEnabled(bool(a) and self._has_work() and not busy and not self.loading)
         self.clear_btn.setEnabled(bool(k or r or m or moved or self.compress or self.split_after is not None)
                                   and not busy)
@@ -1443,6 +1819,8 @@ class PageEditor(ModernWindow):
         if self.saving:
             return
         self._stop_render = True
+        self.reset_btn.stop_undo()
+        self.close_preview()
         super().close_window(result, instant)
 
     def mouseReleaseEvent(self, e):
