@@ -589,7 +589,10 @@ class PageEditor(ModernWindow):
     def __init__(self, win, path=None, on_done=None, case_files=(), in_case=None):
         cw = _Grid.CW + _Grid.GAP
         side = 220                  # მარჯვენა პანელი: ყველა მოქმედება ერთ სივრცეში
-        cols = max(4, min(6, (min(win.width() - 160, 1040) - 60 - side - 12) // cw))
+        # ფანჯრის ზომა მუდმივია — გახსნისას ერთხელ დგინდება მთავარი ფანჯრის ზომით და აღარ იცვლება.
+        # ადრე სიმაღლე გვერდების რაოდენობას მისდევდა: ორ დოკუმენტზე ფანჯარა ძალიან პატარავდებოდა, ბევრზე — იზრდებოდა.
+        cols = max(4, min(7, (min(win.width() - 100, 1500) - 60 - side - 12) // cw))
+        self.LEFT_H = max(440, min(780, win.height() - 170))    # მარცხენა არის (ჩასაგდები / გვერდები) სიმაღლე
         super().__init__(win, "დოკუმენტის ცვლილება", "doc_edit", P.BLUE, width=cols * cw + 60 + side + 12)
         self.on_done = on_done
         self.in_case = bool(path) if in_case is None else in_case
@@ -648,7 +651,7 @@ class PageEditor(ModernWindow):
 
         self.grid = _Grid(self, cols)
         self.sa = ScrollArea(self.grid, P.CARD)
-        wl.addWidget(self.sa)
+        wl.addWidget(self.sa, 1)                # გვერდების სია იკავებს ყველა დარჩენილ სიმაღლეს
 
         self.warn = Label("", "#B42318", pt=9)
         self.warn.setVisible(False)
@@ -675,8 +678,8 @@ class PageEditor(ModernWindow):
         fr.addWidget(self.ext_label)
         fr.addStretch(1)
         wl.addWidget(self.fmt_row)
-        wl.addStretch(1)                       # დარჩენილი სივრცე ქვემოთ — ფაილები და გვერდები ზევით
         ll.addWidget(self.work)
+        left.setFixedHeight(self.LEFT_H)      # სიმაღლე არ არის დამოკიდებული ფაილების/გვერდების რაოდენობაზე
 
         # მარჯვენა პანელი — ფაილები, გვერდები, შენახვა; ყველა ღილაკი ერთ ადგილას
         panel = QWidget()
@@ -752,7 +755,6 @@ class PageEditor(ModernWindow):
 
         self.work.setVisible(bool(path))
         self.drop.setVisible(not path)
-        self.sa.setFixedHeight(220)
         self._set_info()
         self.show_window()
         if path:
@@ -980,12 +982,8 @@ class PageEditor(ModernWindow):
             self.sa.scroll_to(first // self.cols * (_Grid.CH + _Grid.GAP))
 
     def _refit(self):
-        """სიმაღლე — გვერდების რაოდენობის მიხედვით (ცოტა გვერდზე ცარიელი არე არ რჩება), მაქსიმუმ ფანჯრამდე."""
-        n = len(self.chips)
-        rows = -(-n // (2 if n < 7 else 3))
-        room = min(self.win.height() - 40, 860) - 290 - max(0, rows - 1) * 36
-        one_row = self.grid.height_for(1) + 8                  # ერთი რიგი მაინც სრულად ჩანდეს
-        self.sa.setFixedHeight(max(150, min(self.grid.height_for(self.n) + 8, max(room, one_row))))
+        """ფანჯრის ზომა მუდმივია (LEFT_H); გვერდების სია ავსებს დარჩენილ ადგილს — ფაილების ჩიპები თუ
+        მრავლდება, მხოლოდ სია მოკლდება, ფანჯარა კი არ იცვლება."""
         self.grid.updateGeometry()
         if self.isVisible() and not self.closing:
             QTimer.singleShot(0, lambda: None if self.closing else self._place())
