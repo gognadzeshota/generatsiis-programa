@@ -7,7 +7,7 @@ import os
 import re
 import traceback
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEvent, QRectF, QTimer
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 
@@ -21,6 +21,7 @@ from georgian import fix_symbols, parse_date
 
 from . import palette as P
 from .case import MANUAL, CaseScreen, FormCard, ask_docx_path
+from .codes import CodesField, CodesPopover
 from .docs import DocsPanel, case_folder
 from .extras import BottomBanner, SideCrop
 from .fields import ST, Chip, ChoiceButton, LineField, set_status
@@ -244,6 +245,8 @@ class LetterScreen(CaseScreen):
         self.slots = []
         self.jobs = 0
         self._dl_manual = False
+        self._codes_edit = {}        # დაყოფილი კოდების ხელით შესწორება: {ამონაწერის კოდი: ახალი} — ხელახალ დამუშავებაზე რჩება
+        self._split_info = None      # engine-ის extra["split"] (სტატუსი, მინიშნება) — ერთი კონფიგურაციისას
         super().__init__(win, key)
         self._wtimer = QTimer(self)
         self._wtimer.setSingleShot(True)
@@ -317,7 +320,7 @@ class LetterScreen(CaseScreen):
         grid.setVerticalSpacing(0)
         self.sfields, self.schips = {}, {}
 
-        def cell(col, caption):
+        def cell(col, caption, cls=LineField):
             box = QWidget()
             box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             cl = QVBoxLayout(box)
@@ -326,7 +329,7 @@ class LetterScreen(CaseScreen):
             cl.addWidget(caption)
             line = QHBoxLayout()
             line.setSpacing(6)
-            e = LineField(8, expand=True)
+            e = cls(8, expand=True)
             hold = QWidget()
             hold.setFixedWidth(side)
             hh = QHBoxLayout(hold)
@@ -339,7 +342,7 @@ class LetterScreen(CaseScreen):
             return cl, e, hh
 
         for col, (k, label) in enumerate(SHARED_FIELDS):
-            cl, e, hh = cell(col, Label(label, P.MUTED, pt=9))
+            cl, e, hh = cell(col, Label(label, P.MUTED, pt=9), CodesField if k == "new_code" else LineField)
             chip = Chip()
             hh.addWidget(chip)
             hh.addStretch(1)
@@ -360,7 +363,26 @@ class LetterScreen(CaseScreen):
         cl.addWidget(self.dl_info)
         cl.addStretch(1)
         card.v.addLayout(grid)
+        # დაყოფილი ერთეულები: ველიდან გაშლადი პანელი — ბარათის თავზე ცალკე ფენა (განლაგებას არ ძრავს)
+        self.shared_card = card
+        codes_field = self.sfields["new_code"]
+        self.codes_pop = CodesPopover(card, codes_field, self._codes_bounds)
+        codes_field.open_request.connect(self.codes_pop.expand)
+        self.codes_pop.changed.connect(self._codes_changed)
+        card.installEventFilter(self)
         return card
+
+    def _codes_bounds(self):
+        """პანელის საზღვრები ბარათში: საფასურის ღილაკების ქვემოთ, თეთრი ბარათის კიდეებამდე."""
+        card = self.shared_card
+        fee_bottom = max(b.mapTo(card, b.rect().bottomLeft()).y() for b in self.fee_btns)
+        top = fee_bottom + 8
+        return QRectF(6, top, card.width() - 12, card.height() - 6 - top)
+
+    def eventFilter(self, obj, e):
+        if obj is getattr(self, "shared_card", None) and e.type() == QEvent.Resize:
+            QTimer.singleShot(0, self.codes_pop.relayout)
+        return super().eventFilter(obj, e)
 
     # ================================================================ საფასური
     def fee(self):
@@ -429,9 +451,11 @@ class LetterScreen(CaseScreen):
                  for s in self.slots]
         return {"slots": slots, "has_files": any(x["files"] for x in slots), "fee": self.fee(),
                 "shared": {k: e.text() for k, e in self.sfields.items() if self.schips[k].text == MANUAL},
-                "deadline": self.deadline.text() if self._dl_manual else None}
+                "deadline": self.deadline.text() if self._dl_manual else None,
+                "codes_edit": dict(self._codes_edit)}
 
     def before_clear(self):
+        self.codes_pop.collapse(instant=True)
         self.banner.hide_banner()
         for s in self.slots:
             s.crop.clear()
@@ -455,6 +479,8 @@ class LetterScreen(CaseScreen):
         first.renumber(1)
         self._update_mode()
         self.set_fee("")
+        self._codes_edit = {}
+        self._clear_split()
         for k, e in self.sfields.items():
             e.set_value("")
             self._s_status(k, "empty", "")
@@ -467,6 +493,7 @@ class LetterScreen(CaseScreen):
 
     def _restore_case(self, snap):
         self._new_case()
+        self._codes_edit = dict(snap.get("codes_edit") or {})
         for i, ss in enumerate(snap["slots"]):
             s = self.add_slot() if i else self.slots[0]
             if ss["files"]:
@@ -516,13 +543,71 @@ class LetterScreen(CaseScreen):
             self.sfields["qn"].set_value(qns[0][0])
             self._s_status("qn", "single" if len({q[0] for q in qns}) == 1 else "conflict",
                            "\n".join(f"{s}: {v}" for v, s in qns))
-        if codes and self.schips["new_code"].text != MANUAL:
-            vals = {c[0] for c in codes}
-            self.sfields["new_code"].set_value(fix_symbols(codes[0][0]))
-            self._s_status("new_code", "conflict" if len(vals) > 1 else ("ok" if len(codes) > 1 else "single"),
-                           "\n".join(f"{s}: {v}" for v, s in codes))
+        split = self._find_split()
+        if split:
+            self._apply_split(split)
+        else:
+            if self.sfields["new_code"].split():         # დაყოფა აღარ არის (ამონაწერი წაიშალა) — ჩვეულებრივი ველი
+                self._clear_split()
+            if codes and self.schips["new_code"].text != MANUAL:
+                vals = {c[0] for c in codes}
+                self.sfields["new_code"].set_value(fix_symbols(codes[0][0]))
+                self._s_status("new_code", "conflict" if len(vals) > 1 else ("ok" if len(codes) > 1 else "single"),
+                               "\n".join(f"{s}: {v}" for v, s in codes))
         self._update_banner()
         self.recalc()
+
+    # ------------------------------------------------ დაყოფილი ერთეულები
+    def _find_split(self):
+        """engine-ის „დაყოფა“ — მხოლოდ ერთი კონფიგურაციისას (დაყოფილზე წერილი ერთი კონფიგურაციის შაბლონით იწერება)."""
+        done = [s for s in self.slots if s.result]
+        if len(self.active_slots()) != 1 or len(done) != 1:
+            return None
+        return done[0].result[1].get("split")
+
+    def _apply_split(self, split):
+        self._split_info = split
+        codes = []
+        for c in split["codes"]:
+            orig = fix_symbols(c["code"]).lstrip("№")
+            codes.append({"code": self._codes_edit.get(orig, orig), "orig": orig, "file": c.get("file", "")})
+        self.sfields["new_code"].set_codes(codes)
+        self.codes_pop.update()
+        self._codes_status()
+
+    def _clear_split(self):
+        self.codes_pop.collapse(instant=True)
+        self._split_info = None
+        self.sfields["new_code"].set_codes([])
+        self.sfields["new_code"].set_value("")
+        self._s_status("new_code", "empty", "")
+
+    def _codes_changed(self):
+        f = self.sfields["new_code"]
+        self._codes_edit = {c["orig"]: c["code"] for c in f.codes if c["code"] != c["orig"]}
+        self._codes_status()
+        self.warn_soon()
+
+    def _codes_status(self):
+        """სტატუსი მთელ ჯგუფს ეხება: თითო კოდი თავის ამონაწერშია, ამიტომ „1 წყარო“ ცალ-ცალკე ყოველთვის ყვითელი
+        იქნებოდა. ✔ — საწყისი კოდი ხელშეკრულებაშია და ყველა ახალი ერთეულის მესაკუთრე ერთია (engine._split_codes)."""
+        f = self.sfields["new_code"]
+        info = self._split_info or {}
+        tip = info.get("tip", "")
+        bad = [c["code"] for c in f.codes if not engine.CAD_RE.fullmatch(c["code"])]
+        edited = [c for c in f.codes if c["code"] != c["orig"]]
+        if bad:
+            st = "missing"
+            tip = "არასწორი ფორმატის კოდი: " + ", ".join(bad) + "\n\n" + tip
+        elif edited:
+            st = "manual"
+            tip = "შეცვლილია ხელით:\n" + "\n".join(f"   {c['orig']} → {c['code']}" for c in edited) + "\n\n" + tip
+        else:
+            st = info.get("status", "single")
+        self._s_status("new_code", st, tip.strip())
+        chip = self.schips["new_code"]
+        chip.source = _AllCodes(f)                       # ნიშანზე დაჭერა ყველა კოდს აკოპირებს
+        chip.tip = chip._tip                              # COPY_HINT-ის განახლება
 
     def _update_banner(self):
         """გაფრთხილებების ზოლი: კონფიგურაციების გაფრთხილებები + ის, რაც საერთო ბარათიდან ჩანს.
@@ -538,6 +623,13 @@ class LetterScreen(CaseScreen):
         by_hand = self.schips["cover_date"].text == MANUAL and self.schips["qn"].text == MANUAL
         if not by_hand and not any(f["kind"] == "cover" for s in done for f in s.docs.files):
             warns.insert(0, "აკლია: განცხადების თავფურცელი — განცხადების თარიღი და ნომერი შეავსეთ ხელით.")
+        if len(self.active_slots()) > 1:
+            for s in done:
+                sp = s.result[1].get("split")
+                if sp:
+                    warns.append(f"კონფ. №{s.idx}: ნაკვეთი გაერთიანების შემდეგ დაიყო ({len(sp['codes'])} ერთეული) — "
+                                 "დაყოფილ ერთეულებზე წერილი ერთი კონფიგურაციის შაბლონით იწერება; წერილში ჩაიწერება "
+                                 "მხოლოდ პირველი კოდი.")
         vals = {v for s in done for v, src in s.result[0]["new_code"].cands if src == "ახალი ამონაწერი"}
         if len(vals) > 1:
             warns.append("კონფიგურაციების ახალ ამონაწერებში სხვადასხვა საკადასტრო კოდია: " + ", ".join(sorted(vals))
@@ -622,8 +714,13 @@ class LetterScreen(CaseScreen):
                     probs.append(f"კონფ. №{s.idx}: ხელშეკრულების თარიღი ვერ ამოვიცანი")
                 elif k == "old_code" and not engine.CAD_RE.fullmatch(render.num(val)):
                     probs.append(f"კონფ. №{s.idx}: საკადასტრო კოდი არასწორი ფორმატისაა")
+        codes_f = self.sfields["new_code"]
+        new_codes = codes_f.values() if codes_f.split() and not multi else []
         if not shared["new_code"].strip():
             probs.append("ამჟამინდელი (გაერთიანებული) საკადასტრო კოდი ცარიელია")
+        for c in new_codes:
+            if not engine.CAD_RE.fullmatch(render.num(c)):
+                probs.append(f"ამჟამინდელი საკადასტრო კოდი „{c}“ არასწორი ფორმატისაა")
         if not multi:
             if not parse_date(shared["cover_date"]):
                 probs.append("განცხადების თარიღი ცარიელია ან არასწორია")
@@ -638,7 +735,7 @@ class LetterScreen(CaseScreen):
                                     "ყურადღება:\n\n• " + "\n• ".join(probs) + "\n\nმაინც შევქმნა წერილი?"):
             return
         v = {"slots": [s.values() for s in slots], "new_code": shared["new_code"], "cover_date": shared["cover_date"],
-             "qn": shared["qn"], "deadline": deadline, "year": _dt.date.today().year}
+             "qn": shared["qn"], "deadline": deadline, "year": _dt.date.today().year, "new_codes": new_codes}
         safe = re.sub(r'[\\/:*?"<>|]', "_", f"წერილი ურბანულს - {fix_symbols(v['new_code']).lstrip('№') or 'ს.კ'}")
         path = ask_docx_path(self.win, "წერილის შენახვა", os.path.join(self._out_dir(slots), safe + ".docx"))
         if not path:
@@ -697,3 +794,13 @@ class LetterScreen(CaseScreen):
         """ზუსტად ის საქაღალდე, სადაც ატვირთული დოკუმენტებია (ყველა კონფიგურაციისა ერთად)."""
         return case_folder([f for s in slots for f in s.docs.files]) or self.win.settings.get("letter_out_dir") \
             or os.path.join(os.path.expanduser("~"), "Documents")
+
+
+class _AllCodes:
+    """სტატუსის ნიშნის „წყარო“ დაყოფისას: დაჭერით ყველა კოდი კოპირდება („X, Y, Z“)."""
+
+    def __init__(self, field):
+        self.field = field
+
+    def text(self):
+        return ", ".join(self.field.values())

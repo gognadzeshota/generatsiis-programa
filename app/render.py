@@ -94,9 +94,17 @@ def template_variables(template_path):
 
 
 # ---------------------------------------------------------------- წერილი ურბანულ სააგენტოში
+def join_codes(codes):
+    """[„X“, „Y“, „Z“] → „X, №Y და №Z“ (შაბლონში წინ „№“ წერია)."""
+    codes = [c.lstrip("№") for c in codes]
+    if len(codes) < 2:
+        return codes[0] if codes else ""
+    return ", ".join(codes[:-1]).replace(", ", ", №") + " და №" + codes[-1]
+
+
 def build_letter_context(v):
     """v: {"slots": [{contract_date, contract_num, address, area, old_code}], new_code, cover_date, qn,
-           deadline (dd.mm.yyyy), year (მიმდინარე წელი)}"""
+           deadline (dd.mm.yyyy), year (მიმდინარე წელი), new_codes (არასავალდებულო — დაყოფილი ერთეულების სია)}"""
     from georgian import date_dative, deadline_phrase
     strip_e = lambda x: re.sub(r"^\s*[ეE]\s*-\s*", "", num(x)).strip()
     ks = []
@@ -107,6 +115,7 @@ def build_letter_context(v):
                    "ფართობი": fix_symbols(area(s["area"])),
                    "კოდი": fix_symbols(num(s["old_code"]))})
     first = ks[0] if ks else {}
+    codes = [fix_symbols(num(c)) for c in (v.get("new_codes") or []) if num(c)]
     ctx = {
         "კონფიგურაციები": ks,
         "ხელშეკრულების_თარიღი": first.get("თარიღი", ""),
@@ -115,6 +124,9 @@ def build_letter_context(v):
         "ფართობი": first.get("ფართობი", ""),
         "ძველი_კოდი": first.get("კოდი", ""),
         "ახალი_კოდი": fix_symbols(num(v["new_code"])),
+        # დაყოფა (გაერთიანებული ნაკვეთი რამდენიმე ერთეულად დაიყო): „X, №Y და №Z“ — პირველი „№“ შაბლონშია
+        "დაყოფა": len(codes) > 1,
+        "ახალი_კოდები": join_codes(codes),
         "განცხადების_თარიღი": fix_symbols(date_dative(parse_date(v.get("cover_date")))),
         "განცხადების_ნომერი": fix_symbols(num(v.get("qn"))),
         "ვადა": deadline_phrase(parse_date(v["deadline"]), v["year"]),

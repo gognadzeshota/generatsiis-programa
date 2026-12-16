@@ -1332,7 +1332,17 @@ def process(paths, kinds=None, log=print, purpose="order"):
             warn("ჩაგდებულია მხოლოდ ერთი ამონაწერი — ძველი და ახალი საკადასტრო კოდი, ფართობი და მესაკუთრეები "
                  "ერთსა და იმავე ამონაწერიდანაა აღებული. თუ ნაკვეთი გაერთიანებულია, ჩააგდეთ მეორე ამონაწერიც.")
     elif len(ex) >= 2:
-        old, new = _pick_extracts(ex, ccodes, warn)
+        pick_warns = []
+        old, new = _pick_extracts(ex, ccodes, lambda m, only=None: pick_warns.append((m, only)))
+        split = _split_codes(ex, old, ccodes)
+        if split:
+            # დაყოფა: „რამდენიმე ძველი ამონაწერის“ გაფრთხილება ცრუ იქნებოდა — დანარჩენი ამონაწერები ახალი ერთეულებია
+            old = split["old"]
+            new = next(e for e in ex if e["code"] == split["codes"][0]["code"])
+            extra["split"] = split
+        else:
+            for m, only in pick_warns:
+                warn(m, only)
     if old:
         fld["old_code"].add(old["code"], "ძველი ამონაწერი")
         fld["area"].add(area_key(old["area"]), "ძველი ამონაწერი")
@@ -1441,6 +1451,9 @@ def process(paths, kinds=None, log=print, purpose="order"):
             fld["old_code"].add_if_same(oc, "წერილი")
         if nc and nc in l["codes"]:
             fld["new_code"].add_if_same(nc, "წერილი")
+        for c in (extra.get("split") or {}).get("codes", []):
+            if c["code"] in l["codes"]:
+                c["letter"] = True
         # შესაბამისი მისამართი: ის ფრაზა, რომლის ფართობი/კოდი ჩვენსას ემთხვევა
         key = _addr_key(extra.get("extract_address") or extra.get("protocol_address") or extra.get("cert_address") or "")
         for pl in l.get("places_all", []):          # შედარებისთვის (წ-1): ფართობით/კოდით შესაბამისი ადგილი
@@ -1666,6 +1679,63 @@ def _pick_extracts(ex, ccodes, warn):
         warn("ძველ და ახალ ამონაწერს ერთი და იგივე საკადასტრო კოდი აქვს — გადაამოწმეთ, ორივე ამონაწერი ხომ არ არის "
              "ერთი და იგივე ფაილი.", only=("order",))
     return old, new
+
+
+def _split_codes(ex, old, ccodes):
+    """გაერთიანება → დაყოფა: საწყისი ნაკვეთი სხვასთან გაერთიანდა, გაერთიანებული კი რამდენიმე ერთეულად დაიყო
+    (შეიძლება რამდენიმე საფეხურადაც). გაერთიანებული/შუალედური კოდის ამონაწერი მომხმარებელს არ სჭირდება.
+    ახალი ერთეულები — ამონაწერები, რომელთა კოდიც არც საწყისისაა და არც სხვა ჩაგდებული ამონაწერის „წინა ნომერი“
+    (შუალედური შემთხვევით რომ ჩააგდოს, თავად გამოირიცხება). 2-ზე ნაკლები → None (ჩვეულებრივი ქეისი უცვლელია).
+    ერთობლიობა „წინა ნომრით“ არ მოწმდება (მრავალსაფეხურიანი დაყოფისას ისინი სხვადასხვაა) — მოწმდება მესაკუთრით.
+    აბრუნებს {"old", "codes": [{code, file, prev, owners}], "status": ok|single|conflict, "tip", "dups"}."""
+    if not old:
+        return None
+    prevs = {c for e in ex for c in e["prev"]}
+    matched = bool(old["code"]) and old["code"] in ccodes
+    tops = [e for e in ex if e["code"] and e["code"] not in prevs]
+    if not matched:
+        # ხელშეკრულების კოდი ვერ წავიკითხეთ: საწყისი — ის, ვისი „წინა ნომრებიც“ სხვა ახალ ერთეულს არ აქვს
+        # (დაყოფილებს საერთო წინამორბედი აქვთ); ცალსახად ვერ დადგინდა → _pick_extracts-ის არჩევანი რჩება
+        if len(tops) < 3:
+            return None
+        lone = [e for e in tops if not any(set(e["prev"]) & set(o["prev"]) for o in tops if o is not e)]
+        if len(lone) == 1:
+            old = lone[0]
+        elif old not in tops:
+            return None
+    news = [e for e in tops if e is not old and e["code"] != old["code"]]
+    if len(news) < 2:
+        return None
+    news.sort(key=lambda e: (e["code"], _dt(e.get("prep"))))
+    codes, dups = [], []
+    for e in news:
+        if codes and codes[-1]["code"] == e["code"]:
+            dups.append(e["code"])
+            codes[-1] = {"code": e["code"], "file": e["file"], "prev": e["prev"], "owners": e["owners"]}  # უახლესი
+            continue
+        codes.append({"code": e["code"], "file": e["file"], "prev": e["prev"], "owners": e["owners"]})
+    if len(codes) < 2:
+        return None
+    # მინიშნება: კოდები წინამორბედების მიხედვით დაჯგუფებული („№A-დან: A1, A2 · №B-დან: B1, B2“)
+    groups = {}
+    for c in codes:
+        groups.setdefault(", ".join(c["prev"]) or "?", []).append(c)
+    lines = [f"დაყოფა: {len(codes)} ერთეული"]
+    for pv, cs in groups.items():
+        lines.append((f"№{pv}-დან:" if pv != "?" else "წინა ნომრის გარეშე:"))
+        lines += [f"   {c['code']} — {c['file']}" for c in cs]
+    owner_sets = {frozenset(i for _, i in c["owners"]) for c in codes if c["owners"]}
+    status = "ok" if matched else "single"
+    if not matched:
+        lines.append("საწყისი კოდი ხელშეკრულებაში ვერ დადასტურდა.")
+    if len(owner_sets) > 1:
+        status = "conflict"
+        lines.append("ახალი ერთეულების მესაკუთრეები განსხვავდება:")
+        lines += [f"   {c['code']}: " + (", ".join(n for n, _ in c["owners"]) or "?") for c in codes]
+    if dups:
+        status = "conflict"
+        lines.append("ერთი და იგივე კოდის რამდენიმე ამონაწერია: " + ", ".join(sorted(set(dups))))
+    return {"old": old, "codes": codes, "status": status, "tip": "\n".join(lines), "dups": dups}
 
 
 def _dt(s):
