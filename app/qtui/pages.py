@@ -581,6 +581,63 @@ class _EditorDrop(QWidget):
         p.end()
 
 
+class _Notes(QWidget):
+    """კომენტარები გვერდების ქვეშ — თხელი ხაზით გამოყოფილი, ჩარჩოსა და ფონის გარეშე (ჩარჩოიანი ველი
+    შეტყობინების დასაწერ ველს ჰგავდა). ორი მოკლე სტრიქონი: 1) მონიშვნა/შეცდომა + ცვლილებები, 2) ციფრული ხელმოწერა.
+    სიმაღლე მუდმივია — ტექსტის გამოჩენა/გაქრობა გვერდების სიას არ აძრავებს."""
+
+    def __init__(self):
+        super().__init__()
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+        v.addWidget(Line())
+        v.addSpacing(6)
+        self.items = []
+        fm = QFontMetrics(font(9))
+        line_h = max(fm.height(), 14)
+        for n in (2, 1):                     # პირველ სტრიქონში ორი ნაწილი, მეორეში — ერთი
+            row = QHBoxLayout()
+            row.setContentsMargins(2, 0, 2, 0)
+            row.setSpacing(6)
+            for k in range(n):
+                if k:
+                    row.addSpacing(14)
+                ic = IconView("info", 12, P.MUTED)
+                lb = Label("", P.MUTED, pt=9)
+                # გრძელი ტექსტი ფანჯარას არ აგანიერებს; პირველი ნაწილი — ზუსტად ტექსტის სიგანით (set_notes)
+                lb.setSizePolicy(QSizePolicy.Ignored if k == n - 1 else QSizePolicy.Fixed, QSizePolicy.Preferred)
+                lb.setMinimumWidth(10)
+                lb.setFixedHeight(line_h)
+                row.addWidget(ic)
+                row.addWidget(lb, 1 if k == n - 1 else 0)
+                self.items.append((ic, lb))
+            v.addLayout(row)
+            v.addSpacing(3)
+        self.setFixedHeight(1 + 6 + 2 * (line_h + 3))
+
+    def set_notes(self, status=None, changes=None, warn=None):
+        """თითო — (ხატულა, ფერი, ტექსტი) ან None."""
+        for (ic, lb), note in zip(self.items, (status, changes, warn)):
+            if note:
+                icon, color, text = note
+                ic.set_icon(icon)
+                ic.color = color
+                ic.update()
+                lb.set_color(color)
+                lb.setText(text)
+                lb.setToolTip(text)
+                if lb is self.items[0][1]:   # პირველი ნაწილი — ტექსტის სიგანით, მეორე იწყება მის შემდეგ
+                    lb.setFixedWidth(QFontMetrics(lb.font()).horizontalAdvance(text) + 4)
+            else:
+                lb.setText("")
+                lb.setToolTip("")
+                if lb is self.items[0][1]:
+                    lb.setFixedWidth(0)
+            ic.setVisible(bool(note))
+        self.layout().activate()
+
+
 class PageEditor(ModernWindow):
     """path=None — ცარიელი (მთავარი ეკრანიდან). case_files — ქეისის სხვა დოკუმენტები (გასაერთიანებლად სწრაფი
     არჩევა); in_case=True — „საქაღალდეში“ მოუნიშნავისას შედეგი მხოლოდ პროგრამაში რჩება.
@@ -641,43 +698,14 @@ class PageEditor(ModernWindow):
         top.addStretch(1)
         wl.addLayout(top)
 
-        bar = QHBoxLayout()
-        bar.setContentsMargins(0, 0, 0, 8)
-        bar.setSpacing(8)
-        self.info = Label("", P.MUTED, pt=9)
-        bar.addWidget(self.info)
-        bar.addStretch(1)
-        wl.addLayout(bar)
-
         self.grid = _Grid(self, cols)
         self.sa = ScrollArea(self.grid, P.CARD)
         wl.addWidget(self.sa, 1)                # გვერდების სია იკავებს ყველა დარჩენილ სიმაღლეს
 
-        self.warn = Label("", "#B42318", pt=9)
-        self.warn.setVisible(False)
-        wl.addWidget(self.warn)
-
-        # ფორმატი და სახელი (გაერთიანება / DjVu → PDF)
-        self.fmt_row = QWidget()
-        fr = QHBoxLayout(self.fmt_row)
-        fr.setContentsMargins(0, 8, 0, 0)
-        fr.setSpacing(8)
-        self.pdf_chk = Check("PDF-ად ქცევა (DjVu → PDF)")
-        self.pdf_chk.setFont(font(9))
-        self.pdf_chk.toggled.connect(self._set_pdf)
-        fr.addWidget(self.pdf_chk)
-        self.merge_text = Label("გაერთიანებული ფაილი:", P.TEXT, pt=9, bold=True)
-        fr.addWidget(self.merge_text)
-        fr.addSpacing(6)
-        self.name_caption = Label("სახელი", P.MUTED, pt=9)
-        fr.addWidget(self.name_caption)
-        self.name_edit = LineField(30, pt=10)
-        self.name_edit.edited.connect(lambda: setattr(self, "_name_manual", True))
-        fr.addWidget(self.name_edit)
-        self.ext_label = Label(".pdf", P.MUTED, pt=9)
-        fr.addWidget(self.ext_label)
-        fr.addStretch(1)
-        wl.addWidget(self.fmt_row)
+        # კომენტარები — ცალკე ველში, გვერდებისგან გამოყოფილი
+        wl.addSpacing(8)
+        self.notes = _Notes()
+        wl.addWidget(self.notes)
         ll.addWidget(self.work)
         left.setFixedHeight(self.LEFT_H)      # სიმაღლე არ არის დამოკიდებული ფაილების/გვერდების რაოდენობაზე
 
@@ -737,8 +765,23 @@ class PageEditor(ModernWindow):
         self.folder_chk.setChecked(True)
         self.folder_chk.toggled.connect(self._set_folder)
         pl.addWidget(self.folder_chk)
-        self.changes = Label("", P.TEXT, pt=9, wrap=True)
-        pl.addWidget(self.changes)
+        # ყველა მოსანიშნი და ახალი ფაილის სახელი — ერთ ადგილას, „შენახვის“ ქვეშ
+        self.pdf_chk = Check("PDF-ად გადაქცევა")
+        self.pdf_chk.setFont(font(8))
+        self.pdf_chk.toggled.connect(self._set_pdf)
+        pl.addWidget(self.pdf_chk)
+        self.name_row = QWidget()
+        nr = QHBoxLayout(self.name_row)
+        nr.setContentsMargins(0, 4, 0, 0)
+        nr.setSpacing(6)
+        self.name_edit = LineField(pt=9, expand=True)
+        self.name_edit.setPlaceholderText("ფაილის სახელი")
+        self.name_edit.setToolTip("ახალი ფაილის სახელი")
+        self.name_edit.edited.connect(lambda: setattr(self, "_name_manual", True))
+        nr.addWidget(self.name_edit, 1)
+        self.ext_label = Label(".pdf", P.MUTED, pt=9)
+        nr.addWidget(self.ext_label)
+        pl.addWidget(self.name_row)
         pl.addStretch(1)
         self.clear_btn = light_btn("ცვლილებების მოხსნა", self.clear_changes, fg=P.NAVY, padx=12, pady=7)
         pl.addWidget(self.clear_btn)
@@ -1157,18 +1200,13 @@ class PageEditor(ModernWindow):
         k, r, m = len(self.sel), len(self._rotations()), len(self.pick)
         moved = self._reordered()
         mode = self._mode()
+        status = changes = warn = None
         if self._error:
-            self.info.set_color("#B42318")
-            self.info.setText(self._error)
+            status = ("x_circle", "#B42318", self._error)
         elif self.loading:
-            self.info.set_color(P.MUTED)
-            self.info.setText("ფაილი იხსნება…")
+            status = ("clock", P.MUTED, "ფაილი იხსნება…")
         elif m:
-            self.info.set_color(P.BLUE)
-            self.info.setText(f"მონიშნულია {m} გვერდი {self.n}-დან")
-        else:
-            self.info.set_color(P.MUTED)
-            self.info.setText("")
+            status = ("check", P.BLUE, f"მონიშნულია {m} გვერდი {self.n}-დან")
         parts = []
         if mode == "convert":
             parts.append("გადავა PDF-ად")
@@ -1182,14 +1220,12 @@ class PageEditor(ModernWindow):
             parts.append(f"შეიკუმშება ({COMPRESS_NAMES[self.compress]})")
         if self.split_after is not None:
             parts.append(f"გაიყოფა გვერდის {self._split_pos()} შემდეგ")
-        self.changes.setText(("ცვლილებები: " + " · ".join(parts)) if parts else "")
+        if parts:
+            changes = ("edit", P.TEXT, "ცვლილებები: " + " · ".join(parts))
 
         single_djvu = len(a) == 1 and a[0]["djvu"]
-        self.fmt_row.setVisible(single_djvu or mode == "merge")
         self.pdf_chk.setVisible(single_djvu)
-        self.merge_text.setVisible(mode == "merge")
-        for w in (self.name_caption, self.name_edit, self.ext_label):
-            w.setVisible(mode != "edit")
+        self.name_row.setVisible(mode != "edit")
         if not self._name_manual:
             self.name_edit.set_value(self._default_name())
 
@@ -1203,9 +1239,9 @@ class PageEditor(ModernWindow):
 
         signed = [s for s in a if s["signed"]]
         if signed:
-            self.warn.setText("⚠ " + os.path.basename(signed[0]["orig"]) + " — ციფრულად ხელმოწერილია: ცვლილების "
-                              "შემდეგ ხელმოწერა ნამდვილად აღარ ჩაითვლება.")
-        self.warn.setVisible(bool(signed))
+            warn = ("warn", "#B54708", os.path.basename(signed[0]["orig"]) + " — ციფრულად ხელმოწერილია: "
+                    "ცვლილების შემდეგ ხელმოწერა ნამდვილად აღარ ჩაითვლება.")
+        self.notes.set_notes(status, changes, warn)
 
         busy = self.saving
         for b in self.act:
