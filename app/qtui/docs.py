@@ -3,7 +3,9 @@
 
 ოთხივე დოკუმენტის ეკრანი ამ კომპონენტს იყენებს. ფაილი სიაში მაშინვე ჩნდება („ამოცნობა…“), ტიპი ფონურად დგინდება."""
 import math
+import mmap
 import os
+import tempfile
 import threading
 import time
 import traceback
@@ -42,15 +44,60 @@ ZIP_NAME = "მასალები.zip"
 _FOLDER_RANK = ("extract", "contract", "cover", "order", "letter", "poa", "other", "pending")
 
 
+def _is_temp(folder):
+    """დროებითი საქაღალდე: არქივიდან (WinRAR/7-Zip/Windows-ის ZIP) ან Outlook-იდან პირდაპირ გადმოტანილი ფაილი იქ
+    იშლება. realpath — Windows-ზე TEMP ზოგჯერ მოკლე სახელითაა ჩაწერილი („SHA7F~1.GOG“)."""
+    real = path_key(os.path.realpath(folder)) + os.sep
+    tmp = path_key(os.path.realpath(tempfile.gettempdir())) + os.sep
+    return real.startswith(tmp) or "rar$" in real.lower() or "content.outlook" in real.lower()
+
+
+def _archive_folder(path):
+    """WinRAR-იდან გადმოტანილი ფაილის არქივის საქაღალდე ან None. გზაში არქივი არ ჩანს (Temp\\Rar$DRa…), ამიტომ
+    ვეძებთ WinRAR-ის ბოლო არქივებში იმას, რომელშიც ამ სახელის ფაილია (სახელი RAR/ZIP-ში შეუკუმშავად წერია)."""
+    if "rar$" not in path.lower():
+        return None
+    name = os.path.basename(path).encode("utf-8")
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\WinRAR\ArcHistory") as key:
+            n = winreg.QueryInfoKey(key)[1]
+            vals = sorted((winreg.EnumValue(key, i)[:2] for i in range(n)), key=lambda x: (len(x[0]), x[0]))
+    except (ImportError, OSError):
+        return None
+    for _, arc in vals:
+        try:
+            if not isinstance(arc, str) or _is_temp(os.path.dirname(arc)):
+                continue
+            with open(arc, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+                if m.find(name) >= 0:
+                    return os.path.dirname(os.path.abspath(arc))
+        except (OSError, ValueError):            # არქივი აღარ არის / ცარიელია
+            continue
+    return None
+
+
+def _home_of(path):
+    """საქაღალდე, საიდანაც დოკუმენტი მოვიდა (არქივიდან — არქივისა); დროებითი ან წაშლილი — None."""
+    path = os.path.abspath(ud.original_of(path))
+    d = os.path.dirname(path)
+    if _is_temp(d):
+        d = _archive_folder(path)
+    return d if d and os.path.isdir(d) else None
+
+
 def case_folder(files):
     """საქაღალდე, სადაც პროგრამისთვის გაზიარებული დოკუმენტები დევს (შესაქმნელი Word-ისა და ZIP-ის ადგილი).
-    files — [{"path", "kind"}]. სხვადასხვა საქაღალდიდან: სადაც მეტი დოკუმენტია; თანაბრისას — ამონაწერის,
-    შემდეგ ხელშეკრულების… საქაღალდე. ფაილი/საქაღალდე აღარ არის — None."""
+    files — [{"path", "kind"}]. პირველ რიგში — საიდანაც ხელშეკრულება მოვიდა. ხელშეკრულების გარეშე: სადაც მეტი
+    დოკუმენტია; თანაბრისას — ამონაწერის… საქაღალდე. ადრე არქივიდან გადმოტანილი ფაილების დროებითი საქაღალდე
+    (AppData\\Local\\Temp\\Rar$DRa…) იმარჯვებდა — დროებითი აღარასოდეს შეთავაზდება. ვერ დადგინდა — None."""
     found = {}
-    for f in files:
-        d = os.path.dirname(os.path.abspath(ud.original_of(f["path"])))
-        if not os.path.isdir(d):
+    for f in sorted(files, key=lambda x: x.get("kind") != "contract"):
+        d = _home_of(f["path"])
+        if not d:
             continue
+        if f.get("kind") == "contract":
+            return d
         kind = f.get("kind")
         rank = _FOLDER_RANK.index(kind) if kind in _FOLDER_RANK else len(_FOLDER_RANK)
         n, best, name = found.get(path_key(d), (0, rank, d))

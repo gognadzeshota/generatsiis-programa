@@ -45,6 +45,7 @@ GROUPS = {
 }
 ALL_FIELDS = [(k, lbl) for g in GROUPS.values() for k, lbl in g[2]]
 DATE_KEYS = {"contract_date", "protocol_date", "cover_date", "letter_date"}
+CONTRACT_KEYS = ("contract_date", "contract_num")      # ძველი ფორმის ქეისში ცარიელია: ხელშეკრულება თავად ოქმია
 
 
 class OrderScreen(CaseScreen):
@@ -56,6 +57,8 @@ class OrderScreen(CaseScreen):
         self.jobs = 0
         self.auto_addr = ""
         self.restore_manual = None
+        self.old_choice = None        # „ძველი ფორმა“: None — პროგრამის ამოცნობით, True/False — მომხმარებლის არჩევანი
+        self.old_stash = {}
         self.engine_warnings = []     # engine-ის გაფრთხილებები (ზოლში მათ დინამიკური ხაზები ემატება)
         super().__init__(win, key)
         self.proc_timer = QTimer(self)
@@ -139,6 +142,12 @@ class OrderScreen(CaseScreen):
     def _group(self, key, center=False):
         title, color, fields = GROUPS[key]
         card = FormCard(title, color)
+        if key == "contract":                       # სათაურის სტრიქონში — ბარათის განლაგება არ იცვლება
+            self.old_check = Check("მხოლოდ ოქმი")
+            self.old_check.setToolTip("ძველ ქეისებში ცალკე ხელშეკრულება არ არსებობს — აუქციონის პირობები თავად ოქმშია.\n"
+                                      "მონიშნულზე ბრძანებაში მხოლოდ ოქმი ჩაიწერება.")
+            self.old_check.clicked.connect(self._old_clicked)
+            card.header.addWidget(self.old_check)
         if center:
             card.v.addStretch(1)                    # შიგთავსი სათაურის ქვეშ ვერტიკალურად შუაშია
         for k, label in fields:
@@ -167,6 +176,10 @@ class OrderScreen(CaseScreen):
             if k == "contract_date":                # ხელნაწერი თარიღის სურათი — ველის გვერდით
                 self.crop_side = SideCrop(card, holder,
                                           lambda ee=e, cc=chip: ee.width() + 8 + max(cc.width(), 90))
+                self.crop_side.top_fn = lambda c=self.old_check: c.geometry().bottom() + 3
+                self.crop_rows = [holder]
+            elif k == "protocol_date":              # ძველი ფორმა — სურათი ოქმის თარიღთან გადადის
+                self.crop_rows.append(holder)
         if center:
             card.v.addSpacing(8)                    # ქვედა დაშორება = ზედას (სათაურსა და პირველ წარწერას შორის 8)
         card.v.addStretch(1)
@@ -269,12 +282,17 @@ class OrderScreen(CaseScreen):
         """ზოლის ხაზები: engine-ის გაფრთხილებები + ის, რაც ფორმიდან ჩანს (აკლია დოკუმენტი, პირადი ნომერი,
         წარმომადგენელი, მე-2 პუნქტი, საფასური). ეს ხაზები ფორმის ყოველი შესწორების შემდეგ თავიდან გამოითვლება."""
         lines = list(self.engine_warnings)
+        note = self.extra.get("oblig_note")      # ნომერი აირჩიეს/შეასწორეს (✎ ხელით) → გაფრთხილება ქრება
+        if note and self.fields["oblig_num"].text() and self.chips["oblig_num"].text != MANUAL:
+            lines.insert(0, note[2])
         kinds = {f["kind"] for f in self.docs.files}
         persons = self.get_persons()
         miss = []
         for kind, name, keys in self.NEEDED_DOCS:
             if kind in kinds:
                 continue
+            if self.old_check.isChecked():
+                keys = [k for k in keys if k not in CONTRACT_KEYS]
             filled = all(self.fields[k].text().strip() for k in keys)
             if kind == "cover":
                 filled = filled and bool(persons)
@@ -321,6 +339,31 @@ class OrderScreen(CaseScreen):
             self.banner.show_lines(lines)
         else:
             self.banner.hide_banner()
+
+    def _old_clicked(self, *_):
+        self.old_choice = self.old_check.isChecked()
+        self._old_apply()
+        self._warn_soon()
+
+    def _old_apply(self):
+        """ძველი ფორმა: ხელშეკრულების ველები ცარიელდება და ითიშება (ბრძანება მხოლოდ ოქმს ახსენებს), თარიღის სურათი
+        ოქმის თარიღთან გადადის. მოხსნისას ველები თავის მნიშვნელობასა და სტატუსს იბრუნებს."""
+        on = self.old_check.isChecked()
+        for k in CONTRACT_KEYS:
+            e, chip = self.fields[k], self.chips[k]
+            if on and k not in self.old_stash:
+                self.old_stash[k] = (e.text(), chip.text, chip.tip)
+                e.set_value("")
+                self._set_status(k, "empty")
+            elif not on and k in self.old_stash:
+                text, st, tip = self.old_stash.pop(k)
+                e.set_value(text)
+                f = self.old_status.get(k, "empty")
+                self._set_status(k, "manual" if st == MANUAL else f, tip)
+            e.setEnabled(not on)
+            e.setPlaceholderText("ცალკე არ არსებობს" if on else "")
+        self.crop_side.row = self.crop_rows[1 if on else 0]
+        self.crop_side._place()
 
     def _cond_toggle(self):
         self.cond_code.setEnabled(self.cond_check.isChecked())
@@ -410,6 +453,9 @@ class OrderScreen(CaseScreen):
         self._cond_note("")
         self._cond_toggle()
         self.crop_side.clear()
+        self.old_stash, self.old_status = {}, {}
+        self.old_check.setChecked(False)
+        self._old_apply()
         self.banner.hide_banner()
         self.engine_warnings = []
         self.warn_timer.stop()
@@ -419,7 +465,9 @@ class OrderScreen(CaseScreen):
         self._rep_toggle()
 
     def _manual_values(self):
-        return {k: e.text() for k, e in self.fields.items() if self.chips[k].text == MANUAL}
+        out = {k: e.text() for k, e in self.fields.items() if self.chips[k].text == MANUAL}
+        out.update({k: s[0] for k, s in self.old_stash.items() if s[1] == MANUAL})     # ძველი ფორმა: დამალული ველები
+        return out
 
     def _fill(self, fld, extra):
         fee = self.fee()
@@ -440,12 +488,13 @@ class OrderScreen(CaseScreen):
             self.sources[k] = f.cands
             tip = f.tip()
             self._set_status(k, f.status(), tip)
+            self.old_status[k] = f.status()
         self.fields["oblig_num"].set_values(extra.get("oblig_cands") or [])
         if self.fields["oblig_num"].text() and not extra.get("oblig_verified"):
-            self._set_status("oblig_num", "conflict",
-                             "ნომრით (ხელშეკრულება / საკუთრების მოწმობა) ვერ დადასტურდა.\n"
+            chip, _, full = extra["oblig_note"]
+            self._set_status("oblig_num", "conflict", full + "\n\nწყარო:  "
                              + "\n".join(f"{s}:  {v}" for v, s in fld["oblig_num"].cands))
-            self.chips["oblig_num"].set_text("⚠ დაადასტურეთ", ST["conflict"][2])
+            self.chips["oblig_num"].set_text("⚠ " + chip, ST["conflict"][2])
         crop = extra.get("date_crop")
         if crop is not None:
             self.crop_side.show_crop(crop)
@@ -479,12 +528,19 @@ class OrderScreen(CaseScreen):
         for k, val in manual.items():
             self.fields[k].set_value(val)
             self._set_status(k, "manual", "შეცვლილია ხელით (ხელახალი დამუშავებისას შენარჩუნდა)")
+        old = self.old_choice                    # მომხმარებლის არჩევანი ხელახალ დამუშავებაზე რჩება
+        if old is None:                          # ხელით ჩაწერილი ხელშეკრულება → ის არსებობს
+            old = bool(extra.get("old_form")) and not any(manual.get(k) for k in CONTRACT_KEYS)
+        self.old_check.setChecked(old)
+        self._old_apply()
         self._refresh_banner()                   # ხელით შენარჩუნებული ველების შემდეგ — რომ „აკლია“ მათ ითვალისწინებდეს
         self.scroll.to_top()
 
     def _edited(self, key):
         if not self.filling:
             self._set_status(key, "manual", "შეცვლილია ხელით")
+            if key == "oblig_num":
+                self._warn_soon()
 
     # ================================================================ პირები
     def _rep_toggle(self):
@@ -538,11 +594,13 @@ class OrderScreen(CaseScreen):
     # ================================================================ „ახალი ქეისი“ / „დაბრუნება“
     def snapshot(self):
         files = [(f["path"], f["kind"]) for f in self.docs.files]
-        return {"files": files, "has_files": bool(files), "fee": self.fee(), "manual": self._manual_values()}
+        return {"files": files, "has_files": bool(files), "fee": self.fee(), "manual": self._manual_values(),
+                "old": self.old_choice}
 
     def _restore_case(self, snap):
         self._new_case()
         self.restore_manual = dict(snap["manual"])
+        self.old_choice = snap.get("old")
         self.set_fee(snap["fee"])
         self.docs.show_added(snap["files"])
         if self.docs.pending():
@@ -555,6 +613,7 @@ class OrderScreen(CaseScreen):
         self.gen += 1
         self.proc_timer.stop()                   # ძველი ქეისის დაგეგმილი დამუშავება აღარ გაეშვას
         self.docs.clear()
+        self.old_choice = None
         self.reset_form()
 
     def before_clear(self):
@@ -574,12 +633,15 @@ class OrderScreen(CaseScreen):
         v["cond"] = self.cond_check.isChecked()
         v["cond_code"] = self.cond_code.text()
         v["fee"] = self.fee()
+        v["old_form"] = self.old_check.isChecked()
         return v
 
     def validate(self, v):
         probs = []
         for key, label in ALL_FIELDS:
             val = v[key].strip()
+            if v["old_form"] and key in CONTRACT_KEYS:
+                continue                         # ძველი ფორმა — ხელშეკრულება თავად ოქმია
             if not val:
                 probs.append(f"„{label}“ ცარიელია")
             elif key in DATE_KEYS and not parse_date(val):
@@ -591,7 +653,7 @@ class OrderScreen(CaseScreen):
             probs.append("განმცხადებელი მითითებული არ არის")
         if (v["oblig_num"].strip() and self.extra and not self.extra.get("oblig_verified")
                 and self.chips["oblig_num"].text != MANUAL):
-            probs.append("სარეგისტრაციო ნომერი ხელშეკრულების/მოწმობის ნომრით ვერ დადასტურდა — გადაამოწმეთ ამონაწერში")
+            probs.append("სარეგისტრაციო ნომერი დაუდასტურებელია: " + self.extra["oblig_note"][1])
         if self.extra.get("has_poa") and not v["rep"]:
             probs.append("ჩაგდებულია მინდობილობა, მაგრამ „წარმომადგენელი“ მონიშნული არ არის")
         if v["rep"] and (not v["rep"][0] or len(v["rep"][1]) != 11):

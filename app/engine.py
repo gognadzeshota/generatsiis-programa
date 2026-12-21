@@ -404,6 +404,15 @@ class F:
                               else f"{source}: „{v}“ — განსხვავდება")
         return False
 
+    def over_scan(self, value, source):
+        """ტექსტური დოკუმენტი სკანის OCR-ზე სანდოა: თუ აქამდე მხოლოდ სკანიდან წაკითხული მნიშვნელობაა და ის
+        განსხვავდება, იწერება ტექსტისა, სკანისა კი შენიშვნად რჩება."""
+        v = str(value or "").strip()
+        if v and self.cands and all("სკანი" in s for _, s in self.cands) and v != self.best():
+            self.quiet += [f"{s}: სკანიდან წაიკითხა „{x}“" for x, s in self.cands]
+            self.cands = []
+        self.add_if_same(v, source)
+
     def best(self):
         if self.forced:
             return self.forced
@@ -1066,9 +1075,12 @@ def parse_contract(doc: Doc, log=print):
         head = raw[:900]
         m = re.search(r"(?<![\d.])(\d{1,4})\s*-\s*(\d{1,3})\s*-\s*(\d{3,6})(?![\d.])", head)
         r["scan_protocol_num"] = "-".join(m.groups()) if m else None
-        m = re.search(r"(\d{1,2})\W{0,4}([ა-ჰ]{4,})\W{0,3}(\d{4})", head)
+        # წელში ბოლო „1“-ს დახრილ შრიფტში OCR „!“-ად, „l“-ად ან „|“-ად კითხულობს („“28” ივნისი 201! წელი“) —
+        # ადრე ასეთი თარიღი საერთოდ არ იკითხებოდა და ოქმის თარიღი ცარიელი რჩებოდა
+        m = re.search(r"(\d{1,2})\W{0,4}([ა-ჰ]{4,})\W{0,3}([12]\d[\d!lI|]{2})", head)
         if m and month_from_word(m.group(2)):
-            r["scan_protocol_date2"] = f"{int(m.group(1)):02d}.{month_from_word(m.group(2)):02d}.{m.group(3)}"
+            year = re.sub(r"[!lI|]", "1", m.group(3))
+            r["scan_protocol_date2"] = f"{int(m.group(1)):02d}.{month_from_word(m.group(2)):02d}.{year}"
         elif DATE_RE.search(head[:200]):                  # ახალი ფორმა: თარიღი ციფრებით ზედა კუთხეში
             r["scan_protocol_date2"] = DATE_RE.search(head[:200]).group(0)
         m = CAD_RE.search(squash(raw))
@@ -1076,6 +1088,12 @@ def parse_contract(doc: Doc, log=print):
         m = re.search(r"ფართობით\s*([\d.,]+)\s*კვ", raw)
         r["scan_protocol_area"] = m.group(1).replace(",", ".") if m else None
     r["cond"], r["cond_code"] = _cond(s)
+    r["old_form"] = _is_old_form(doc, r, s, scans_all)
+    r["protocol_crop"] = None
+    if r["old_form"]:                       # თარიღის სურათი ოქმიდან — ხელშეკრულების გვერდი არ არსებობს
+        _, words, img = doc.ocr_page(r["page_types"]["protocol"], boxes=True)
+        if any("რიცხვ" in w for w, _ in words):
+            r["protocol_crop"] = crop_date(img, words, up=2.6)
     # სკანირებული ხელშეკრულება: OCR პირველ სკანირებულ გვერდზე
     r["ocr_num"] = None
     r["date_crop"] = None
@@ -1109,8 +1127,28 @@ def parse_contract(doc: Doc, log=print):
     return r
 
 
-def crop_date(img, words):
-    """ხელით ჩაწერილი თარიღის არე: სიტყვა „(რიცხვი, თვე, წელი)“-ს ზემოთ."""
+def _is_old_form(doc, r, text, scans):
+    """ძველი ფორმის ქეისი (მაგ. 2011 წ.): აუქციონის პირობები თავად ოქმშია („ოქმი (ადმინისტრაციული დაპირება)“) და
+    ცალკე ხელშეკრულება არ არსებობს. ფრთხილად: ყველა გვერდი სკანია და წაკითხულია, ოქმი ნაპოვნია, ხელშეკრულების
+    კვალი (გვერდი, სათაური, მოწმობაში მეორე თარიღი) კი — არსად. ეჭვის შემთხვევაში — False (ახალი ფორმა)."""
+    pt = r["page_types"]
+    if "protocol" not in pt or "contract" in pt or len(text) >= 100 or len(scans) < len(doc.pages):
+        return False
+    if r.get("scan_contract_date") or r.get("cert_contract_date"):
+        return False
+    for i in scans:
+        raw = doc.ocr_page(i)
+        if _geo(raw) < 300:                                # ცუდად წაკითხული გვერდი შეიძლება სწორედ ხელშეკრულება იყოს
+            return False
+        lines = [x for x in raw.splitlines() if x.strip()][:10]
+        if any("ხელშეკრულება" in squash(x) and len(x) < 60 for x in lines):       # სათაური „… ხელშეკრულება“
+            return False
+    return True
+
+
+def crop_date(img, words, up=6):
+    """ხელით ჩაწერილი თარიღის არე: სიტყვა „(რიცხვი, თვე, წელი)“-ს ზემოთ. up — რამდენი სტრიქონის სიმაღლე ზემოთ
+    (ნაბეჭდ ოქმში ნაკლები: თარიღის ზემოთ ოქმის ნომერია)."""
     W, H = img.size
     anchor = None
     for w, bb in words:
@@ -1119,7 +1157,7 @@ def crop_date(img, words):
     if anchor:
         x1, y1, x2, y2 = anchor
         h = y2 - y1
-        box = (max(0, x1 - 6 * h), max(0, y1 - 6 * h), min(W, x2 + 14 * h), min(H, y2 + h))
+        box = (max(0, x1 - 6 * h), max(0, int(y1 - up * h)), min(W, x2 + 14 * h), min(H, y2 + h))
     else:
         box = (0, int(H * 0.08), int(W * 0.6), int(H * 0.25))
     return img.crop(box)
@@ -1433,6 +1471,12 @@ def process(paths, kinds=None, log=print, purpose="order"):
             if v == fld["protocol_date"].best():
                 fld["contract_date"].add(v, src + " — ოქმი = ხელშეკრულება")
 
+    # ძველი ფორმა: ხელშეკრულება თავად ოქმია (რომელიმე სხვა ფაილში ხელშეკრულების გვერდი თუ არის — ახალი ფორმაა)
+    extra["old_form"] = (any(c["old_form"] for c in cparsed) and "contract" not in extra["page_types"]
+                         and extra["date_crop"] is None and not any(c.get("protocol_num") for c in cparsed))
+    if extra["old_form"]:
+        extra["date_crop"] = next((c["protocol_crop"] for c in cparsed if c["protocol_crop"] is not None), None)
+
     # --- წერილი: მხოლოდ ადასტურებს ოქმის/მოწმობის/ამონაწერის მონაცემებს
     letter_addr = None
     letter_place = None
@@ -1443,8 +1487,17 @@ def process(paths, kinds=None, log=print, purpose="order"):
         cnum = fld["contract_num"].best()
         for cd, cn in l["contracts"]:
             if not cnum or cn == cnum:
+                if extra["old_form"]:           # „ხელშეკრულება“ წერილში იგივე ოქმია — ოქმის ველებსაც ადასტურებს
+                    # დღე ან თვე განსხვავდება → ხელშეკრულება ოქმისგან ცალკე გაფორმდა (წელი OCR-ის შეცდომა შეიძლება იყოს)
+                    pd, ld = fld["protocol_date"].best(), dkey(cd)
+                    if pd and ld and pd[:5] != ld[:5]:
+                        extra["old_form"] = False
+                    else:
+                        fld["protocol_date"].over_scan(ld, "წერილი")
+                        fld["protocol_num"].add_if_same(cn, "წერილი")
+                f = fld["contract_date"]        # „ოქმი = ხელშეკრულება“ მხოლოდ ვარაუდია — წერილის თარიღი მასზე სანდოა
+                (f.over_scan if all("ოქმი = " in s for _, s in f.cands) else f.add_if_same)(dkey(cd), "წერილი")
                 fld["contract_num"].add_if_same(cn, "წერილი")
-                fld["contract_date"].add_if_same(dkey(cd), "წერილი")
                 break
         oc, nc, ar = fld["old_code"].best(), fld["new_code"].best(), fld["area"].best()
         if oc and oc in l["codes"]:
@@ -1563,21 +1616,9 @@ def process(paths, kinds=None, log=print, purpose="order"):
                 else:
                     warn(f"სარეგისტრაციო ნომერი {best} ახალ ამონაწერში ვერ მოიძებნა — გადაამოწმეთ ამონაწერში.", only=("order",))
         else:
-            fld["oblig_num"].add(best, label + " (დაუდასტურებელი — მხოლოდ შეზღუდვის ტექსტით)")
-            if verified:
-                msg = ("ხელშეკრულების/მოწმობის ნომერი ამონაწერში რამდენიმე ჩანაწერთან გვხვდება: "
-                       + ", ".join([best] + rivals) + ". სარეგისტრაციო ნომრის ველში აირჩიეთ სწორი.")
-            else:
-                miss = []
-                if not cnum:
-                    miss.append("ხელშეკრულების ნომერი")
-                if not cert:
-                    miss.append("საკუთრების მოწმობის ნომერი")
-                msg = ("სარეგისტრაციო ნომერი ზუსტად ვერ დადასტურდა: "
-                       + ("ამონაწერის არც ერთ ჩანაწერში ვერ მოიძებნა ხელშეკრულების/ოქმის ან საკუთრების მოწმობის ნომერი"
-                          if not miss else "არ არის ცნობილი " + " და ".join(miss) + " (ჩააგდეთ ხელშეკრულება საკუთრების მოწმობით)")
-                       + f". შემოთავაზებულია {best} (შეზღუდვის ტექსტის მიხედვით) — გადაამოწმეთ ამონაწერში.")
-            warn(msg, only=("order",))
+            fld["oblig_num"].add(best, label + " (დაუდასტურებელი)")
+            # ახსნას ბრძანების ეკრანი აჩვენებს (ნიშანი, მინიშნება, ზოლი) — სანამ მომხმარებელი ნომერს არ დაადასტურებს
+            extra["oblig_note"] = _oblig_note(best, rivals, verified, src, new, cnum, cert, extra["old_form"])
 
     # --- თავფურცელი
     for d in by.get("cover", []):
@@ -1650,6 +1691,45 @@ def process(paths, kinds=None, log=print, purpose="order"):
         warn("მხოლოდ სკანიდან (OCR) წაიკითხა და სხვა დოკუმენტით არ დასტურდება: " + ", ".join(ocr_only)
              + " — გადაამოწმეთ დოკუმენტში.")
     return fld, extra
+
+
+def _oblig_note(best, rivals, verified, src, new, cnum, cert, old_form):
+    """რატომ ვერ დადასტურდა სარეგისტრაციო ნომერი: (მოკლე მიზეზი ნიშნისთვის, მიზეზი დასტურის ფანჯრისთვის, სრული ახსნა).
+    ადრე ყველა შემთხვევაში „დაადასტურეთ“ ჩანდა, ახსნა კი მოწმობის ჩაგდებას ითხოვდა მაშინაც, როცა ის ჩაგდებული იყო."""
+    doc = "ოქმის" if old_form else "ხელშეკრულების/ოქმის"
+    if verified:
+        nums = ", ".join([best] + rivals)
+        why = f"{doc} ან მოწმობის ნომერი ამონაწერის რამდენიმე ჩანაწერში წერია"
+        return ("რამდენიმე ჩანაწერია", why, f"სარეგისტრაციო ნომერი დასადასტურებელია: {why} ({nums}) და პროგრამა ვერ ადგენს, "
+                "რომელი ეხება ამ ქეისს. შეადარეთ ამონაწერს და აირჩიეთ სწორი ნომერი ველის სიაში.")
+    text = next(o["text"] for o in src["obligations"] if o["num"] == best)
+    m = re.search(r"(?:ოქმი|მოწმობა|ხელშეკრულება)[^N№]{0,120}[N№]\s*([^\s,;]*\d[^\s,;]*)", text)
+    if not cnum and not cert:
+        chip = "ოქმის ნომერი უცნობია"
+        why = f"ჩაგდებულ დოკუმენტებში ვერც {doc}, ვერც საკუთრების მოწმობის ნომერი ვერ მოიძებნა"
+        tail = "ამიტომ ამონაწერის ჩანაწერთან შესადარებელი ნომერი არ არის"
+    elif m:
+        chip = "სხვა ნომერი წერია"
+        why = f"ამონაწერის ამ ჩანაწერში დოკუმენტის ნომერია {m.group(1)}, რაც ქეისის ნომერს ({cnum or cert}) არ ემთხვევა"
+        tail = ("შესაძლოა ის საკუთრების მოწმობისაა, რომლის ნომერიც ვერ წავიკითხე" if not cert
+                else "ჩანაწერი შეიძლება სხვა ხელშეკრულებას ეხებოდეს")
+    else:
+        chip = "ოქმის ნომერი არ წერია"
+        why = (f"ამონაწერის ამ ჩანაწერში არც {doc}" + (f" (№ე-{cnum})" if cnum else "")
+               + " და არც საკუთრების მოწმობის ნომერი არ წერია")
+        tail = "ამიტომ პროგრამა ვერ ადასტურებს, რომ ჩანაწერი სწორედ ამ ქეისს ეხება"
+    facts = []
+    if new and new is not src and best in [o["num"] for o in new["obligations"]]:
+        facts.append("იგივე ნომერი ახალ ამონაწერშიც არის")
+    conf = list(dict.fromkeys(o["num"] for o in src["obligations"] if "კონფიგურაციით" in squash(o["text"])))
+    if conf == [best]:
+        facts.append("„კონფიგურაციის“ შეზღუდვის სხვა ჩანაწერი არ არის")
+    elif len(conf) > 1:
+        facts.append("„კონფიგურაციის“ შეზღუდვის ჩანაწერი რამდენიმეა: " + ", ".join(conf))
+    full = f"სარეგისტრაციო ნომერი {best} დასადასტურებელია: {why}, {tail}."
+    if facts:
+        full += " ცნობისთვის: " + "; ".join(facts) + "."
+    return chip, why, full + " შეადარეთ ამონაწერს და, თუ სწორია, აირჩიეთ ნომერი ველის სიაში — გაფრთხილება მოიხსნება."
 
 
 def _pick_extracts(ex, ccodes, warn):

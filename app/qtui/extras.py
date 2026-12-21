@@ -338,13 +338,14 @@ class SideCrop(_Picture):
     """ხელშეკრულებაში კალმით ჩაწერილი თარიღის სურათი — ველის გვერდით, სტრიქონის ცარიელ ნაწილში (განლაგება
     არ იცვლება). მაუსის მიტანისას დიდი ვერსია ამოხტება."""
     H = 54
-    CAPTION = "ხელშეკრულებაში ხელით ჩაწერილი თარიღი (შესადარებლად)"
+    CAPTION = "თარიღი ხელშეკრულებაში / ოქმში (შესადარებლად)"
 
     def __init__(self, host, row_widget, used_fn):
         super().__init__(host)
         self.host, self.row, self.used_fn = host, row_widget, used_fn
         self.big = None
         self.pop = None
+        self.top_fn = None              # სად მთავრდება ზემოთ მდგომი ელემენტი (სურათი მას არ უნდა დააფაროს)
         host.installEventFilter(self)
         self.setCursor(Qt.PointingHandCursor)
         self.hide()
@@ -367,7 +368,8 @@ class SideCrop(_Picture):
         room = max(80, min(300, self.row.width() - self.used_fn() - 24))
         self.set_image(self.big, room, self.H)
         end = self.row.mapTo(self.host, QPoint(self.row.width(), self.row.height()))
-        self.move(end.x() - self.width() - 2, end.y() - self.height())
+        top = self.top_fn() if self.top_fn else 0
+        self.move(end.x() - self.width() - 2, max(top, end.y() - self.height()))
 
     def eventFilter(self, obj, e):
         if obj is self.host and e.type() in (QEvent.Resize, QEvent.LayoutRequest) and self.isVisible():

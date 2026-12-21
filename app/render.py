@@ -43,9 +43,14 @@ def build_context(v):
     """v — ფორმის მნიშვნელობები (უბრალო ტექსტი).
     დაშვებული სიმბოლოები/შემოკლებები: №, პ.ნ.:, ს.ნ.:, ს.კ.:, კვ.მ."""
     strip_e = lambda x: re.sub(r"^\s*[ეE]\s*-\s*", "", num(x)).strip()
+    old = bool(v.get("old_form"))
+    # ძველი ფორმა: ხელშეკრულება თავად ოქმია. შაბლონი მას აღარ ახსენებს; თუ მომხმარებელს ძველი შაბლონი აქვს
+    # (ამ პირობის გარეშე), ოქმის მონაცემები იწერება — „№ე-“ ნომრის გარეშე არ დარჩეს
+    c = "protocol" if old else "contract"
     return {
-        "ხელშეკრულების_თარიღი": date_long(parse_date(v["contract_date"])),
-        "ხელშეკრულების_ნომერი": strip_e(v["contract_num"]),
+        "ძველი_ფორმა": old,
+        "ხელშეკრულების_თარიღი": date_long(parse_date(v[c + "_date"])),
+        "ხელშეკრულების_ნომერი": strip_e(v[c + "_num"]),
         "ოქმის_თარიღი": date_long(parse_date(v["protocol_date"])),
         "ოქმის_ნომერი": strip_e(v["protocol_num"]),
         "მისამართი": (v["address"] or "").strip(),
