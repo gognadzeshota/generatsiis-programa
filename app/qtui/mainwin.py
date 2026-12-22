@@ -19,6 +19,7 @@ from .findbar import FindBar
 from .holidays import HolidaysDialog
 from .home import HomeScreen
 from .letter import LetterScreen
+from .lexadd import refresh_address
 from .lexicon_win import LexiconDialog
 from .order import OrderScreen
 from .pages import PageEditor
@@ -172,8 +173,10 @@ class MainWindow(QWidget):
             QTimer.singleShot(40, self._retheme_next)
 
     def lexicon_changed(self):
-        """ლექსიკონი შეიცვალა — პირების ცოცხალი გადახედვა მაშინვე ახლდება (მისამართი — შემდეგ დამუშავებაზე)."""
+        """ლექსიკონი შეიცვალა — მისამართიც და პირების ცოცხალი გადახედვაც მაშინვე ახლდება."""
         for s in self.screens.values():
+            for form in getattr(s, "slots", None) or [s]:
+                refresh_address(form)
             fn = getattr(s, "preview_persons", None)
             if fn is not None:
                 fn()

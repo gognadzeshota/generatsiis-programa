@@ -311,6 +311,22 @@ def app_num(x):
     return re.sub(r"\s+", "", m.group(0)) if m else None
 
 
+def app_num_date(x):
+    """განცხადების ახალი ფორმის ნომერი თარიღს თავად შეიცავს: „19/01263083512-61“ → 01 | 26 (წელი) | 308 (წლის დღე) | …
+    → 04.11.2026. აბრუნებს „dd.mm.yyyy“ ან None (QN ნომერში თარიღი არ არის)."""
+    import datetime
+    m = re.fullmatch(r"(?:\d{1,3}/)?01(\d{2})(\d{3})\d{3,}-\d{2}", re.sub(r"\s+", "", x or ""))
+    if not m:
+        return None
+    y, day = 2000 + int(m.group(1)), int(m.group(2))
+    if day < 1:
+        return None
+    d = datetime.date(y, 1, 1) + datetime.timedelta(days=day - 1)
+    if d.year != y or d > datetime.date.today() + datetime.timedelta(days=1):     # დღე 366+ ან მომავალი — ეს თარიღი არ არის
+        return None
+    return d.strftime("%d.%m.%Y")
+
+
 def squash(t):
     return re.sub(r"\s+", "", t or "")
 
@@ -585,7 +601,8 @@ def parse_order(doc: Doc):
     if len(squash(t)) < 100:                 # სკანირებული ბრძანება — OCR
         t = doc.all_text(ocr_limit=2)
     n = norm(t)
-    r = {"file": doc.name, "num": None, "date": None, "apps": [], "applicant": None, "code": None, "new_code": None}
+    r = {"file": doc.name, "num": None, "date": None, "apps": [], "applicant": None, "code": None, "new_code": None,
+         "calc": set()}                     # calc — ნომრები, რომელთა თარიღი ბრძანებაში არ წერია და ნომრიდანაა გამოთვლილი
     m = ORDER_NUM_RE.search(n) or re.search(r"№\s*(ბ\s*\d{1,3}\s*\.\s*\d{5,})", n)
     if m:
         r["num"] = re.sub(r"\s+", "", m.group(1))
@@ -601,8 +618,22 @@ def parse_order(doc: Doc):
         d, q = dkey(m.group(1)), re.sub(r"\s+", "", m.group(2))
         if d and q not in {x[1] for x in r["apps"]}:
             r["apps"].append((d, q))
+    # ბრძანებაში განცხადების თარიღი შეიძლება საერთოდ არ ეწეროს („… (პ.ნ.: …) №19/01263083512-61 განცხადებისა“) —
+    # ადრე ასეთი განცხადება მთლიანად იკარგებოდა (ნომერიც). ნომერი მაინც აიღება, თარიღი კი ახალი ფორმის
+    # ნომრიდან გამოითვლება; QN-ზე თარიღი ცარიელი რჩება
+    found = {q: d for d, q in r["apps"]}
+    order = []
+    for m in re.finditer(r"(?<![\d/])(QN\s*\d{5,}|%s)(?=\s*(?:,|და\s|განცხადებ))" % APP_NUM, n):
+        q = re.sub(r"\s+", "", m.group(1))
+        if q in order:
+            continue
+        order.append(q)
+        if q not in found:
+            found[q] = app_num_date(q) or ""
+            r["calc"].add(q)
+    r["apps"] = [(d, q) for d, q in r["apps"] if q not in order] + [(found[q], q) for q in order]
     # განმცხადებელი — ის, ვინც ბრძანებაშია (ნათესაობით ბრუნვაში, როგორც ბრძანებაში წერია)
-    m = re.search(r"ასევე,\s*(.{3,300}?)\s*\d{4}\s*წლის\s*\d{1,2}\s*[ა-ჰ]+\s*№?\s*%s" % APP_NUM, n)
+    m = re.search(r"ასევე,\s*(.{3,300}?)\s*(?:\d{4}\s*წლის\s*\d{1,2}\s*[ა-ჰ]+\s*)?№?\s*%s" % APP_NUM, n)
     if m:
         r["applicant"] = m.group(1).strip(" ,")
     m = re.search(r"ს\.კ\.\s*:?\s*(%s)" % CAD, n)
@@ -635,7 +666,8 @@ def process_send(paths, kinds=None, log=print):
         fld["order_num"].add(o["num"], "ბრძანება")
         fld["order_date"].add(o["date"], "ბრძანება")
         if o["apps"]:
-            fld["cover_date"].add(o["apps"][0][0], "ბრძანება")
+            fld["cover_date"].add(o["apps"][0][0], "განცხადების ნომრიდან გამოთვლილი (ბრძანებაში თარიღი არ წერია)"
+                                  if o["apps"][0][1] in o["calc"] else "ბრძანება")
             fld["qn"].add(o["apps"][0][1], "ბრძანება")
         for a in o["apps"]:
             if a[1] not in {x[1] for x in extra["apps"]}:
@@ -654,6 +686,8 @@ def process_send(paths, kinds=None, log=print):
                     extra["apps"].append((dkey(c.get("date")), c["qn"]))
                 elif c["qn"] == extra["apps"][0][1]:
                     fld["qn"].add(c["qn"], "თავფურცელი")
+                    if any("გამოთვლილი" in s for _, s in fld["cover_date"].cands):
+                        fld["cover_date"].forced = dkey(c.get("date"))      # თავფურცელი გამოთვლილ თარიღზე სანდოა
                     fld["cover_date"].add(dkey(c.get("date")), "თავფურცელი")
                 elif c["qn"] not in known:
                     extra["warnings"].append(f"თავფურცელზე მითითებული განცხადება №{c['qn']} ბრძანებაში არ მოიხსენიება — "
@@ -850,6 +884,7 @@ def process_swap(paths, kinds=None, log=print):
         fld["code"].add(ex.get("code"), "ამონაწერი")
         if ex.get("address"):
             fld["address"].add(address_to_locative(ex["address"]), "ამონაწერი — გადაამოწმეთ ბრუნვა")
+            extra["addr_raw"] = ex["address"]
 
     # --- სკანირებული ხელშეკრულება/ბრძანება — ადასტურებს (OCR-ის ნომრებს მხოლოდ თანხვედრისას ვიყენებთ)
     for d in contract_docs:
@@ -1087,6 +1122,10 @@ def parse_contract(doc: Doc, log=print):
         r["scan_protocol_code"] = m.group(0) if m else None
         m = re.search(r"ფართობით\s*([\d.,]+)\s*კვ", raw)
         r["scan_protocol_area"] = m.group(1).replace(",", ".") if m else None
+        # „მდებარე: ქ. თბილისი, ხეხილსანერგე მეურნეობა“ — ადრე სკანირებული ოქმის მისამართი საერთოდ არ იკითხებოდა
+        m = re.search(r"მდებარე\s*[:;]\s*(?:[^\sა-ჰ]{1,3}\s+)?((?:ქალაქი|ქ\.?)?\s*თბილისი\s*[,.]?\s*[ა-ჰ][^\n(]{3,120})", raw)
+        if m:
+            r["scan_address"] = re.sub(r"(?<=თბილისი)\s*[.]", ",", norm(m.group(1))).strip(" ,.")
     r["cond"], r["cond_code"] = _cond(s)
     r["old_form"] = _is_old_form(doc, r, s, scans_all)
     r["protocol_crop"] = None
@@ -1436,6 +1475,8 @@ def process(paths, kinds=None, log=print, purpose="order"):
             extra["protocol_address"] = c["protocol_address"]
         if c.get("protocol_address_ocr") and not extra.get("protocol_address_ocr"):
             extra["protocol_address_ocr"] = c["protocol_address_ocr"]
+        if c.get("scan_address") and not extra.get("scan_address"):
+            extra["scan_address"] = c["scan_address"]
         if c.get("cert_address") and not extra.get("cert_address"):
             extra["cert_address"] = c["cert_address"]
         contract_texts.append(c.get("contract_text") or "")
@@ -1528,7 +1569,8 @@ def process(paths, kinds=None, log=print, purpose="order"):
                                       ("ოქმი", extra.get("protocol_address")),
                                       ("ოქმი (სკანიდან)", extra.get("protocol_address_ocr")),
                                       ("საკუთრების მოწმობა", extra.get("cert_address")),
-                                      ("ურბანულის წერილი", letter_place)) if raw]
+                                      ("ურბანულის წერილი", letter_place),
+                                      ("ოქმი (სკანი)", extra.get("scan_address"))) if raw]
     base = next(((lb, raw) for lb, raw in srcs if not _addr_incomplete(raw)), None)
     base_addr = base[1] if base else None
     # v40: ძველ ამონაწერში მისამართს „მიმდებარედ“ ახლავს → წერილშიც „…-ის მიმდებარედ“ (და არა „…-ში“), მაშინაც კი,
@@ -1541,6 +1583,7 @@ def process(paths, kinds=None, log=print, purpose="order"):
         extra.setdefault("notes", []).append("ძველ ამონაწერში მისამართს „მიმდებარედ“ ახლავს — წერილშიც ასე ჩაიწერა.")
     if base_addr:
         addr_val = letter_addr or address_to_locative(base_addr)
+        extra["addr_raw"] = None if letter_addr else base_addr      # ლექსიკონის შეცვლისას ეკრანი მისამართს აქედან აახლებს
         fa = fld["address"]
         for lb, raw in srcs:
             if base and raw == base[1] and lb == base[0]:
@@ -1827,13 +1870,13 @@ def _dt(s):
 
 def _addr_key(a: str) -> str:
     """მისამართის „ბირთვი“ შესადარებლად: „თბილისი ლილოს ტერიტორია“ → „ლილოსტერიტორ“."""
-    a = re.sub(r"^\s*(ქალაქი|ქ\.)?\s*თბილის\S*\s*,?\s*", "", a or "")
+    a = re.sub(r"^\s*(ქალაქი?|ქ\.)?\s*თბილის\S*\s*,?\s*", "", a or "")
     a = re.sub(r"\(.*?\)", "", a)
     k = squash(a)
     return k[:-2] if len(k) > 6 else k
 
 
-_ADDR_TYPES = {"ქალაქი", "ქ", "თბილისი", "თბილისში", "ქუჩა", "ქუჩის", "ქუჩაზე", "გამზირი", "გამზირის", "გამზ",
+_ADDR_TYPES = {"ქალაქი", "ქალაქ", "ქ", "თბილისი", "თბილისში", "ქუჩა", "ქუჩის", "ქუჩაზე", "გამზირი", "გამზირის", "გამზ",
                "ჩიხი", "ჩიხის", "მიმდებარედ", "მიმდებარე", "N", "No", "ის", "ში", "ზე"}
 
 
@@ -1847,7 +1890,7 @@ def _aq_stem(w):
 def _aq_norm(a):
     """მისამართი შესადარებლად — მნიშვნელობით და არა ტექსტით: ქალაქი/ქუჩა/გამზირი/№/მიმდებარედ ქრება,
     ნომერი ცალკე, ბრუნვის დაბოლოება იჭრება (წერეთლის ≈ წერეთელი-ს ფუძე)."""
-    a = re.sub(r"\(.*?\)", " ", a or "")
+    a = re.sub(r"\(.*?\)", " ", fix_known_place(a or ""))
     a = re.sub(r"[Nn№#]\s*o?\.?\s*(?=\d)", " ", a)
     toks = re.findall(r"\d+|[ა-ჰ]+", a)
     nums = {t for t in toks if t.isdigit()}
@@ -1921,12 +1964,51 @@ def _loc_name(n: str) -> str:
     return (n[:-1] if n.endswith("ი") else n) + "ში"
 
 
+def fix_known_place(a: str) -> str:
+    """„ხეხილსანერგე მეურნეობა“ ხელშეკრულებებში ძალიან ხშირია, სკანზე კი OCR ამახინჯებს („ხეხილსანერბე მეფრნეობა“),
+    ან ერთად/დეფისით წერია. მსგავსი დაწერილობა სწორ ფორმაზე დაიყვანება, ბრუნვის დაბოლოება უცვლელია."""
+    import difflib
+
+    def like(w, ref):
+        return difflib.SequenceMatcher(None, w, ref, autojunk=False).ratio() >= 0.8
+
+    def rep(m):
+        w1, w2 = re.sub(r"[\s-]", "", m.group(1)), m.group(2)
+        if len(w2) < 8 or not like(w1, "ხეხილსანერგე") or not like(w2[:8], "მეურნეობ"):
+            return m.group(0)
+        return "ხეხილსანერგე მეურნეობ" + w2[8:]
+    a = re.sub(r"(ხეხილ[\s-]*სანერგე)[\s-]*(?=მეურნეობ)", "ხეხილსანერგე ", a)
+    return re.sub(r"(?<![ა-ჰ])([ა-ჰ]{10,14})\s+([ა-ჰ]{8,13})(?![ა-ჰ])", rep, a)
+
+
+def _lex_place(a: str) -> str:
+    """მისამართის ბოლო სიტყვა ლექსიკონიდან: „…, ლისი“ → „…, ლისში“, „… ლისი მიმდებარედ“ → „… ლისის მიმდებარედ“.
+    ადრე ლექსიკონი მხოლოდ ქუჩის სახელზე მოქმედებდა — ქუჩის გარეშე მისამართი („ხეხილსანერგე მეურნეობა“)
+    სახელობითში რჩებოდა, თუნდაც სიტყვა ლექსიკონში ყოფილიყო. ადგილობითი თუ არ წერია — „-ში“."""
+    import lexicon
+    m = re.search(r"\s*მიმდებარედ$", a)
+    core, tail = (a[:m.start()], " მიმდებარედ") if m else (a, "")
+    head, sep, seg = core.rpartition(",")
+    words = seg.split()
+    try:
+        n, g = lexicon.lookup_phrase(words)
+    except Exception:
+        return a
+    if not n:
+        return a
+    last, pre = " ".join(words[-n:]), words[:-n]
+    if not tail:
+        g = _loc_name(last)
+        pre = [w[:-1] if w.endswith("ი") else w for w in pre]           # „დიდი დიღომი“ → „დიდ დიღომში“
+    return head + sep + (" " if sep else "") + " ".join(pre + [g]) + tail
+
+
 def _address_simple(a: str) -> str:
     """ძველი (v29-მდე) წესი — გამოიყენება, როცა მისამართის აგებულება ვერ გავარჩიეთ (იხ. address_to_locative).
     „ქალაქი თბილისი, ლილოს ტერიტორია“ → „ქ. თბილისში, ლილოს ტერიტორიის მიმდებარედ“ (მიახლოებით)."""
     a = norm(a).replace(" ,", ",")
     a = re.sub(r"(?<=[ა-ჰ])-\s+(?=[ა-ჰ])", "-", a)          # „თუმანიშვილი- წერეთლის“ → „თუმანიშვილი-წერეთლის“
-    a = re.sub(r"^(?:ქალაქი|ქ\.)?\s*თბილისი\s*,?\s*", "ქ. თბილისში, ", a)
+    a = re.sub(r"^(?:ქალაქი?|ქ\.)?\s*თბილისი\s*,?\s*", "ქ. თბილისში, ", a)
     a = re.sub(r"\s*\(.*?\)\s*$", "", a)
     # „სოფელი ფონიჭალა“ → „სოფელ ფონიჭალაში“ (წინადადებაში: „… სოფელ ფონიჭალაში არსებული“);
     # ადრე რჩებოდა სახელობითში: „ქ. თბილისში, სოფელი ფონიჭალა არსებული“
@@ -1942,6 +2024,10 @@ def _address_simple(a: str) -> str:
             if a.endswith(end):
                 a = a[:-len(end)] + rep
                 break
+        else:
+            # „ხეხილსანერგე მეურნეობა, ნაკვეთი №12“ → „ხეხილსანერგე მეურნეობაში, ნაკვეთი №12“
+            a = re.sub(r"(?<=[ა-ჰ] )მეურნეობა(?=,)", lambda m: _place_loc("ხეხილსანერგე", "მეურნეობა") or "მეურნეობაში", a)
+            a = _lex_place(a)
     return a
 
 
@@ -1952,13 +2038,15 @@ _STREET_TYPES = {
     "სანაპირო": ("სანაპიროს", "სანაპიროზე"), "მოედანი": ("მოედნის", "მოედანზე"), "ჩიხი": ("ჩიხის", "ჩიხში"),
     "შესახვევი": ("შესახვევის", "შესახვევში"), "აღმართი": ("აღმართის", "აღმართზე"), "დაღმართი": ("დაღმართის", "დაღმართზე"),
     "ხეივანი": ("ხეივნის", "ხეივანში"), "გასასვლელი": ("გასასვლელის", "გასასვლელში"), "გზა": ("გზის", "გზაზე"),
-    "ტერიტორია": ("ტერიტორიის", "ტერიტორიაზე"),
+    "ტერიტორია": ("ტერიტორიის", "ტერიტორიაზე"), "მეურნეობა": ("მეურნეობის", "მეურნეობაში"),
 }
+# აქ სახელი მსაზღვრელია და არ ბრუნდება: „ხეხილსანერგე მეურნეობაში“ (და არა „ხეხილსანერგეს მეურნეობაში“)
+_FIXED_NAME_TYPES = {"მეურნეობა"}
 _TYPE_ABBR = {"ქ": "ქუჩა", "ქუჩ": "ქუჩა", "გამზ": "გამზირი", "გამ": "გამზირი", "გზატ": "გზატკეცილი", "შეს": "შესახვევი",
               "შესახ": "შესახვევი", "ჩიხ": "ჩიხი", "ხეივ": "ხეივანი", "აღმ": "აღმართი", "სან": "სანაპირო"}
 # უბნის/რაიონის სეგმენტები ქუჩის წინ: „ნაძალადევის რაიონი“ → „ნაძალადევის რაიონში“
 _AREA_TYPES = {"რაიონი": "რაიონში", "უბანი": "უბანში", "მიკრორაიონი": "მიკრორაიონში", "მასივი": "მასივში",
-               "კვარტალი": "კვარტალში", "დასახლება": "დასახლებაში"}
+               "კვარტალი": "კვარტალში", "დასახლება": "დასახლებაში", "მეურნეობა": "მეურნეობაში"}
 # სახელები, რომლებიც ნათესაობითში იკუმშება (წერეთელი → წერეთლის); დანარჩენი — georgian.genitive_word-ის წესით
 # v37: გამონაკლისები (წერეთელი→წერეთლის, …) გადავიდა ბრუნვების ლექსიკონში (lexicon.py) — მომხმარებელი
 # თავად ასწორებს/ამატებს. ლექსიკონი წესზე მაღლა დგას.
@@ -2051,13 +2139,27 @@ def _parse_street(part: str):
     gens = "|".join(v[0] for v in _STREET_TYPES.values())
     m = re.fullmatch(r"(%s)\s+(.+)" % types, p)                       # ტიპი წინ: „ქუჩა თ. ერისთავი“
     if m and not re.search(r"(%s|%s)$" % (types, gens), m.group(2)):
-        return _gen_name(m.group(2).strip(" ,"), m.group(1)), m.group(1), num, num_gen
+        t, name = m.group(1), m.group(2).strip(" ,")
+        return (name if t in _FIXED_NAME_TYPES else _gen_name(name, t)), t, num, num_gen
     m = re.fullmatch(r"(.+?)\s+(%s|%s)" % (types, gens), p)           # ტიპი ბოლოს: „ერისთავის ქუჩა/ქუჩის“
     if m:
         t = m.group(2)
         t = next((k for k, v in _STREET_TYPES.items() if v[0] == t), t)
-        return _gen_name(m.group(1).strip(" ,"), t), t, num, num_gen
+        name = m.group(1).strip(" ,")
+        return (name if t in _FIXED_NAME_TYPES else _gen_name(name, t)), t, num, num_gen
     return None
+
+
+def _place_loc(name, typ):
+    """ლექსიკონში ჩაწერილი ადგილობითი ფორმა („მეურნეობა“ → მაგ. „მეურნეობასთან“) ნაგულისხმევზე მაღლა დგას."""
+    try:
+        import lexicon
+        full = lexicon.lookup_loc(f"{name} {typ}")
+        if full:
+            return full.rsplit(" ", 1)[-1]
+        return lexicon.lookup_loc(typ)
+    except Exception:
+        return None
 
 
 def address_to_locative(a: str) -> str:
@@ -2068,14 +2170,15 @@ def address_to_locative(a: str) -> str:
       „ქალაქი თბილისი, ჭირნახულის ქუჩა“ → „ქ. თბილისში, ჭირნახულის ქუჩაზე“
     ადრე (v30-მდე) იცვლებოდა მხოლოდ ბოლო სიტყვა: „ქუჩა თ.ერისთავი, N5 და …“ და „… ქუჩა, N 46“ სახელობითში
     რჩებოდა. რასაც ვერ ვარჩევთ (კორპუსი, რამდენიმე უბანი და სხვ.), ძველი წესით მუშავდება (_address_simple)."""
-    s = norm(a).replace(" ,", ",")
+    a = fix_known_place(norm(a))
+    s = a.replace(" ,", ",")
     s = re.sub(r"(?<=[ა-ჰ])-\s+(?=[ა-ჰ])", "-", s)
     s = re.sub(r"(?:\bN|№|#)\s*(?=\d)", "№", s)                         # N5 / N 46 / #5 → №5
     s = re.sub(r"(?<![ა-ჰ])([ა-ჰ])\.\s*(?=[ა-ჰ]{2})", r"\1. ", s)       # თ.ერისთავი → თ. ერისთავი
     for ab, full in sorted(_TYPE_ABBR.items(), key=lambda x: -len(x[0])):  # „ერისთავის ქ., №5“ → „… ქუჩა, №5“
         s = re.sub(r"(?<=[ა-ჰ] )%s\.(?=\s*(?:,|№|[0-9]|$))" % ab, full, s)
     city = ""
-    m = re.match(r"^(?:ქალაქი|ქ\.)?\s*თბილისი\s*,?\s*", s)
+    m = re.match(r"^(?:ქალაქი?|ქ\.)?\s*თბილისი\s*,?\s*", s)
     if m and m.group(0).strip():
         city, s = "ქ. თბილისში, ", s[m.end():]
     s = re.sub(r"\s*\(.*?\)\s*$", "", s)
@@ -2090,19 +2193,29 @@ def address_to_locative(a: str) -> str:
     # უბნის სეგმენტები წინ („ნაძალადევის რაიონი,“), დანარჩენი — ქუჩ(ებ)ი
     area_re = r"\s(%s)$" % "|".join(_AREA_TYPES)
     pre = []
-    while len(segs) > 1 and re.search(area_re, segs[0]):
+    # („…მეურნეობა, №5“ — ნომერი მეურნეობისაა, ამიტომ უბნად არ ითვლება)
+    villages = []
+    while len(segs) > 1 and not segs[1].startswith("№"):
+        # „სოფელი დიღომი, …“ → „სოფელ დიღომში, …“ (ადრე ქუჩის სახელს ეწებებოდა და სახელობითში რჩებოდა)
+        m = re.fullmatch(r"(?:(სოფელი|სოფ\.)|დაბა)\s*([ა-ჰ-]+)", segs[0])
+        if m and not pre:
+            villages.append(("სოფელ " if m.group(1) else "დაბა ") + _loc_name(m.group(2)))
+            segs.pop(0)
+            continue
+        if not re.search(area_re, segs[0]):
+            break
         w = segs.pop(0)
         t = w.rsplit(" ", 1)[1]
         pre.append((w[:-len(t)], t))
     # „… მიკრორაიონი, კორპუსი 12-ის მიმდებარედ“ → „… მიკრორაიონის №12 კორპუსის მიმდებარედ“
-    if near and len(segs) == 1:
+    if near and len(segs) == 1 and not villages:
         m = re.fullmatch(r"(?:კორპუსი|კორპ\.)\s*№?\s*([0-9][0-9ა-ჰ/\-]*?)(?:-ის|-ს)?", segs[0])
         if m:
             chain = "".join(f"{w}{t[:-1]}ის " if t != "დასახლება" else f"{w}დასახლების " for w, t in pre)
             chain = chain.replace("მასივიის", "მასივის").replace("უბანიის", "უბნის").replace("რაიონიის", "რაიონის") \
                          .replace("კვარტალიის", "კვარტალის").replace("მიკრორაიონიის", "მიკრორაიონის")
             return city + chain + f"№{m.group(1)} კორპუსის მიმდებარედ"
-    pre = [w + _AREA_TYPES[t] for w, t in pre]
+    pre = villages + [w + (_place_loc(w.strip(), t) or _AREA_TYPES[t]) for w, t in pre]
     # v39: უბანი ტიპის გარეშე („ვაკე, ჭავჭავაძის გამზირი …“) — ადგილობითი ლექსიკონიდან („ვაკეში, …“)
     try:
         import lexicon
@@ -2133,6 +2246,6 @@ def address_to_locative(a: str) -> str:
         elif num:                                                        # „… ქუჩის №46-ში“
             out.append(f"{name} {gen_t} " + _num_case(num, "loc" if last else "dat_and"))
         else:
-            out.append(f"{name} {loc_t}")                                # „… ქუჩაზე“
+            out.append(f"{name} {_place_loc(name, t) or loc_t}")         # „… ქუჩაზე“
     res = " და ".join(out) + (" მიმდებარედ" if near else "")
     return city + "".join(x + ", " for x in pre) + res

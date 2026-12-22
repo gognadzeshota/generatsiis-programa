@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
 import engine
 import lexicon
+from georgian import fix_symbols
 
 from . import palette as P
 from .fields import Check, LineField
@@ -45,6 +46,23 @@ def candidates(auto, cur):
                 continue
             out.append((nom, y))
     return out
+
+
+def refresh_address(form):
+    """ლექსიკონი შეიცვალა → უკვე ჩაწერილი მისამართი თავიდან ბრუნდება (ადრე ცვლილება მხოლოდ დოკუმენტების ხელახლა
+    დამუშავებაზე ჩანდა). ხელით შესწორებულ მისამართს არ ეხება."""
+    try:
+        res = getattr(form, "result", None)
+        extra = getattr(form, "extra", None) or (res[1] if isinstance(res, tuple) else None) or {}
+        raw, field = extra.get("addr_raw"), getattr(form, "fields", {}).get("address")
+        if not raw or field is None or not form.auto_addr or field.text() != form.auto_addr:
+            return
+        new = fix_symbols(engine.address_to_locative(raw))
+        if new != form.auto_addr:
+            form.auto_addr = new
+            field.set_value(new)
+    except Exception:
+        log_error(traceback.format_exc())
 
 
 class LexSlot(QObject):
